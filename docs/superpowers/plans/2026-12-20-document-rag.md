@@ -13,6 +13,7 @@
 ## Global constraints
 
 - Python 3.12. Qdrant server 1.20.4 (minimum 1.20). Postgres 17.
+- Every Python package goes in a virtual environment named `venv` in the project root, never in the system Python. uv would otherwise create `.venv`, so set `UV_PROJECT_ENVIRONMENT=venv` before any `uv` command: `. .\scripts\env.ps1` in PowerShell, `export UV_PROJECT_ENVIRONMENT=venv` in bash, and `env:` in CI. A `.venv` folder appearing means a command ran without it.
 - The app must work without a GPU or a paid key. Chat needs a free Groq key or Ollama.
 - Default models: `openai/gpt-oss-120b` (Groq), `qwen3:8b` (Ollama), `BAAI/bge-small-en-v1.5` (embedding), `Xenova/ms-marco-MiniLM-L-6-v2` (reranking).
 - Limits, all configurable: 50 MB per file, 1,000 pages per file, 200 documents per user.
@@ -75,7 +76,7 @@ docs/decisions/    one short record per decision
 
 ### Task 1: Project setup
 
-**Files:** Create `pyproject.toml`, `.python-version`, `.gitignore`, `.env.example`, `LICENSE` (MIT), `src/research_assistant/{__init__,config,errors}.py`, `scripts/dev_services.ps1`, `.github/workflows/ci.yml`. Test: `tests/unit/test_config.py`.
+**Files:** Create `pyproject.toml`, `.python-version`, `.gitignore`, `.env.example`, `LICENSE` (MIT), `src/research_assistant/{__init__,config,errors}.py`, `scripts/env.ps1`, `scripts/dev_services.ps1`, `.github/workflows/ci.yml`. Test: `tests/unit/test_config.py`.
 
 **Interfaces — produces:**
 - `Settings` (pydantic-settings) and `get_settings() -> Settings` (cached). Fields: `database_url`, `qdrant_url`, `files_dir: Path`, `jwt_secret: SecretStr | None`, `groq_api_key: SecretStr | None`, `tavily_api_key: SecretStr | None`, `llm_provider: Literal["auto","groq","ollama","scripted"]`, `groq_model`, `ollama_model`, `ollama_base_url`, `embed_model`, `rerank_model`, `chunker: Literal["structural-v1","fixed-v1"]`, `sandbox_socket: Path | None`, `max_file_mb = 50`, `max_pages = 1000`, `max_documents = 200`, `evidence_threshold: float = 0.0`, `demo_accounts: bool = True`, `app_env: Literal["local","test"]`
@@ -83,7 +84,9 @@ docs/decisions/    one short record per decision
 - `class UserFacingError(Exception)` with `message: str`, `status: int = 400`, `retry_after: int | None = None`
 
 - [ ] **Step 1: Get the owner's permission for downloads.** List them in one message and wait for a yes: uv 0.14.0 (15.8 MB, github.com/astral-sh/uv), Python 3.12 (through uv), Qdrant 1.20.4 for Windows (32.5 MB, github.com/qdrant/qdrant), Postgres 17.7 binaries (331 MB, get.enterprisedb.com), Python packages from PyPI (PyTorch is the largest), and models from Hugging Face (about 67 + 80 + 172 + 213 MB).
-- [ ] **Step 2: Create the package.** Extras keep each service small: `api` (FastAPI, FastEmbed, LangGraph, Groq, Ollama, Tavily), `worker` (Docling, FastEmbed, the CPU build of PyTorch, langchain-groq, langchain-ollama), `ui` (Streamlit, httpx, httpx-sse), `bench`. A `dev` group has pytest, ruff and mypy. Commit `uv.lock`.
+- [ ] **Step 2: Create the package.** Extras keep each service small: `api` (FastAPI, FastEmbed, LangGraph, Groq, Ollama, Tavily), `worker` (Docling, FastEmbed, the CPU build of PyTorch, langchain-groq, langchain-ollama), `ui` (Streamlit, httpx, httpx-sse), `bench`. A `dev` group has pytest, ruff and mypy. Commit `uv.lock`. `.gitignore` covers `venv/`, `.venv/`, `.local/` and `.env`.
+  - `scripts/env.ps1` is dot-sourced. It sets `UV_PROJECT_ENVIRONMENT=venv`, `UV_PYTHON_INSTALL_DIR` to `.local/python`, and `UV_PYTHON_INSTALL_REGISTRY` and `UV_PYTHON_INSTALL_BIN` to `0`, so Python 3.12 stays inside the project and other projects don't see it.
+  - Save the output of the existing Python 3.10's `pip freeze` before installing and compare it afterwards. Expected: `venv/pyvenv.cfg` exists and names Python 3.12, there is no `.venv`, and the 3.10 package list hasn't changed.
 - [ ] **Step 3: Write the failing tests**
 
 ```python
