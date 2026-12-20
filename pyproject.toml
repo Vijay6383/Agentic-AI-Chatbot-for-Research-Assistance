@@ -75,6 +75,10 @@ extend-exclude = ["app.py", "venv", ".local", "*.md"]
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
 
+[tool.ruff.lint.per-file-ignores]
+# Generated table definitions keep one column per line, however long.
+"src/research_assistant/db/migrations/versions/*" = ["E501"]
+
 [tool.mypy]
 python_version = "3.12"
 strict = true

@@ -1,0 +1,151 @@
+"""Shared fixtures.
+
+Every test starts with a known environment. Integration tests that use Postgres run
+against a separate database (the configured name plus ``_test``), never the real one.
+"""
+
+import os
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import pytest
+from sqlalchemy import Engine, create_engine, text
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
+
+from research_assistant.config import Settings, get_settings
+
+if TYPE_CHECKING:
+    from research_assistant.db.models import User
+
+
+# Read before any fixture clears the environment: CI sets these for integration tests.
+_SERVICE_VARIABLES = {
+    name: os.environ[name] for name in ("DATABASE_URL", "QDRANT_URL") if name in os.environ
+}
+_INTEGRATION_DIR = Path(__file__).parent / "integration"
+
+
+def derive_test_url(configured_url: str) -> URL:
+    """The configured URL with ``_test`` added to the database name."""
+    url = make_url(configured_url)
+    if url.database is None:
+        raise ValueError("DATABASE_URL has no database name")
+    return url.set(database=f"{url.database}_test")
+
+
+def refuse_unless_test_database(engine: Engine) -> None:
+    if not (engine.url.database or "").endswith("_test"):
+        raise RuntimeError(
+            f"Refusing to clean database {engine.url.database!r}: its name must end in '_test'"
+        )
+
+
+def empty_all_tables(engine: Engine) -> None:
+    from research_assistant.db.models import Base
+
+    refuse_unless_test_database(engine)
+    names = [t.name for t in Base.metadata.sorted_tables]
+    with engine.begin() as connection:
+        connection.execute(text("TRUNCATE " + ", ".join(f'"{n}"' for n in names) + " CASCADE"))
+
+
+def _is_integration(request: pytest.FixtureRequest) -> bool:
+    return _INTEGRATION_DIR in request.path.parents
+
+
+@pytest.fixture(scope="session")
+def _test_database_url() -> URL:
+    """Create the test database if needed. Skip (or fail in CI) when Postgres is down."""
+    configured = _SERVICE_VARIABLES.get("DATABASE_URL") or Settings().database_url
+    url = derive_test_url(configured)
+    admin = create_engine(
+        url.set(database="postgres"),
+        isolation_level="AUTOCOMMIT",
+        connect_args={"connect_timeout": 2},
+    )
+    try:
+        with admin.connect() as connection:
+            exists = connection.execute(
+                text("SELECT 1 FROM pg_database WHERE datname = :name"), {"name": url.database}
+            ).scalar()
+            if not exists:
+                connection.execute(text(f'CREATE DATABASE "{url.database}"'))
+    except OperationalError as error:
+        message = (
+            "Postgres is not reachable. Start it with: scripts/dev_services.ps1 start "
+            f"({str(error.orig).strip().splitlines()[-1]})"
+        )
+        if os.environ.get("CI") == "true":
+            pytest.fail(message, pytrace=False)
+        pytest.skip(message)
+    finally:
+        admin.dispose()
+    return url
+
+
+@pytest.fixture(scope="session")
+def _migrated_test_database(_test_database_url: URL) -> Iterator[None]:
+    """Point the program at the test database and migrate it once per session."""
+    from research_assistant.db.migrate import upgrade_database
+    from research_assistant.db.session import get_engine
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("DATABASE_URL", _test_database_url.render_as_string(hide_password=False))
+        get_settings.cache_clear()
+        get_engine.cache_clear()
+        upgrade_database()
+        yield
+        get_engine().dispose()
+        get_engine.cache_clear()
+        get_settings.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _clean_environment(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[None]:
+    """No variable from the machine reaches a test; the settings cache starts empty.
+
+    Integration tests get the service addresses CI provides, with the database
+    replaced by the test database, which is migrated and emptied first.
+    """
+    for name in Settings.model_fields:
+        monkeypatch.delenv(name.upper(), raising=False)
+    monkeypatch.setenv("APP_ENV", "test")
+    if _is_integration(request):
+        test_url = request.getfixturevalue("_test_database_url")
+        request.getfixturevalue("_migrated_test_database")
+        if "QDRANT_URL" in _SERVICE_VARIABLES:
+            monkeypatch.setenv("QDRANT_URL", _SERVICE_VARIABLES["QDRANT_URL"])
+        monkeypatch.setenv("DATABASE_URL", test_url.render_as_string(hide_password=False))
+        get_settings.cache_clear()
+        from research_assistant.db.session import get_engine
+
+        empty_all_tables(get_engine())
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+@pytest.fixture
+def db() -> Iterator[Session]:
+    from research_assistant.db.session import get_engine
+
+    with Session(get_engine(), expire_on_commit=False) as session:
+        yield session
+
+
+@pytest.fixture
+def make_user(db: Session) -> "Callable[..., User]":
+    from research_assistant.db.models import User
+
+    def make(email: str = "a@example.com") -> User:
+        user = User(email=email, password_hash="not-a-real-hash")
+        db.add(user)
+        db.commit()
+        return user
+
+    return make
