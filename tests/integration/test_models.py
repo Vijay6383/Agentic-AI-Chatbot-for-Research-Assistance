@@ -78,7 +78,7 @@ def test_migrations_match_models(db):
     assert compare_metadata(MigrationContext.configure(db.connection()), Base.metadata) == []
 
 
-def test_session_scope_commits_and_keeps_objects_readable():
+def test_session_scope_commits_and_keeps_objects_readable(db):
     with session_scope() as session:
         user = User(email="a@example.com", password_hash="x")
         session.add(user)
@@ -87,7 +87,7 @@ def test_session_scope_commits_and_keeps_objects_readable():
         assert session.scalars(select(User)).one().id == user.id
 
 
-def test_session_scope_rolls_back_on_an_exception():
+def test_session_scope_rolls_back_on_an_exception(db):
     with pytest.raises(RuntimeError), session_scope() as session:
         session.add(User(email="a@example.com", password_hash="x"))
         session.flush()

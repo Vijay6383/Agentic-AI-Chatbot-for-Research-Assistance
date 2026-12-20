@@ -36,6 +36,11 @@ def derive_test_url(configured_url: str) -> URL:
     return url.set(database=f"{url.database}_test")
 
 
+def _configured_test_url() -> URL:
+    """The test database for the DATABASE_URL given by CI or the default; no connection."""
+    return derive_test_url(_SERVICE_VARIABLES.get("DATABASE_URL") or Settings().database_url)
+
+
 def refuse_unless_test_database(engine: Engine) -> None:
     if not (engine.url.database or "").endswith("_test"):
         raise RuntimeError(
@@ -59,8 +64,7 @@ def _is_integration(request: pytest.FixtureRequest) -> bool:
 @pytest.fixture(scope="session")
 def _test_database_url() -> URL:
     """Create the test database if needed. Skip (or fail in CI) when Postgres is down."""
-    configured = _SERVICE_VARIABLES.get("DATABASE_URL") or Settings().database_url
-    url = derive_test_url(configured)
+    url = _configured_test_url()
     admin = create_engine(
         url.set(database="postgres"),
         isolation_level="AUTOCOMMIT",
@@ -109,29 +113,31 @@ def _clean_environment(
 ) -> Iterator[None]:
     """No variable from the machine reaches a test; the settings cache starts empty.
 
-    Integration tests get the service addresses CI provides, with the database
-    replaced by the test database, which is migrated and emptied first.
+    In every folder the database address is the test database, so no test can reach the
+    real one by mistake. Nothing connects here: Postgres is needed only by tests that use
+    ``db`` (or open their own connection).
     """
     for name in Settings.model_fields:
         monkeypatch.delenv(name.upper(), raising=False)
     monkeypatch.setenv("APP_ENV", "test")
-    if _is_integration(request):
-        test_url = request.getfixturevalue("_test_database_url")
-        request.getfixturevalue("_migrated_test_database")
-        if "QDRANT_URL" in _SERVICE_VARIABLES:
-            monkeypatch.setenv("QDRANT_URL", _SERVICE_VARIABLES["QDRANT_URL"])
-        monkeypatch.setenv("DATABASE_URL", test_url.render_as_string(hide_password=False))
-        get_settings.cache_clear()
-        from research_assistant.db.session import get_engine
-
-        empty_all_tables(get_engine())
+    monkeypatch.setenv("DATABASE_URL", _configured_test_url().render_as_string(hide_password=False))
+    if _is_integration(request) and "QDRANT_URL" in _SERVICE_VARIABLES:
+        monkeypatch.setenv("QDRANT_URL", _SERVICE_VARIABLES["QDRANT_URL"])
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
 
 
 @pytest.fixture
-def db() -> Iterator[Session]:
+def _prepared_database(_migrated_test_database: None) -> None:
+    """The test database, migrated, with every table empty."""
+    from research_assistant.db.session import get_engine
+
+    empty_all_tables(get_engine())
+
+
+@pytest.fixture
+def db(_prepared_database: None) -> Iterator[Session]:
     from research_assistant.db.session import get_engine
 
     with Session(get_engine(), expire_on_commit=False) as session:
