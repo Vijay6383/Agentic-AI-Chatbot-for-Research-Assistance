@@ -74,3 +74,9 @@ def test_installed_copy_without_a_project_root_still_starts(tmp_path, monkeypatc
         assert get_settings().groq_api_key is None
     finally:
         get_settings.cache_clear()
+
+
+def test_qdrant_prefix_is_empty_unless_set(monkeypatch):
+    # The test fixture always sets it, so remove it here.
+    monkeypatch.delenv("QDRANT_PREFIX")
+    assert Settings().qdrant_prefix == ""

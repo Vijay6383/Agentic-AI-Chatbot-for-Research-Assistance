@@ -1,7 +1,12 @@
 """The embedder and the Qdrant index, against the real model and a running Qdrant."""
 
 import logging
+import os
+import shutil
 import socket
+import subprocess
+import sys
+import threading
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -13,7 +18,13 @@ from research_assistant.chunking.model import Chunk
 from research_assistant.config import Settings
 from research_assistant.search import embedder as embedder_module
 from research_assistant.search.embedder import Embedder
-from research_assistant.search.index import ChunkIndex, chunk_id, indexed_text
+from research_assistant.search.index import (
+    ChunkIndex,
+    IndexMismatchError,
+    chunk_id,
+    embedding_text,
+    indexed_text,
+)
 
 QUERY_INSTRUCTION = "Represent this sentence for searching relevant passages: "
 CAR_TEXT = "The car engine needed new oil, so the mechanic repaired the vehicle."
@@ -147,19 +158,65 @@ def test_embedder_loads_without_network(embedder, monkeypatch):
     assert len(offline.embed_query("hello")) == 384
 
 
-def test_embedder_downloads_only_when_local_files_are_missing(monkeypatch, tmp_path):
-    calls: list[bool] = []
+def _fake_text_embedding(calls: list[bool], local_error: Exception) -> Any:
     real = embedder_module.TextEmbedding
 
     def fake(*args: Any, **kwargs: Any) -> Any:
         calls.append(bool(kwargs.get("local_files_only")))
         if kwargs.get("local_files_only"):
-            raise ValueError("not in the cache")
+            raise local_error
         return real(*args, **{**kwargs, "cache_dir": str(Settings().models_dir.expanduser())})
 
-    monkeypatch.setattr(embedder_module, "TextEmbedding", fake)
+    return fake
+
+
+def test_embedder_downloads_only_when_fastembed_says_the_model_is_missing(monkeypatch, tmp_path):
+    calls: list[bool] = []
+    error = ValueError("Could not load model BAAI/bge-small-en-v1.5 from any source.")
+    monkeypatch.setattr(embedder_module, "TextEmbedding", _fake_text_embedding(calls, error))
     Embedder("BAAI/bge-small-en-v1.5", tmp_path)
     assert calls == [True, False]
+
+
+@pytest.mark.parametrize("error", [PermissionError("denied"), OSError("disk"), Exception("boom")])
+def test_embedder_shows_other_load_errors_and_does_not_download(monkeypatch, tmp_path, error):
+    calls: list[bool] = []
+    monkeypatch.setattr(embedder_module, "TextEmbedding", _fake_text_embedding(calls, error))
+    with pytest.raises(type(error)) as caught:
+        Embedder("BAAI/bge-small-en-v1.5", tmp_path)
+    assert caught.value is error
+    assert calls == [True]
+
+
+def test_corrupt_model_file_is_reported_not_downloaded_again(embedder, tmp_path, monkeypatch):
+    shutil.copytree(
+        embedder.models_dir / "models--Qdrant--bge-small-en-v1.5-onnx-Q",
+        tmp_path / "models--Qdrant--bge-small-en-v1.5-onnx-Q",
+    )
+    tokenizer = next(tmp_path.glob("models--*/snapshots/*/tokenizer.json"))
+    tokenizer.write_bytes(b"x" * tokenizer.stat().st_size)  # same size, so it looks complete
+
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("a download was attempted")
+
+    monkeypatch.setattr(socket, "getaddrinfo", refuse)
+    with pytest.raises(Exception, match="expected value"):
+        Embedder(embedder.model_name, tmp_path)
+
+
+@pytest.mark.parametrize("import_hub_first", [False, True])
+def test_hugging_face_telemetry_and_symlink_warning_are_off(import_hub_first):
+    code = (
+        ("import huggingface_hub\n" if import_hub_first else "")
+        + "import research_assistant.search.embedder\n"
+        + "import huggingface_hub.constants as c\n"
+        + "print(c.HF_HUB_DISABLE_TELEMETRY, c.HF_HUB_DISABLE_SYMLINKS_WARNING)"
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("HF_", "DISABLE_TELEMETRY"))}
+    result = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True
+    )
+    assert result.stdout.split() == ["True", "True"]
 
 
 # --- names and the setup of the collection ---
@@ -394,3 +451,144 @@ def test_collection_with_a_very_long_name_works(qdrant, embedder, alice):
     assert index.keyword(alice, "car", 5, None) == [chunk_id(doc, long_chunker, 0)]
     assert index.meaning(alice, "car", 5, None) == [chunk_id(doc, long_chunker, 0)]
     delete_test_qdrant_objects(qdrant)
+
+
+# --- the embedded text includes title and section ---
+
+
+def _first(index: ChunkIndex, user: UUID, query: str) -> UUID:
+    return index.meaning(user, query, 1, None)[0]
+
+
+def test_title_is_part_of_what_is_embedded(index, alice):
+    body = "It entered production in 1998 and was exported to many countries."
+    beetle, tulip = uuid4(), uuid4()
+    for doc, title in ((beetle, "The Volkswagen Beetle car"), (tulip, "Growing tulip flowers")):
+        index.add(user_id=alice, document_id=doc, title=title, chunks=make_chunks(body))
+    assert _first(index, alice, "Volkswagen Beetle") == ids_of(beetle, 0)[0]
+    assert _first(index, alice, "tulip flowers") == ids_of(tulip, 0)[0]
+
+
+def test_section_is_part_of_what_is_embedded(index, alice):
+    body = "It entered production in 1998 and was exported to many countries."
+    doc = uuid4()
+    chunks = [make_chunk(0, body, "Volkswagen Beetle car"), make_chunk(1, body, "Growing tulip")]
+    index.add(user_id=alice, document_id=doc, title="Notes", chunks=chunks)
+    assert _first(index, alice, "Volkswagen Beetle") == ids_of(doc, 0)[0]
+    assert _first(index, alice, "growing tulip") == ids_of(doc, 1)[0]
+
+
+def test_a_long_title_never_pushes_the_end_of_the_passage_out(embedder):
+    passage = " ".join(f"word{n}" for n in range(60))
+    long_title = "title " * 600
+    chunk = make_chunk(0, passage, "section " * 600)
+    text = embedding_text(embedder, long_title, chunk)
+    assert embedder.count_tokens(text) <= 512
+    assert text.endswith(passage)
+    assert text.startswith("title")
+
+
+def test_short_title_and_section_are_kept_whole(embedder):
+    chunk = make_chunk(0, "Body text", "Intro")
+    assert embedding_text(embedder, "Title", chunk) == indexed_text("Title", chunk)
+
+
+def test_keyword_text_keeps_a_long_title_in_full(index, alice, qdrant):
+    title = "title " * 600
+    doc = uuid4()
+    index.add(user_id=alice, document_id=doc, title=title, chunks=make_chunks("Body"))
+    point = qdrant.retrieve(index.collection, [str(chunk_id(doc, "structural-v1", 0))])[0]
+    assert point.payload["keyword_text"] == title + "\nBody"
+
+
+# --- ensure is safe when several programs start together ---
+
+
+def _ensure_together(
+    index: ChunkIndex, barrier: threading.Barrier, errors: list[BaseException]
+) -> None:
+    barrier.wait()
+    try:
+        index.ensure()
+    except BaseException as error:
+        errors.append(error)
+
+
+def test_ensure_from_many_threads_at_once(qdrant, embedder):
+    for attempt in range(8):
+        indexes = [ChunkIndex(qdrant, embedder, f"race{attempt}") for _ in range(8)]
+        barrier = threading.Barrier(len(indexes))
+        errors: list[BaseException] = []
+        threads = [
+            threading.Thread(target=_ensure_together, args=(index, barrier, errors))
+            for index in indexes
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert errors == []
+        names = {a.alias_name: a.collection_name for a in qdrant.get_aliases().aliases}
+        assert names[indexes[0].alias] in {i.collection for i in indexes}
+        assert set(qdrant.get_collection(indexes[0].collection).payload_schema) == {
+            "user_id",
+            "document_id",
+            "keyword_text",
+        }
+        delete_test_qdrant_objects(qdrant)
+
+
+# --- ensure checks what is already there ---
+
+
+def test_fresh_collection_has_the_settings_ensure_asks_for(index, qdrant, caplog):
+    schema = qdrant.get_collection(index.collection).payload_schema
+    assert schema["user_id"].params.is_tenant is True
+    text = schema["keyword_text"].params
+    assert text.tokenizer == models.TokenizerType.WORD
+    assert text.lowercase is True
+    assert text.stopwords == models.Language.ENGLISH
+    assert text.stemmer.language == models.SnowballLanguage.ENGLISH
+    assert text.scoring is not None
+    with caplog.at_level(logging.WARNING, logger="research_assistant.search.index"):
+        index.ensure()
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize(
+    "vectors",
+    [
+        models.VectorParams(size=8, distance=models.Distance.COSINE),
+        models.VectorParams(size=384, distance=models.Distance.DOT),
+        {"named": models.VectorParams(size=384, distance=models.Distance.COSINE)},
+    ],
+)
+def test_ensure_refuses_a_collection_with_other_vectors(embedder, qdrant, vectors):
+    index = ChunkIndex(qdrant, embedder, "structural-v1")
+    qdrant.create_collection(index.collection, vectors_config=vectors)
+    try:
+        with pytest.raises(IndexMismatchError, match="reindex") as caught:
+            index.ensure()
+        assert index.collection in str(caught.value)
+    finally:
+        delete_test_qdrant_objects(qdrant)
+
+
+def test_ensure_warns_about_an_index_with_other_settings_and_keeps_it(index, qdrant, caplog):
+    qdrant.create_payload_index(
+        index.collection,
+        "keyword_text",
+        field_schema=models.TextIndexParams(type=models.TextIndexType.TEXT, lowercase=False),
+    )
+    qdrant.create_payload_index(
+        index.collection,
+        "user_id",
+        field_schema=models.KeywordIndexParams(type=models.KeywordIndexType.KEYWORD),
+    )
+    with caplog.at_level(logging.WARNING, logger="research_assistant.search.index"):
+        index.ensure()
+    assert "keyword_text" in caplog.text
+    assert "user_id" in caplog.text
+    assert "reindex" in caplog.text
+    schema = qdrant.get_collection(index.collection).payload_schema
+    assert schema["keyword_text"].params.lowercase is False

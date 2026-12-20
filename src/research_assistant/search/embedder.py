@@ -4,6 +4,7 @@ import logging
 import os
 from pathlib import Path
 
+import huggingface_hub.constants
 from fastembed import TextEmbedding
 from tokenizers import Tokenizer
 
@@ -25,6 +26,9 @@ class Embedder:
         self.models_dir = models_dir.expanduser()
         self._model = _load(model_name, self.models_dir)
         self.dimension: int = self._model.embedding_size
+        # How many tokens (special tokens included) the model reads; the rest is cut off.
+        truncation = self._model.model.tokenizer.truncation  # type: ignore[attr-defined]
+        self.max_tokens: int = truncation["max_length"]
         # FastEmbed's own tokenizer cuts every text at 512 tokens, so it cannot say that a
         # text is too long. This copy counts all of it.
         counter = Tokenizer.from_str(self._model.model.tokenizer.to_str())  # type: ignore[attr-defined]
@@ -45,13 +49,30 @@ class Embedder:
         return len(self._counter.encode(text, add_special_tokens=True).ids)
 
 
+def _silence_hugging_face() -> None:
+    """No usage report to Hugging Face, and no Windows symlink warning in the output.
+
+    huggingface_hub reads these two variables once, when it is first imported, and it may
+    have been imported already (by FastEmbed, Docling or the program itself). So the values
+    the library holds are set too.
+    """
+    os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+    os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
+    huggingface_hub.constants.HF_HUB_DISABLE_TELEMETRY = True
+    huggingface_hub.constants.HF_HUB_DISABLE_SYMLINKS_WARNING = True
+
+
+_silence_hugging_face()
+
+
 def _load(model_name: str, models_dir: Path) -> TextEmbedding:
-    # No usage report to Hugging Face, and no Windows symlink warning in the output.
-    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
-    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
     cache_dir = str(models_dir)
     try:
         return TextEmbedding(model_name, cache_dir=cache_dir, local_files_only=True)
-    except Exception:  # FastEmbed raises different errors for a missing or half-made model
-        logger.info("Model %s is not in %s; downloading it", model_name, models_dir)
+    except ValueError as error:
+        # FastEmbed raises this when the model is missing, incomplete or has the wrong file
+        # sizes. Any other error (a corrupt file, no permission) is not fixed by downloading.
+        if not str(error).startswith("Could not load model"):
+            raise
+        logger.warning("Model %s is not complete in %s; downloading it", model_name, models_dir)
         return TextEmbedding(model_name, cache_dir=cache_dir)
