@@ -8,6 +8,10 @@
 .NOTES
   Uses the programs unpacked in .local\ (never downloads anything). Both services
   listen on 127.0.0.1 only. The password "assistant" is a local development value.
+  For testing the script itself, these environment variables can be set:
+  DEV_SERVICES_STATE (folder for data, logs and the process record, default .local),
+  DEV_SERVICES_PG_PORT, DEV_SERVICES_QDRANT_PORT (Qdrant also uses that port + 1 for
+  gRPC) and DEV_SERVICES_PG_CTL (path of the pg_ctl program).
 #>
 param(
     [Parameter(Mandatory = $true, Position = 0)]
@@ -21,17 +25,44 @@ $Root = Split-Path -Parent $PSScriptRoot
 $Local = Join-Path $Root '.local'
 $PgBin = Join-Path $Local 'postgres\pgsql\bin'
 $QdrantExe = Join-Path $Local 'qdrant\qdrant.exe'
-$DataDir = Join-Path $Local 'data'
+$State = $Local
+if ($env:DEV_SERVICES_STATE) { $State = $env:DEV_SERVICES_STATE }
+$DataDir = Join-Path $State 'data'
 $PgData = Join-Path $DataDir 'postgres'
 $QdrantData = Join-Path $DataDir 'qdrant'
-$LogDir = Join-Path $Local 'logs'
+$LogDir = Join-Path $State 'logs'
 $PidFile = Join-Path $DataDir 'services.json'
+$PgCtl = Join-Path $PgBin 'pg_ctl.exe'
+if ($env:DEV_SERVICES_PG_CTL) { $PgCtl = $env:DEV_SERVICES_PG_CTL }
 
 $PgPort = 5433
+if ($env:DEV_SERVICES_PG_PORT) { $PgPort = [int]$env:DEV_SERVICES_PG_PORT }
 $QdrantPort = 6333
+if ($env:DEV_SERVICES_QDRANT_PORT) { $QdrantPort = [int]$env:DEV_SERVICES_QDRANT_PORT }
+$QdrantGrpcPort = $QdrantPort + 1
 $DbName = 'assistant'
 $DbUser = 'assistant'
 $DbPassword = 'assistant'
+
+# Run a program and return its exit code and output. In Windows PowerShell 5.1 a line
+# on stderr would otherwise become a terminating error under ErrorActionPreference Stop.
+function Invoke-Native([string]$Exe, [string[]]$Arguments) {
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $code = -1
+    $out = @()
+    try {
+        $out = @(& $Exe @Arguments 2>&1 | ForEach-Object { "$_" })
+        $code = $LASTEXITCODE
+    }
+    catch {
+        $out = @("$_")
+    }
+    finally {
+        $ErrorActionPreference = $old
+    }
+    return [pscustomobject]@{ Code = $code; Output = $out }
+}
 
 function Show-MissingDownloads {
     $missing = @()
@@ -62,36 +93,63 @@ function Test-PortInUse([int]$Port) {
     }
 }
 
+# The record of what this script started. An unreadable file counts as "no record".
 function Read-Recorded {
-    if (Test-Path $PidFile) {
-        return (Get-Content $PidFile -Raw | ConvertFrom-Json)
+    if (-not (Test-Path $PidFile)) { return $null }
+    try {
+        $data = Get-Content $PidFile -Raw | ConvertFrom-Json
+        if ($null -eq $data) { throw 'empty' }
+        return $data
     }
-    return $null
+    catch {
+        Write-Host "Note: $PidFile could not be read, so it is treated as empty. Programs started earlier by this script may still be running."
+        return $null
+    }
 }
 
 # A recorded process counts only if the id AND the start time still match.
+# If the start time cannot be read (for example a protected process), it is not ours.
 function Get-OurProcess($Entry) {
     if ($null -eq $Entry) { return $null }
-    $p = Get-Process -Id $Entry.pid -ErrorAction SilentlyContinue
-    if ($null -eq $p) { return $null }
-    if ($p.StartTime.ToUniversalTime().ToString('o') -ne $Entry.started) { return $null }
-    return $p
+    try {
+        $p = Get-Process -Id ([int]$Entry.pid) -ErrorAction Stop
+        if ($p.StartTime.ToUniversalTime().ToString('o') -ne $Entry.started) { return $null }
+        return $p
+    }
+    catch {
+        return $null
+    }
 }
 
-function Save-Recorded([string]$Name, $Process) {
+function Write-Recorded($Data) {
+    New-Item -ItemType Directory -Force $DataDir | Out-Null
+    if ($Data.Count -eq 0) {
+        Remove-Item $PidFile -Force -ErrorAction SilentlyContinue
+        return
+    }
+    $tmp = "$PidFile.tmp"
+    $Data | ConvertTo-Json -Depth 4 | Set-Content -Path $tmp -Encoding ASCII
+    Move-Item -Path $tmp -Destination $PidFile -Force
+}
+
+function Get-RecordedTable {
     $data = @{}
     $old = Read-Recorded
     if ($null -ne $old) {
         foreach ($prop in $old.PSObject.Properties) { $data[$prop.Name] = $prop.Value }
     }
+    return $data
+}
+
+function Save-Recorded([string]$Name, $Process) {
+    $data = Get-RecordedTable
     $data[$Name] = @{ pid = $Process.Id; started = $Process.StartTime.ToUniversalTime().ToString('o') }
-    New-Item -ItemType Directory -Force $DataDir | Out-Null
-    $data | ConvertTo-Json -Depth 4 | Set-Content -Path $PidFile -Encoding ASCII
+    Write-Recorded $data
 }
 
 function Test-PostgresReady {
-    & (Join-Path $PgBin 'pg_isready.exe') -h 127.0.0.1 -p $PgPort 2>&1 | Out-Null
-    return ($LASTEXITCODE -eq 0)
+    $r = Invoke-Native (Join-Path $PgBin 'pg_isready.exe') @('-h', '127.0.0.1', '-p', "$PgPort")
+    return ($r.Code -eq 0)
 }
 
 function Test-QdrantReady {
@@ -104,14 +162,43 @@ function Test-QdrantReady {
     }
 }
 
-function Wait-Until([scriptblock]$Check, [string]$Name, [string]$LogFile, [int]$Seconds = 60) {
+function Get-ServiceStates {
+    $recorded = Read-Recorded
+    $pg = Get-OurProcess $recorded.postgres
+    $qd = Get-OurProcess $recorded.qdrant
+    return @{ recorded = $recorded; pg = $pg; qd = $qd }
+}
+
+# Print an error, say which services are still running, and exit.
+function Stop-WithError([string]$Message) {
+    Write-Host "ERROR: $Message"
+    $s = Get-ServiceStates
+    $running = @()
+    if ($null -ne $s.pg) { $running += "postgres (pid $($s.pg.Id))" }
+    if ($null -ne $s.qd) { $running += "qdrant (pid $($s.qd.Id))" }
+    if ($running.Count -gt 0) {
+        Write-Host ("Still running, started by this script: " + ($running -join ', ') + '. Run "stop" to stop them.')
+    }
+    else {
+        Write-Host 'Nothing started by this script is still running.'
+    }
+    exit 1
+}
+
+# Wait until Check passes. Fails at once if any watched process has exited.
+function Wait-Until([scriptblock]$Check, [string]$Name, $Watch, [int]$Seconds = 60) {
     $deadline = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $deadline) {
         if (& $Check) { return }
-        Start-Sleep -Milliseconds 500
+        foreach ($w in $Watch) {
+            if ($null -ne $w.Process -and $w.Process.HasExited) {
+                Stop-WithError "$($w.Name) stopped right after starting (exit code $($w.Process.ExitCode)). See $($w.Hint)"
+            }
+        }
+        Start-Sleep -Milliseconds 300
     }
-    Write-Host "ERROR: $Name did not answer within $Seconds seconds. See the log: $LogFile"
-    exit 1
+    $hint = ($Watch | Where-Object { $_.Name -eq $Name }).Hint
+    Stop-WithError "$Name did not answer within $Seconds seconds. See $hint"
 }
 
 function Initialize-Postgres {
@@ -120,10 +207,10 @@ function Initialize-Postgres {
     $pwFile = Join-Path $DataDir 'pg_password.tmp'
     Set-Content -Path $pwFile -Value $DbPassword -Encoding ASCII
     try {
-        & (Join-Path $PgBin 'initdb.exe') -D $PgData -U $DbUser -E UTF8 --locale=C --auth=scram-sha-256 "--pwfile=$pwFile" | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host 'ERROR: initdb failed. Delete .local\data\postgres and try again.'
-            exit 1
+        $r = Invoke-Native (Join-Path $PgBin 'initdb.exe') @('-D', $PgData, '-U', $DbUser, '-E', 'UTF8', '--locale=C', '--auth=scram-sha-256', "--pwfile=$pwFile")
+        if ($r.Code -ne 0) {
+            $details = ($r.Output | Select-Object -Last 3) -join ' '
+            Stop-WithError "initdb failed. Delete $PgData and try again. Details: $details"
         }
     }
     finally {
@@ -134,14 +221,11 @@ function Initialize-Postgres {
 function New-DatabaseIfMissing {
     $env:PGPASSWORD = $DbPassword
     try {
-        $psql = Join-Path $PgBin 'psql.exe'
-        $exists = & $psql -h 127.0.0.1 -p $PgPort -U $DbUser -d postgres -tA -c "SELECT 1 FROM pg_database WHERE datname = '$DbName'"
-        if ("$exists".Trim() -ne '1') {
-            & (Join-Path $PgBin 'createdb.exe') -h 127.0.0.1 -p $PgPort -U $DbUser $DbName
-            if ($LASTEXITCODE -ne 0) {
-                Write-Host "ERROR: could not create the $DbName database."
-                exit 1
-            }
+        $r = Invoke-Native (Join-Path $PgBin 'psql.exe') @('-h', '127.0.0.1', '-p', "$PgPort", '-U', $DbUser, '-d', 'postgres', '-tA', '-c', "SELECT 1 FROM pg_database WHERE datname = '$DbName'")
+        if ($r.Code -ne 0) { Stop-WithError "could not ask Postgres about the $DbName database: $($r.Output -join ' ')" }
+        if ((($r.Output -join '').Trim()) -ne '1') {
+            $c = Invoke-Native (Join-Path $PgBin 'createdb.exe') @('-h', '127.0.0.1', '-p', "$PgPort", '-U', $DbUser, $DbName)
+            if ($c.Code -ne 0) { Stop-WithError "could not create the $DbName database: $($c.Output -join ' ')" }
         }
     }
     finally {
@@ -152,89 +236,135 @@ function New-DatabaseIfMissing {
 function Start-Services {
     Show-MissingDownloads
     New-Item -ItemType Directory -Force $DataDir, $QdrantData, $LogDir | Out-Null
-    $recorded = Read-Recorded
+    $s = Get-ServiceStates
+    $pg = $s.pg
+    $qd = $s.qd
 
-    # Postgres
-    $pg = Get-OurProcess $recorded.postgres
-    if ($null -eq $pg) {
-        if (Test-PortInUse $PgPort) {
-            Write-Host "ERROR: port $PgPort is already used by another program. Stop it or free the port, then run start again. Nothing was changed."
-            exit 1
-        }
-    }
-    # Qdrant
-    $qd = Get-OurProcess $recorded.qdrant
+    # Check every port before anything starts, so a refusal changes nothing.
+    $busy = @()
+    if ($null -eq $pg -and (Test-PortInUse $PgPort)) { $busy += "$PgPort (Postgres)" }
     if ($null -eq $qd) {
-        if (Test-PortInUse $QdrantPort) {
-            Write-Host "ERROR: port $QdrantPort is already used by another program. Stop it or free the port, then run start again. Nothing was changed."
-            exit 1
-        }
+        if (Test-PortInUse $QdrantPort) { $busy += "$QdrantPort (Qdrant)" }
+        if (Test-PortInUse $QdrantGrpcPort) { $busy += "$QdrantGrpcPort (Qdrant gRPC)" }
+    }
+    if ($busy.Count -gt 0) {
+        Stop-WithError ("port(s) already used by another program: " + ($busy -join ', ') + '. Stop that program or free the port, then run start again. Nothing was changed.')
     }
 
+    $pgProc = $pg
     if ($null -eq $pg) {
         Initialize-Postgres
-        $pgLog = Join-Path $LogDir 'postgres.log'
-        $pgArgs = @('-D', "`"$PgData`"", '-p', "$PgPort", '-c', 'listen_addresses=127.0.0.1')
-        $pgProc = Start-Process -FilePath (Join-Path $PgBin 'postgres.exe') -ArgumentList $pgArgs `
+        $pgProc = Start-Process -FilePath (Join-Path $PgBin 'postgres.exe') `
+            -ArgumentList @('-D', "`"$PgData`"", '-p', "$PgPort", '-c', 'listen_addresses=127.0.0.1') `
             -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $LogDir 'postgres.out.log') `
-            -RedirectStandardError $pgLog
+            -RedirectStandardError (Join-Path $LogDir 'postgres.log')
+        $null = $pgProc.Handle # keep the handle so the exit code can be read later
         Save-Recorded 'postgres' $pgProc
     }
+    $qdProc = $qd
     if ($null -eq $qd) {
         $env:QDRANT__SERVICE__HOST = '127.0.0.1'
         $env:QDRANT__SERVICE__HTTP_PORT = "$QdrantPort"
-        $env:QDRANT__SERVICE__GRPC_PORT = '6334'
+        $env:QDRANT__SERVICE__GRPC_PORT = "$QdrantGrpcPort"
         $env:QDRANT__STORAGE__STORAGE_PATH = $QdrantData
         $env:QDRANT__STORAGE__SNAPSHOTS_PATH = (Join-Path $QdrantData 'snapshots')
         $env:QDRANT__TELEMETRY_DISABLED = 'true'
-        $qdLog = Join-Path $LogDir 'qdrant.log'
-        $qdProc = Start-Process -FilePath $QdrantExe -WorkingDirectory $Local `
-            -WindowStyle Hidden -PassThru -RedirectStandardOutput $qdLog `
+        $qdProc = Start-Process -FilePath $QdrantExe -WorkingDirectory $State `
+            -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $LogDir 'qdrant.log') `
             -RedirectStandardError (Join-Path $LogDir 'qdrant.err.log')
+        $null = $qdProc.Handle
         Save-Recorded 'qdrant' $qdProc
     }
 
-    Wait-Until { Test-PostgresReady } 'Postgres' (Join-Path $LogDir 'postgres.log')
+    $pgWatch = @{ Name = 'Postgres'; Process = $pgProc; Hint = (Join-Path $LogDir 'postgres.log') }
+    $qdWatch = @{ Name = 'Qdrant'; Process = $qdProc; Hint = ((Join-Path $LogDir 'qdrant.err.log') + ' and ' + (Join-Path $LogDir 'qdrant.log')) }
+    Wait-Until { Test-PostgresReady } 'Postgres' @($pgWatch, $qdWatch)
     New-DatabaseIfMissing
-    Wait-Until { Test-QdrantReady } 'Qdrant' (Join-Path $LogDir 'qdrant.log')
+    Wait-Until { Test-QdrantReady } 'Qdrant' @($pgWatch, $qdWatch)
     Show-Status
 }
 
 function Show-Status {
-    $recorded = Read-Recorded
+    $s = Get-ServiceStates
     $pgState = 'stopped'
     if (Test-PostgresReady) { $pgState = 'running' }
     $qdState = 'stopped'
     if (Test-QdrantReady) { $qdState = 'running' }
     $pgPid = ''
-    if ($null -ne (Get-OurProcess $recorded.postgres)) { $pgPid = " (started by this script, pid $($recorded.postgres.pid))" }
+    if ($null -ne $s.pg) { $pgPid = " (started by this script, pid $($s.pg.Id))" }
     $qdPid = ''
-    if ($null -ne (Get-OurProcess $recorded.qdrant)) { $qdPid = " (started by this script, pid $($recorded.qdrant.pid))" }
+    if ($null -ne $s.qd) { $qdPid = " (started by this script, pid $($s.qd.Id))" }
     Write-Host "postgres: $pgState on 127.0.0.1:$PgPort$pgPid"
     Write-Host "qdrant:   $qdState on 127.0.0.1:$QdrantPort$qdPid"
 }
 
+function Wait-ProcessGone($Entry, [int]$Seconds) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $deadline) {
+        if ($null -eq (Get-OurProcess $Entry)) { return $true }
+        Start-Sleep -Milliseconds 300
+    }
+    return ($null -eq (Get-OurProcess $Entry))
+}
+
+function Stop-ByForce($Entry) {
+    $p = Get-OurProcess $Entry
+    if ($null -eq $p) { return }
+    try { Stop-Process -Id $p.Id -Force -ErrorAction Stop } catch { }
+}
+
+# Stop one recorded service. Returns $true when it is gone.
+function Stop-Postgres($Entry) {
+    if ($null -eq (Get-OurProcess $Entry)) {
+        Write-Host 'postgres: nothing of ours to stop'
+        return $true
+    }
+    $r = Invoke-Native $PgCtl @('stop', '-D', $PgData, '-m', 'fast', '-w', '-t', '30')
+    $note = ''
+    if ($r.Code -ne 0) {
+        $first = ($r.Output | Select-Object -First 1)
+        $note = " (pg_ctl stop failed: $first)"
+    }
+    if (-not (Wait-ProcessGone $Entry 5)) {
+        if ($r.Code -eq 0) { $note = ' (pg_ctl reported success but the process is still there)' }
+        Stop-ByForce $Entry
+        if (Wait-ProcessGone $Entry 10) {
+            Write-Host "postgres: stopped by ending the process$note"
+            return $true
+        }
+        Write-Host "postgres: STILL RUNNING, it could not be stopped$note"
+        return $false
+    }
+    Write-Host "postgres: stopped$note"
+    return $true
+}
+
+function Stop-Qdrant($Entry) {
+    if ($null -eq (Get-OurProcess $Entry)) {
+        Write-Host 'qdrant:   nothing of ours to stop'
+        return $true
+    }
+    Stop-ByForce $Entry
+    if (Wait-ProcessGone $Entry 10) {
+        Write-Host 'qdrant:   stopped'
+        return $true
+    }
+    Write-Host 'qdrant:   STILL RUNNING, it could not be stopped'
+    return $false
+}
+
 function Stop-Services {
     $recorded = Read-Recorded
-    $pg = Get-OurProcess $recorded.postgres
-    if ($null -ne $pg) {
-        # Ask Postgres to shut down cleanly, then make sure the process is gone.
-        & (Join-Path $PgBin 'pg_ctl.exe') stop -D $PgData -m fast 2>&1 | Out-Null
-        if ($null -ne (Get-OurProcess $recorded.postgres)) { Stop-Process -Id $pg.Id -Force }
-        Write-Host 'postgres: stopped'
-    }
-    else {
-        Write-Host 'postgres: nothing of ours to stop'
-    }
-    $qd = Get-OurProcess $recorded.qdrant
-    if ($null -ne $qd) {
-        Stop-Process -Id $qd.Id -Force
-        Write-Host 'qdrant:   stopped'
-    }
-    else {
-        Write-Host 'qdrant:   nothing of ours to stop'
-    }
-    Remove-Item $PidFile -Force -ErrorAction SilentlyContinue
+    $pgOk = $false
+    $qdOk = $false
+    try { $pgOk = Stop-Postgres $recorded.postgres } catch { Write-Host "postgres: could not be stopped: $_" }
+    try { $qdOk = Stop-Qdrant $recorded.qdrant } catch { Write-Host "qdrant:   could not be stopped: $_" }
+    # Keep the record of anything that is still running.
+    $left = @{}
+    if (-not $pgOk -and $null -ne $recorded.postgres) { $left['postgres'] = $recorded.postgres }
+    if (-not $qdOk -and $null -ne $recorded.qdrant) { $left['qdrant'] = $recorded.qdrant }
+    Write-Recorded $left
+    if (-not ($pgOk -and $qdOk)) { exit 1 }
 }
 
 switch ($Action) {

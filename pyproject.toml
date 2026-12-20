@@ -70,7 +70,7 @@ addopts = "-ra"
 
 [tool.ruff]
 line-length = 100
-extend-exclude = ["app.py", "venv", ".local"]
+extend-exclude = ["app.py", "venv", ".local", "*.md"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
