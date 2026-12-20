@@ -233,6 +233,36 @@ function New-DatabaseIfMissing {
     }
 }
 
+# Start a program that keeps running after this script ends, and return its process.
+# Start-Process would hand the new program this script's open handles, among them the pipe
+# that carries this script's output. A caller reading that pipe (a shell pipeline, captured
+# output) would then wait for as long as the program runs. A process made through WMI
+# inherits nothing, so the output goes to log files through cmd.exe instead.
+function Start-Detached([string]$Exe, [string]$Arguments, [hashtable]$Environment, [string]$OutLog, [string]$ErrLog) {
+    $sets = ($Environment.GetEnumerator() | ForEach-Object { "set `"$($_.Key)=$($_.Value)`" && " }) -join ''
+    $inner = "$sets`"$Exe`" $Arguments > `"$OutLog`" 2> `"$ErrLog`""
+    $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+        CommandLine      = "cmd.exe /d /s /c `"$inner`""
+        CurrentDirectory = $State
+    }
+    if ($created.ReturnValue -ne 0) { Stop-WithError "could not start $Exe (WMI error $($created.ReturnValue))" }
+    $shell = Get-Process -Id $created.ProcessId
+    $null = $shell.Handle # keep the handle so the exit code can be read later
+    # cmd.exe waits for the program; the program itself is what has to be recorded and stopped.
+    $name = [System.IO.Path]::GetFileName($Exe)
+    $deadline = (Get-Date).AddSeconds(5)
+    do {
+        $child = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($shell.Id) AND Name='$name'" | Select-Object -First 1
+        if ($null -ne $child) {
+            $program = Get-Process -Id $child.ProcessId
+            $null = $program.Handle
+            return $program
+        }
+        Start-Sleep -Milliseconds 100
+    } while ((Get-Date) -lt $deadline -and -not $shell.HasExited)
+    return $shell # the program ended at once; its exit code is the one cmd.exe reports
+}
+
 function Start-Services {
     Show-MissingDownloads
     New-Item -ItemType Directory -Force $DataDir, $QdrantData, $LogDir | Out-Null
@@ -254,28 +284,23 @@ function Start-Services {
     $pgProc = $pg
     if ($null -eq $pg) {
         Initialize-Postgres
-        $pgProc = Start-Process -FilePath (Join-Path $PgBin 'postgres.exe') `
-            -ArgumentList @('-D', "`"$PgData`"", '-p', "$PgPort", '-c', 'listen_addresses=127.0.0.1') `
-            -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $LogDir 'postgres.out.log') `
-            -RedirectStandardError (Join-Path $LogDir 'postgres.log')
-        $null = $pgProc.Handle # keep the handle so the exit code can be read later
+        $pgProc = Start-Detached (Join-Path $PgBin 'postgres.exe') "-D `"$PgData`" -p $PgPort -c listen_addresses=127.0.0.1" @{} `
+            (Join-Path $LogDir 'postgres.out.log') (Join-Path $LogDir 'postgres.log')
         Save-Recorded 'postgres' $pgProc
     }
     $qdProc = $qd
     if ($null -eq $qd) {
-        $env:QDRANT__SERVICE__HOST = '127.0.0.1'
-        $env:QDRANT__SERVICE__HTTP_PORT = "$QdrantPort"
-        $env:QDRANT__SERVICE__GRPC_PORT = "$QdrantGrpcPort"
         # The \\?\ form lifts Windows' 260-character path limit; without it Qdrant cannot
         # create the indexes of a collection with a long name.
         $QdrantFull = '\\?\' + [System.IO.Path]::GetFullPath($QdrantData)
-        $env:QDRANT__STORAGE__STORAGE_PATH = $QdrantFull
-        $env:QDRANT__STORAGE__SNAPSHOTS_PATH = ($QdrantFull + '\snapshots')
-        $env:QDRANT__TELEMETRY_DISABLED = 'true'
-        $qdProc = Start-Process -FilePath $QdrantExe -WorkingDirectory $State `
-            -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $LogDir 'qdrant.log') `
-            -RedirectStandardError (Join-Path $LogDir 'qdrant.err.log')
-        $null = $qdProc.Handle
+        $qdProc = Start-Detached $QdrantExe '' @{
+            QDRANT__SERVICE__HOST            = '127.0.0.1'
+            QDRANT__SERVICE__HTTP_PORT       = "$QdrantPort"
+            QDRANT__SERVICE__GRPC_PORT       = "$QdrantGrpcPort"
+            QDRANT__STORAGE__STORAGE_PATH    = $QdrantFull
+            QDRANT__STORAGE__SNAPSHOTS_PATH  = ($QdrantFull + '\snapshots')
+            QDRANT__TELEMETRY_DISABLED       = 'true'
+        } (Join-Path $LogDir 'qdrant.log') (Join-Path $LogDir 'qdrant.err.log')
         Save-Recorded 'qdrant' $qdProc
     }
 
