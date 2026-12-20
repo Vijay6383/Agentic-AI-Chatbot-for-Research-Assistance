@@ -155,3 +155,34 @@ def make_user(db: Session) -> "Callable[..., User]":
         return user
 
     return make
+
+
+@pytest.fixture
+def make_pdf(tmp_path: Path) -> Callable[[list[list[str]]], Path]:
+    """Build a PDF with one entry per page; each entry lists that page's lines of text.
+
+    An empty list makes an empty page.
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    from matplotlib import pyplot
+    from matplotlib.backends.backend_pdf import PdfPages
+
+    def make(pages: list[list[str]]) -> Path:
+        path = tmp_path / f"built-{len(list(tmp_path.glob('built-*.pdf')))}.pdf"
+        with PdfPages(path) as pdf:
+            for lines in pages:
+                figure = pyplot.figure()
+                for number, line in enumerate(lines):
+                    figure.text(0.1, 0.9 - 0.05 * number, line)
+                pdf.savefig(figure)
+                pyplot.close(figure)
+        return path
+
+    return make
+
+
+@pytest.fixture
+def two_page_pdf(make_pdf: Callable[[list[list[str]]], Path]) -> Path:
+    return make_pdf([["First page text"], ["Second page text"]])
