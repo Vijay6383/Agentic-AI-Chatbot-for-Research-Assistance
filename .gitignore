@@ -1,0 +1,20 @@
+# Python environments (packages never go in the system Python)
+venv/
+.venv/
+
+# Tools and services downloaded for this machine
+.local/
+
+# Secrets and local data
+.env
+data/
+
+# Working notes
+.superpowers/
+
+# Python caches
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
