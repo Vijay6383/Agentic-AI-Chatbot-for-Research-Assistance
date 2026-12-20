@@ -21,6 +21,7 @@ Decided by the owner:
 - Users upload documents, which are embedded and answered from using hybrid search.
 - It runs locally from the repo. There is no hosted version.
 - Separate services, with Qdrant for search and Postgres for everything else (approach B in section 4).
+- Tables are handled properly, using structural chunking.
 - The assistant handles whole-document requests such as "summarize this paper".
 - The full Docker setup is checked, and the demo recorded, on another computer of the owner's. Nothing is installed on the development server for this.
 - The [reference repo](https://github.com/ara-5/Enterprise-Agentic-RAG-Platform) is a source of ideas.
@@ -33,18 +34,19 @@ Everything else here is a proposal. The ones most worth checking are in section 
 
 1. A user uploads a PDF, Word, Markdown or text file and can ask about it as soon as processing finishes. Other files are not re-indexed.
 2. Search combines meaning and keywords, then reranks the results.
-3. Answers from documents cite the file and page. If the documents don't contain the answer, the assistant says so.
-4. The assistant can summarize a whole document, with page citations.
-5. Each user can only reach their own documents and chats.
-6. A public benchmark shows how much each search stage contributes, and anyone can rerun it.
-7. The existing features keep working: web search, Python with plots, streamed answers and clearing the chat.
-8. The whole system starts with one command and works without a GPU or a paid key. Chat needs either a free Groq key or Ollama.
+3. Questions about tables work: tables keep their rows, columns and headers from upload through to the answer.
+4. Answers from documents cite the file and page. If the documents don't contain the answer, the assistant says so.
+5. The assistant can summarize a whole document, with page citations.
+6. Each user can only reach their own documents and chats.
+7. A public benchmark shows how much each search stage contributes, and anyone can rerun it.
+8. The existing features keep working: web search, Python with plots, streamed answers and clearing the chat.
+9. The whole system starts with one command and works without a GPU or a paid key. Chat needs either a free Groq key or Ollama.
 
 ### Non-goals
 
 - Hosting, Kubernetes, single sign-on, or sharing documents between users
 - Scanned PDFs. They are detected and rejected with a clear message.
-- Accurate extraction of complex tables, figures and equations
+- Reading figures, equations, or tables that are stored as images
 - Languages other than English
 - A custom web front end. Streamlit stays.
 - Training or fine-tuning models
@@ -78,7 +80,7 @@ The owner picked B.
 - It runs model-written Python directly on the host.
 - The README links two screenshots that aren't in the repo.
 
-`app.py` is therefore replaced, not extended. Its user-facing features carry over (goal 7).
+`app.py` is therefore replaced, not extended. Its user-facing features carry over (goal 8).
 
 ## 6. How it fits together
 
@@ -119,7 +121,7 @@ An optional Docker profile adds an Ollama container, for people with no Groq key
 
 1. The API checks the file and stores it under a generated ID, never under the user's file name.
 2. It creates the document and its job in one Postgres transaction and returns straight away.
-3. The worker extracts the text, splits it, embeds it, writes it to both databases, then marks the document `ready`.
+3. The worker reads the document's structure, splits it into chunks, embeds them, writes them to both databases, then marks the document `ready`.
 
 Document states are `queued`, `processing`, `ready`, `failed` and `deleting`. Only `ready` documents can be searched.
 
@@ -132,12 +134,28 @@ Rules:
 - If a worker dies mid-job, another picks the job up after a timeout. A job gets three attempts, then the document becomes `failed` with a reason the user can understand.
 - Files that can't succeed (scanned, password-protected, corrupt, empty) fail immediately without retries.
 - Chunk IDs are derived from the document, splitter version and position. A retry overwrites rather than duplicates, and a new splitter version never reuses old IDs.
-- The full extracted text, with its pages and headings, is kept in Postgres so documents can be split again later without re-reading the file.
+- The full extracted document, with its pages, headings and tables, is kept in Postgres so documents can be split again later without re-reading the file.
 
-### 7.2 Splitting and embedding
+### 7.2 Reading, splitting and embedding
 
-- Chunks follow the document's structure: headings, then paragraphs, then sentences. The target is about 350 tokens with a 50-token overlap.
-- Each chunk records its page range and section heading. Word, Markdown and text files have no reliable pages, so they cite the section heading, or the paragraph number if there is none.
+Reading:
+
+- [Docling](https://github.com/docling-project/docling) reads every file type (MIT license). It finds headings, paragraphs, lists and tables. For PDFs it also rebuilds each table's rows, columns and header cells, including tables without borders, which are common in papers.
+- Text recognition for scanned pages is turned off.
+- If Docling fails on a PDF, a plain text reader takes over. The document still becomes searchable, with the note "tables may be incomplete".
+
+Splitting follows the document's structure:
+
+- Chunks break at headings first, then between paragraphs, lists and tables, then between sentences. The target is about 350 tokens, with a 50-token overlap only where a long passage has to be cut.
+- A table is never mixed into the surrounding text. A small table is one chunk, together with its caption and section heading.
+- A large table is split between rows, never inside one. Every piece repeats the caption and the header row, so a number never loses its column name.
+- Each table chunk holds two versions: the table itself for the language model to read, and a search version that pairs each value with its column name.
+- When a piece of a split table is found, the model receives the whole table if it's under about 1,500 tokens. Questions such as "which model scored highest?" need every row.
+
+Citing and embedding:
+
+- Each chunk records its page range and section heading. Table chunks also record the table's number or caption, so a citation can read "paper.pdf, page 8, Table 3". The Sources panel shows the table as a table.
+- Word, Markdown and text files have no reliable pages, so they cite the section heading, or the paragraph number if there is none.
 - The document title and section heading are added to the text that gets embedded.
 - The default embedding model is `BAAI/bge-small-en-v1.5` (67 MB, MIT license), because it runs well on a laptop CPU.
 - The Qdrant collection name includes the model and splitter version, so vectors from different setups never mix. A `reindex` command builds a new collection from the extracted text in Postgres, then switches over to it.
@@ -205,7 +223,7 @@ Models:
 - It runs in its own container with no network at all. The API reaches it through a shared Unix socket.
 - It runs as a non-root user with a read-only filesystem, dropped privileges, and limits on memory, processes and time (10 seconds).
 - Nothing from one run is visible to the next.
-- It returns printed output and any plots as images. It never receives documents or keys.
+- It returns printed output and any plots as images. It never receives document files or keys. The agent can write numbers from a table into the code, so "plot Table 3" works.
 - Without Docker there is no sandbox, so the Python tool is turned off. It never falls back to running on the host.
 
 ### 7.8 Accounts
@@ -290,17 +308,20 @@ We publish whatever we measure. If reranking or hybrid doesn't help on a dataset
 
 ### 11.2 Answer quality
 
-- About 50 questions on 5 or 6 openly licensed papers, including about 10 the papers can't answer.
+- About 60 questions on 5 or 6 openly licensed papers. About 20 need a table, and about 10 can't be answered from the papers.
+- Table questions are scored separately. They include single values, comparisons between rows, and tables long enough to be split.
+- The same questions also run on a simple setup: plain text reading and fixed-size chunks. This shows what structural chunking adds, and we publish the result either way.
 - Each question has an expected fact, and the page and exact quote that support it. A script checks that every quote really appears on its page.
 - Scores: how often the right page is cited, how often the expected fact appears, and how often the assistant correctly says it doesn't know.
 - Summaries aren't scored with a number. The test checks that every citation is valid, and the owner reads each summary against its paper.
 - No AI judge is used, so every score can be checked by hand.
 - Published scores come from `qwen3:8b` running locally, with the exact model version recorded, so anyone can repeat them for free. Groq results may be added as a comparison.
-- A separate set of about 15 questions on different papers, a third of them unanswerable, is used for setting thresholds and prompts. The 50 test questions are never used for tuning.
+- A separate set of about 20 questions on different papers, including table questions and unanswerable ones, is used for setting thresholds and prompts. The test questions are never used for tuning.
 
 ### 11.3 Automated tests
 
 - Each part on its own, including splitting, fusion and citation checking
+- Tables: small, split, borderless and wide ones, checked cell by cell against known contents
 - The upload-to-answer path against real Postgres and Qdrant, with a scripted stand-in for the language model
 - User separation, for every endpoint that takes an ID and for search
 - Failure handling: killing the worker mid-job, bad files, and Qdrant being down
@@ -314,14 +335,15 @@ GitHub Actions runs these on every push, along with code style and type checks. 
 
 These are targets to measure, not promises:
 
-- A 500-page text PDF is ready within 5 minutes on a 4-core laptop CPU.
-- Search with reranking takes under 1.5 seconds at the 95th percentile on the same machine.
+- A 15-page paper is ready within 1 minute on a laptop CPU, and a 500-page PDF within 15 minutes. With a GPU, 500 pages should take under 5 minutes.
+- These come from Docling's [published timings](https://arxiv.org/abs/2501.17887): about 3.1 seconds a page on a CPU and 0.5 on a GPU, with at least half of that saved by turning off text recognition.
+- Search with reranking takes under 1.5 seconds at the 95th percentile on a laptop CPU.
 
 ## 12. What ends up in the repo
 
 - The working system, started with `docker compose up`
 - A rewritten README: what it does, a short recording, the diagram, benchmark tables, how to run it, and known limits
-- Short decision records covering Qdrant with Postgres, the Postgres queue, per-user keyword statistics, reranker scores instead of model grading, and the sandbox. They double as interview notes.
+- Short decision records covering Qdrant with Postgres, the Postgres queue, per-user keyword statistics, structural chunking, reranker scores instead of model grading, and the sandbox. They double as interview notes.
 - Resume bullet points that use only measured numbers
 
 ## 13. Constraints
@@ -335,7 +357,7 @@ Build order. The first step gives a thin version that works end to end, so there
 
 1. Project setup, automated checks, both databases, and the shortest path from upload to cited answer, with a basic screen
 2. Accounts and user separation
-3. Full document processing: background jobs, retries, all file types, deletion
+3. Full document processing: Docling, structural chunking and tables, background jobs, retries, all file types, deletion
 4. Full hybrid search and its benchmark
 5. The full agent: web search, rewording, citation checks, streaming, saved chats, summaries
 6. The sandbox and plots
@@ -344,14 +366,15 @@ Build order. The first step gives a thin version that works end to end, so there
 
 ## 14. Proposals to check
 
-1. **Plain text extraction, not layout-aware.** A fast PDF reader keeps the project light and quick on a laptop, but tables come out flattened. A tool such as Docling handles tables better but is much heavier. The reader sits behind an interface so it can be swapped later.
+1. **Docling makes the worker heavier.** It needs PyTorch and about 400 MB of models, and it reads pages much more slowly than a plain text reader. Only the worker carries this, and uploads run in the background.
 2. **Small default models.** They favor running anywhere over the best possible scores. The benchmark shows what that costs.
 3. **Sign-in with email and password.** It's the simplest way to show real separation between users.
 4. **Web search is on by default,** as it is today, with a switch for each chat.
 5. **English only.**
 6. **Web queries use only the user's own words.** This closes a way for documents to leak data, but makes some follow-up web searches less precise.
 7. **Summaries stop at about 100 pages,** because Groq's free plan can't process much more in a day.
-8. **MIT license.** The public repo currently has none, so others can't legally reuse it.
+8. **Some tables will still come out wrong.** Merged cells can be misread, and a table that continues on the next page is treated as two. The README will list this, and the table questions will show how often it matters.
+9. **MIT license.** The public repo currently has none, so others can't legally reuse it.
 
 ## 15. Left to the builder
 
