@@ -1,6 +1,6 @@
 # PRD and design: document question answering for the research assistant
 
-Date: 2026-12-20. Status: draft, waiting for approval.
+Date: 2026-12-20. Status: approved by the owner on 2026-12-20.
 
 ## 1. Why we're building this
 
@@ -164,7 +164,7 @@ Citing and embedding:
 
 1. **Meaning search** finds the 50 closest chunks by embedding.
 2. **Keyword search** finds the top 50 using Qdrant's built-in BM25 index.
-3. **Fusion** merges both lists with Reciprocal Rank Fusion, using `k = 60`. This must be set explicitly because Qdrant's default is 2.
+3. **Fusion** merges both lists with Reciprocal Rank Fusion, using `k = 60`. The app does this itself, because Qdrant's built-in fusion doesn't report each result's position in the two lists, and the screen shows those.
 4. **Reranking** scores the top 20 with `ms-marco-MiniLM-L-6-v2` (80 MB, Apache 2.0) and keeps the best 6.
 
 These counts are starting values. Any tuning uses the benchmarks' training or development questions, never the test questions.
@@ -221,7 +221,7 @@ Models:
 ### 7.7 Python sandbox
 
 - It runs in its own container with no network at all. The API reaches it through a shared Unix socket.
-- It runs as a non-root user with a read-only filesystem, dropped privileges, and limits on memory, processes and time (10 seconds).
+- Submitted code runs as a non-root user with no privileges, on a read-only filesystem, with limits on memory, processes and time (10 seconds).
 - Nothing from one run is visible to the next.
 - It returns printed output and any plots as images. It never receives document files or keys. The agent can write numbers from a table into the code, so "plot Table 3" works.
 - Without Docker there is no sandbox, so the Python tool is turned off. It never falls back to running on the host.
@@ -273,7 +273,7 @@ Models:
 | `POST /documents/{id}/retry` | Process a failed document again |
 | `DELETE /documents/{id}` | Delete |
 | `POST /search` | Search only, with scores for each stage |
-| `POST /chats`, `GET /chats`, `GET /chats/{id}`, `DELETE /chats/{id}` | Chats |
+| `POST /chats`, `GET /chats`, `GET /chats/{id}`, `PATCH /chats/{id}`, `DELETE /chats/{id}` | Chats, and each chat's web setting |
 | `POST /chats/{id}/messages` | Ask a question; streams the answer with server-sent events |
 | `GET /health/live`, `GET /health/ready` | Health checks |
 
@@ -286,7 +286,7 @@ Uploaded documents are treated as untrusted, because anyone could have written t
 | Risk | Protection |
 |---|---|
 | Hidden text tells the agent to run harmful code | The sandbox has no network, files or keys |
-| An answer contains an image link that leaks data when displayed | Remote images and raw HTML are removed from answers |
+| An answer contains an image link that leaks data when displayed | Images and raw HTML are removed from answers as they stream. Links stay clickable only if they came from a web search. |
 | Hidden text tells the agent to put private content in a web search | Web queries are written from the user's own messages only (section 7.4) |
 | A document tells the agent to reveal other users' data | The user's identity comes from the sign-in token. The model can't set or change it. |
 | A hostile file crashes the parser | Size, page and time limits; a crash fails one job, not the service |
