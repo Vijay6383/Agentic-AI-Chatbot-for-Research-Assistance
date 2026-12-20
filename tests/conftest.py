@@ -5,11 +5,15 @@ against a separate database (the configured name plus ``_test``), never the real
 """
 
 import os
+import re
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
+from uuid import UUID, uuid4
 
 import pytest
+from qdrant_client import QdrantClient, models
+from qdrant_client.http.exceptions import ResponseHandlingException
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import OperationalError
@@ -19,6 +23,8 @@ from research_assistant.config import Settings, get_settings
 
 if TYPE_CHECKING:
     from research_assistant.db.models import User
+    from research_assistant.search.embedder import Embedder
+    from research_assistant.search.index import ChunkIndex
 
 
 # Read before any fixture clears the environment: CI sets these for integration tests.
@@ -26,6 +32,13 @@ _SERVICE_VARIABLES = {
     name: os.environ[name] for name in ("DATABASE_URL", "QDRANT_URL") if name in os.environ
 }
 _INTEGRATION_DIR = Path(__file__).parent / "integration"
+
+# Every Qdrant collection and alias a test makes starts with this, so a test can never touch
+# the ones the program uses. It is one letter because Qdrant on Windows fails to create the
+# indexes of a collection whose name is longer than 41 characters (the data folder's path
+# becomes too long); "chunks__bge-small-en-v1-5__structural-v1" alone is 40.
+TEST_QDRANT_PREFIX = "t"
+_TEST_NAME = re.compile(r"t[a-z0-9_-]{0,3}chunks(__.*|-active)")
 
 
 def derive_test_url(configured_url: str) -> URL:
@@ -120,6 +133,7 @@ def _clean_environment(
     for name in Settings.model_fields:
         monkeypatch.delenv(name.upper(), raising=False)
     monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("QDRANT_PREFIX", TEST_QDRANT_PREFIX)
     monkeypatch.setenv("DATABASE_URL", _configured_test_url().render_as_string(hide_password=False))
     if _is_integration(request) and "QDRANT_URL" in _SERVICE_VARIABLES:
         monkeypatch.setenv("QDRANT_URL", _SERVICE_VARIABLES["QDRANT_URL"])
@@ -186,3 +200,78 @@ def make_pdf(tmp_path: Path) -> Callable[[list[list[str]]], Path]:
 @pytest.fixture
 def two_page_pdf(make_pdf: Callable[[list[list[str]]], Path]) -> Path:
     return make_pdf([["First page text"], ["Second page text"]])
+
+
+def refuse_unless_test_name(name: str) -> None:
+    if not _TEST_NAME.fullmatch(name):
+        raise RuntimeError(f"Refusing to delete Qdrant name {name!r}: it is not a test name")
+
+
+def delete_test_qdrant_objects(client: QdrantClient) -> None:
+    """Delete the collections and aliases the tests make, and nothing else."""
+    for alias in client.get_aliases().aliases:
+        if _TEST_NAME.fullmatch(alias.alias_name):
+            client.update_collection_aliases(
+                [
+                    models.DeleteAliasOperation(
+                        delete_alias=models.DeleteAlias(alias_name=alias.alias_name)
+                    )
+                ]
+            )
+    for collection in client.get_collections().collections:
+        if _TEST_NAME.fullmatch(collection.name):
+            refuse_unless_test_name(collection.name)
+            client.delete_collection(collection.name)
+
+
+@pytest.fixture(scope="session")
+def qdrant() -> Iterator[QdrantClient]:
+    """A client for Qdrant. Skip (or fail in CI) when it is not running."""
+    url = _SERVICE_VARIABLES.get("QDRANT_URL") or Settings().qdrant_url
+    client = QdrantClient(url=url, timeout=10, check_compatibility=False)
+    try:
+        client.get_collections()
+    except (ResponseHandlingException, OSError) as error:
+        message = (
+            f"Qdrant is not reachable at {url}. Start it with: scripts/dev_services.ps1 start "
+            f"({type(error).__name__})"
+        )
+        client.close()
+        if os.environ.get("CI") == "true":
+            pytest.fail(message, pytrace=False)
+        pytest.skip(message)
+    delete_test_qdrant_objects(client)
+    yield client
+    delete_test_qdrant_objects(client)
+    client.close()
+
+
+@pytest.fixture(scope="session")
+def embedder() -> "Embedder":
+    """The embedding model, loaded once per test session."""
+    from research_assistant.search.embedder import Embedder
+
+    settings = Settings()
+    return Embedder(settings.embed_model, settings.models_dir)
+
+
+@pytest.fixture
+def index(qdrant: QdrantClient, embedder: "Embedder") -> Iterator["ChunkIndex"]:
+    """An index on empty test collections; they are deleted afterwards."""
+    from research_assistant.search.index import ChunkIndex
+
+    delete_test_qdrant_objects(qdrant)
+    chunk_index = ChunkIndex(qdrant, embedder, "structural-v1")
+    chunk_index.ensure()
+    yield chunk_index
+    delete_test_qdrant_objects(qdrant)
+
+
+@pytest.fixture
+def alice() -> UUID:
+    return uuid4()
+
+
+@pytest.fixture
+def bob() -> UUID:
+    return uuid4()

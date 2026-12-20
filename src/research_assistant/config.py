@@ -24,7 +24,10 @@ class Settings(BaseSettings):
         repr=False,
     )
     qdrant_url: str = "http://127.0.0.1:6333"
+    # Put in front of every Qdrant collection and alias name, so installations can share one Qdrant.
+    qdrant_prefix: str = ""
     files_dir: Path = Path("data/files")
+    models_dir: Path = Path("~/.cache/research-assistant/models")
 
     jwt_secret: SecretStr | None = None
     groq_api_key: SecretStr | None = None
