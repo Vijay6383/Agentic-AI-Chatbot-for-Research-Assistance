@@ -5,7 +5,6 @@ against a separate database (the configured name plus ``_test``), never the real
 """
 
 import os
-import re
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -34,11 +33,8 @@ _SERVICE_VARIABLES = {
 _INTEGRATION_DIR = Path(__file__).parent / "integration"
 
 # Every Qdrant collection and alias a test makes starts with this, so a test can never touch
-# the ones the program uses. It is one letter because Qdrant on Windows fails to create the
-# indexes of a collection whose name is longer than 41 characters (the data folder's path
-# becomes too long); "chunks__bge-small-en-v1-5__structural-v1" alone is 40.
-TEST_QDRANT_PREFIX = "t"
-_TEST_NAME = re.compile(r"t[a-z0-9_-]{0,3}chunks(__.*|-active)")
+# the ones the program uses. Cleanup deletes only names that start with it.
+TEST_QDRANT_PREFIX = "test_"
 
 
 def derive_test_url(configured_url: str) -> URL:
@@ -203,14 +199,14 @@ def two_page_pdf(make_pdf: Callable[[list[list[str]]], Path]) -> Path:
 
 
 def refuse_unless_test_name(name: str) -> None:
-    if not _TEST_NAME.fullmatch(name):
+    if not name.startswith(TEST_QDRANT_PREFIX):
         raise RuntimeError(f"Refusing to delete Qdrant name {name!r}: it is not a test name")
 
 
 def delete_test_qdrant_objects(client: QdrantClient) -> None:
     """Delete the collections and aliases the tests make, and nothing else."""
     for alias in client.get_aliases().aliases:
-        if _TEST_NAME.fullmatch(alias.alias_name):
+        if alias.alias_name.startswith(TEST_QDRANT_PREFIX):
             client.update_collection_aliases(
                 [
                     models.DeleteAliasOperation(
@@ -219,7 +215,7 @@ def delete_test_qdrant_objects(client: QdrantClient) -> None:
                 ]
             )
     for collection in client.get_collections().collections:
-        if _TEST_NAME.fullmatch(collection.name):
+        if collection.name.startswith(TEST_QDRANT_PREFIX):
             refuse_unless_test_name(collection.name)
             client.delete_collection(collection.name)
 

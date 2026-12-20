@@ -344,7 +344,7 @@ def test_remove_unknown_document_succeeds(index):
 
 
 def test_remove_leaves_collections_of_other_prefixes(index, qdrant, embedder, alice):
-    other = ChunkIndex(qdrant, embedder, "s1", prefix=f"{TEST_QDRANT_PREFIX}x")
+    other = ChunkIndex(qdrant, embedder, "s1", prefix=f"{TEST_QDRANT_PREFIX}x-")
     other.ensure()
     doc = uuid4()
     other.add(user_id=alice, document_id=doc, title="t", chunks=make_chunks(CAR_TEXT))
@@ -356,7 +356,8 @@ def test_remove_leaves_collections_of_other_prefixes(index, qdrant, embedder, al
 
 
 @pytest.mark.parametrize(
-    "name", ["chunks__bge-small-en-v1-5__structural-v1", "chunks-active", "tasks", "xchunks__a", ""]
+    "name",
+    ["chunks__bge-small-en-v1-5__structural-v1", "chunks-active", "tasks", "xtest_a", "", "test"],
 )
 def test_cleanup_refuses_names_the_tests_do_not_make(name):
     with pytest.raises(RuntimeError, match="Refusing"):
@@ -364,7 +365,7 @@ def test_cleanup_refuses_names_the_tests_do_not_make(name):
 
 
 def test_cleanup_deletes_only_test_names(qdrant):
-    others = ["chunks__cleanup-guard-check__structural-v1", "tasks", "xchunks__a"]
+    others = ["chunks__cleanup-guard-check__structural-v1", "tasks", "xtest_chunks__a"]
     for name in others:
         qdrant.create_collection(
             name, vectors_config=models.VectorParams(size=4, distance=models.Distance.COSINE)
@@ -381,3 +382,15 @@ def test_cleanup_deletes_only_test_names(qdrant):
     finally:
         for name in others:
             qdrant.delete_collection(name)
+
+
+def test_collection_with_a_very_long_name_works(qdrant, embedder, alice):
+    # Windows limits paths to 260 characters; Qdrant must be started with extended paths.
+    long_chunker = "long-" + "x" * 70
+    index = ChunkIndex(qdrant, embedder, long_chunker)
+    assert len(index.collection) > 80
+    index.ensure()
+    doc = add_document(index, alice, CAR_TEXT)
+    assert index.keyword(alice, "car", 5, None) == [chunk_id(doc, long_chunker, 0)]
+    assert index.meaning(alice, "car", 5, None) == [chunk_id(doc, long_chunker, 0)]
+    delete_test_qdrant_objects(qdrant)

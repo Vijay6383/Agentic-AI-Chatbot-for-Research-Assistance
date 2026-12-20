@@ -266,8 +266,11 @@ function Start-Services {
         $env:QDRANT__SERVICE__HOST = '127.0.0.1'
         $env:QDRANT__SERVICE__HTTP_PORT = "$QdrantPort"
         $env:QDRANT__SERVICE__GRPC_PORT = "$QdrantGrpcPort"
-        $env:QDRANT__STORAGE__STORAGE_PATH = $QdrantData
-        $env:QDRANT__STORAGE__SNAPSHOTS_PATH = (Join-Path $QdrantData 'snapshots')
+        # The \\?\ form lifts Windows' 260-character path limit; without it Qdrant cannot
+        # create the indexes of a collection with a long name.
+        $QdrantFull = '\\?\' + [System.IO.Path]::GetFullPath($QdrantData)
+        $env:QDRANT__STORAGE__STORAGE_PATH = $QdrantFull
+        $env:QDRANT__STORAGE__SNAPSHOTS_PATH = ($QdrantFull + '\snapshots')
         $env:QDRANT__TELEMETRY_DISABLED = 'true'
         $qdProc = Start-Process -FilePath $QdrantExe -WorkingDirectory $State `
             -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $LogDir 'qdrant.log') `
