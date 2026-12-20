@@ -3,7 +3,7 @@
 import re
 from bisect import bisect_left, bisect_right
 
-from research_assistant.chunking.model import Chunk, CountTokens
+from research_assistant.chunking.model import MAX_CHARACTERS_PER_TOKEN, Chunk, CountTokens
 from research_assistant.parsing.model import Block, ParsedDocument
 
 _WORD = re.compile(r"\S+")
@@ -90,11 +90,17 @@ def _flatten_table(block: Block) -> str:
 def _furthest_end(
     text: str, start: int, starts: list[int], ends: list[int], size: int, count: CountTokens
 ) -> int:
-    """The largest end, at a word end if possible, for which ``text[start:end]`` fits."""
+    """The largest end, at a word end if possible, for which ``text[start:end]`` fits.
+
+    "Fits" means at most ``size`` tokens and at most ``size * MAX_CHARACTERS_PER_TOKEN``
+    characters. ``count`` never sees more text than that, however long the next word is.
+    """
+    limit = start + size * MAX_CHARACTERS_PER_TOKEN
     first = bisect_right(ends, start)  # the word holding ``start``
-    if count(text[start : ends[first]]) > size:
-        return _cut_inside_word(text, start, ends[first], size, count)
-    low, high, step = first, len(ends), 16  # ends[low] fits; ends[high] is past the end
+    high = bisect_right(ends, limit)  # word ends past here are too long to try
+    if first >= high or count(text[start : ends[first]]) > size:
+        return _cut_inside_word(text, start, min(ends[first], limit), size, count)
+    low, step = first, 16  # ends[low] fits; ends[high] does not (or is past the limit)
     while True:  # gallop forward until a word end does not fit
         probe = min(low + step, high - 1)
         if probe == low:
@@ -112,11 +118,13 @@ def _furthest_end(
     return ends[low]
 
 
-def _cut_inside_word(text: str, start: int, word_end: int, size: int, count: CountTokens) -> int:
-    """A word too long for one chunk: take as many characters as fit."""
+def _cut_inside_word(text: str, start: int, stop: int, size: int, count: CountTokens) -> int:
+    """A word too long for one chunk: take as many of its characters as fit, up to ``stop``."""
+    if count(text[start:stop]) <= size:
+        return stop
     if count(text[start : start + 1]) > size:
         raise ValueError("size is too small to hold a single character")
-    low, high = 1, word_end - start  # text[start:start+low] fits; high does not
+    low, high = 1, stop - start  # text[start:start+low] fits; text[start:start+high] does not
     while high - low > 1:
         middle = (low + high) // 2
         if count(text[start : start + middle]) <= size:
@@ -149,7 +157,12 @@ def _next_start(
     fallback = starts[after] if ends[word_end] == end else end
 
     def fits(position: int) -> bool:
-        return count(text[position:end]) <= overlap and count(text[position:new_text_end]) <= size
+        return (
+            end - position <= overlap * MAX_CHARACTERS_PER_TOKEN
+            and new_text_end - position <= size * MAX_CHARACTERS_PER_TOKEN
+            and count(text[position:end]) <= overlap
+            and count(text[position:new_text_end]) <= size
+        )
 
     low, high = 0, len(candidates)  # candidates[high] is the fallback, which always fits
     while low < high:

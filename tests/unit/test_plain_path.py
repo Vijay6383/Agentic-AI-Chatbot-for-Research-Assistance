@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from research_assistant.chunking.fixed import chunk_fixed
+from research_assistant.chunking.model import MAX_CHARACTERS_PER_TOKEN
 from research_assistant.errors import UserFacingError
 from research_assistant.parsing.model import Block, ParsedDocument, TableData, clean_text
 from research_assistant.parsing.plain_reader import read_plain
@@ -15,8 +16,29 @@ SPECIAL_TOKENS = 2
 
 
 def count(text: str) -> int:
-    """Behaves like a word-piece tokenizer: long words are several tokens, plus two specials."""
+    """Behaves like a word-piece tokenizer: long words are several tokens, plus two specials.
+
+    Like the real BERT tokenizer, a word of over 100 characters is one unknown token.
+    """
+    return SPECIAL_TOKENS + sum(
+        1 if len(word) > 100 else ceil(len(word) / 6) for word in text.split()
+    )
+
+
+def count_pieces(text: str) -> int:
+    """Like ``count`` but with no unknown-word rule: a long word is always many tokens."""
     return SPECIAL_TOKENS + sum(ceil(len(word) / 6) for word in text.split())
+
+
+class CountedCharacters:
+    """A token counter that also adds up how many characters it was given."""
+
+    def __init__(self) -> None:
+        self.characters = 0
+
+    def __call__(self, text: str) -> int:
+        self.characters += len(text)
+        return count_pieces(text)
 
 
 def doc_of(*blocks: Block, page_count: int | None = None) -> ParsedDocument:
@@ -91,11 +113,26 @@ def test_chunk_spanning_pages_records_both(
 
 
 def test_clean_text_removes_what_postgres_cannot_store() -> None:
-    dirty = "a\x00b\ud800c\x07d\x1fe\x7ff\u0085g\ufffeh\x02i tab\tkeep\nline\r\nnext\rend"
+    dirty = "a\x00b\ud800c\x07d\x7fe\ufffef\x02g tab\tkeep\nline\r\nnext\rend"
     cleaned = clean_text(dirty)
-    assert cleaned == "abcdefghi tab\tkeep\nline\nnext\nend"
+    assert cleaned == "abcdefg tab\tkeep\nline\nnext\nend"
     assert json.loads(json.dumps(cleaned, ensure_ascii=True)) == cleaned
     cleaned.encode("utf-8")  # a lone surrogate would raise here
+
+
+@pytest.mark.parametrize(
+    "separator", ["\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x1f", "\x85", "\u2028", "\u2029"]
+)
+def test_clean_text_keeps_words_apart_where_a_control_character_separated_them(
+    separator: str,
+) -> None:
+    assert clean_text(f"one{separator}two").split() == ["one", "two"]
+
+
+def test_form_feed_ends_the_paragraph_in_a_text_file(tmp_path: Path) -> None:
+    path = tmp_path / "a.txt"
+    path.write_text("page one\x0cpage two\x0bx\x1cy\x85z", encoding="utf-8")
+    assert [b.text for b in read_plain(path, "t").blocks] == ["page one", "page two\nx y\nz"]
 
 
 def test_clean_text_keeps_ordinary_unicode() -> None:
@@ -239,7 +276,8 @@ def test_a_word_longer_than_the_limit_is_cut_and_nothing_is_lost() -> None:
     doc = doc_of(para(f"see {url} for more"))
     chunks = chunk_fixed(doc, count, size=20, overlap=4)
     assert all(c.token_count <= 20 for c in chunks)
-    assert len(chunks) > 5
+    assert len(chunks) > 2
+    assert all(len(c.display_text) <= 20 * MAX_CHARACTERS_PER_TOKEN for c in chunks)
     # Cut pieces do not repeat each other, so together they are exactly the original text.
     assert "".join(c.display_text.replace(" ", "") for c in chunks) == f"see{url}formore"
 
@@ -255,7 +293,7 @@ def test_a_cut_word_is_split_without_repeats() -> None:
     text = "x" * 600
     chunks = chunk_fixed(doc_of(para(text)), count, size=20, overlap=10)
     assert all(c.token_count <= 20 for c in chunks)
-    assert len(chunks) > 5
+    assert len(chunks) > 2
     assert "".join(c.display_text for c in chunks) == text
 
 
@@ -315,3 +353,70 @@ def test_thousand_page_document_is_chunked_completely() -> None:
     chunks = chunk_fixed(doc, count)
     assert chunks[0].page_start == 1
     assert chunks[-1].page_end == 1000
+
+
+# --- bounds on the text handed to `count`, and on chunk length ------------------------------
+
+
+def test_one_very_long_word_costs_time_in_proportion_to_its_length() -> None:
+    text = "".join(chr(0x4E00 + i % 3000) for i in range(40_000))
+    counter = CountedCharacters()
+    chunks = chunk_fixed(doc_of(para(text)), counter)
+    assert "".join(c.display_text for c in chunks) == text
+    assert counter.characters < 25 * len(text)
+
+
+def test_ordinary_text_costs_time_in_proportion_to_its_length() -> None:
+    text = words(60_000)
+    counter = CountedCharacters()
+    chunk_fixed(doc_of(para(text)), counter)
+    assert counter.characters < 60 * len(text)
+
+
+def test_count_is_never_given_more_text_than_a_chunk_could_hold() -> None:
+    longest = 0
+
+    def counting(text: str) -> int:
+        nonlocal longest
+        longest = max(longest, len(text))
+        return count(text)
+
+    chunk_fixed(doc_of(para("a" * 100_000 + " " + words(2000))), counting, size=350)
+    assert longest <= 350 * MAX_CHARACTERS_PER_TOKEN
+
+
+def test_a_long_word_that_counts_as_one_token_still_makes_bounded_chunks() -> None:
+    word = "QUJD" * 50_000  # like base64: the tokenizer calls it a single unknown token
+    chunks = chunk_fixed(doc_of(para(word)), count)
+    assert all(len(c.display_text) <= 350 * MAX_CHARACTERS_PER_TOKEN for c in chunks)
+    assert "".join(c.display_text for c in chunks) == word
+
+
+def test_wrapped_base64_makes_bounded_chunks_and_loses_nothing() -> None:
+    lines = ["".join(chr(65 + (i * 7 + j) % 26) for j in range(120)) for i in range(1500)]
+    chunks = chunk_fixed(doc_of(para(" ".join(lines))), count)
+    assert all(len(c.display_text) <= 350 * MAX_CHARACTERS_PER_TOKEN for c in chunks)
+    assert all(c.token_count <= 350 for c in chunks)
+    seen = set(" ".join(c.display_text for c in chunks).split())
+    assert set(lines) <= seen
+
+
+def test_long_runs_of_white_space_make_bounded_chunks_and_lose_nothing() -> None:
+    text = "start" + " " * 50_000 + "middle" + "\n" * 50_000 + "end"
+    chunks = chunk_fixed(doc_of(para(text)), count)
+    assert all(len(c.display_text) <= 350 * MAX_CHARACTERS_PER_TOKEN for c in chunks)
+    assert set(" ".join(c.display_text for c in chunks).split()) == {"start", "middle", "end"}
+
+
+def test_length_bound_scales_with_size() -> None:
+    chunks = chunk_fixed(doc_of(para("x" * 5000)), count, size=20, overlap=5)
+    assert max(len(c.display_text) for c in chunks) == 20 * MAX_CHARACTERS_PER_TOKEN
+
+
+def test_overlap_is_also_bounded_in_characters() -> None:
+    lines = [f"{i:04d}" + "Q" * 116 for i in range(300)]
+    chunks = chunk_fixed(doc_of(para(" ".join(lines))), count)
+    assert len(chunks) < 80  # not one new word per chunk
+    for before, after in zip(chunks, chunks[1:], strict=False):
+        shared = set(before.display_text.split()) & set(after.display_text.split())
+        assert sum(len(word) for word in shared) <= 50 * MAX_CHARACTERS_PER_TOKEN

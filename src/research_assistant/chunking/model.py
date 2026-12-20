@@ -21,3 +21,7 @@ class Chunk:
 
 
 CountTokens = Callable[[str], int]
+
+# A chunk never holds more than this many characters per allowed token. The token count alone
+# does not bound size: a tokenizer may count a very long word, such as base64, as one token.
+MAX_CHARACTERS_PER_TOKEN = 10
