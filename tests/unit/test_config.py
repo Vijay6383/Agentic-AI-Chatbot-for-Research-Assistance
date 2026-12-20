@@ -3,7 +3,8 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from research_assistant.config import Settings, get_settings
+from research_assistant import config
+from research_assistant.config import Settings, find_env_file, get_settings
 
 
 def test_auto_provider_uses_groq_when_key_present():
@@ -33,8 +34,7 @@ def test_empty_key_counts_as_unset(monkeypatch):
 @pytest.fixture
 def dotenv_dir(tmp_path: Path, monkeypatch):
     (tmp_path / ".env").write_text("GROQ_API_KEY=from-file\nTAVILY_API_KEY=\n")
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.setattr(config, "find_env_file", lambda: tmp_path / ".env")
     get_settings.cache_clear()
     yield tmp_path
     get_settings.cache_clear()
@@ -51,3 +51,26 @@ def test_dotenv_is_read_outside_tests(dotenv_dir, monkeypatch):
 def test_dotenv_is_ignored_in_tests(dotenv_dir, monkeypatch):
     monkeypatch.setenv("APP_ENV", "test")
     assert get_settings().groq_api_key is None
+
+
+def test_env_file_is_found_from_the_project_root_not_the_current_folder(tmp_path, monkeypatch):
+    (tmp_path / "pyproject.toml").write_text("")
+    package = tmp_path / "src" / "pkg"
+    package.mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    assert find_env_file(package / "config.py") == (tmp_path / ".env").resolve()
+
+
+def test_installed_copy_without_a_project_root_still_starts(tmp_path, monkeypatch):
+    site_packages = tmp_path / "site-packages" / "pkg"
+    site_packages.mkdir(parents=True)
+    assert find_env_file(site_packages / "config.py") is None
+    monkeypatch.setattr(config, "find_env_file", lambda: None)
+    monkeypatch.setenv("APP_ENV", "local")
+    get_settings.cache_clear()
+    try:
+        assert get_settings().groq_api_key is None
+    finally:
+        get_settings.cache_clear()

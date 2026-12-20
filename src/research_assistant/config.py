@@ -61,9 +61,22 @@ class Settings(BaseSettings):
         return self.llm_provider
 
 
+def find_env_file(start: Path = Path(__file__)) -> Path | None:
+    """The ``.env`` of the project that contains ``start``, or None.
+
+    The project root is the nearest folder above ``start`` with a ``pyproject.toml``.
+    An installed copy has no such folder around it, so it reads only real environment
+    variables.
+    """
+    for folder in start.resolve().parents:
+        if (folder / "pyproject.toml").is_file():
+            return folder / ".env"
+    return None
+
+
 @lru_cache
 def get_settings() -> Settings:
     """Settings for the running program. Reads ``.env`` unless ``APP_ENV=test``."""
     if os.environ.get("APP_ENV") == "test":
         return Settings()
-    return Settings(_env_file=".env")
+    return Settings(_env_file=find_env_file())

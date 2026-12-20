@@ -7,7 +7,7 @@ venv/
 
 # Secrets and local data
 .env
-data/
+/data/
 
 # Working notes
 .superpowers/
