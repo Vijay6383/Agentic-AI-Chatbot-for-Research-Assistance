@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from research_assistant.agent.brackets import (
     SQUARE_GROUP,
     WIDE_GROUP,
-    is_index,
+    IndexChecker,
     parse_group,
 )
 
@@ -38,12 +38,12 @@ def check_citations(text: str, valid: set[int]) -> CheckedAnswer:
     """
     used: list[int] = []
 
-    def fix(match: re.Match[str]) -> str:
+    def fix(match: re.Match[str], checker: IndexChecker) -> str:
         group = parse_group(match["square"] or match["wide"])
         if group is None or max(group.numbers) > MAX_SOURCE_NUMBER:
             return match.group()
         if match["square"] and not match["space"]:
-            if is_index(match.string, match.end("space")):
+            if checker.is_index(match.end("space")):
                 return match.group()
         kept: list[int] = []
         for number in group.numbers:
@@ -54,11 +54,15 @@ def check_citations(text: str, valid: set[int]) -> CheckedAnswer:
         used.extend(number for number in kept if number not in used)
         return match["space"] + "".join(f"[{number}]" for number in kept)
 
+    def fix_segment(segment: str) -> str:
+        checker = IndexChecker(segment)
+        return _MARKER.sub(lambda match: fix(match, checker), segment)
+
     parts: list[str] = []
     position = 0
     for code in _CODE.finditer(text):
-        parts.append(_MARKER.sub(fix, text[position : code.start()]))
+        parts.append(fix_segment(text[position : code.start()]))
         parts.append(code.group())
         position = code.end()
-    parts.append(_MARKER.sub(fix, text[position:]))
+    parts.append(fix_segment(text[position:]))
     return CheckedAnswer("".join(parts), used)

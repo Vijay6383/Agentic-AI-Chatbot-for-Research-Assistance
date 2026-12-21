@@ -7,7 +7,7 @@ from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from research_assistant.agent.brackets import (
     SQUARE_GROUP,
     WIDE_GROUP,
-    is_index,
+    IndexChecker,
     parse_group,
 )
 from research_assistant.search.service import SearchHit
@@ -38,11 +38,13 @@ def protect_references(text: str) -> str:
     the model only. Left as they are: groups with 0 or above 999, years, indexes such as
     ``x[1]`` and the text of Markdown links."""
 
+    checker = IndexChecker(text)
+
     def rewrite(match: re.Match[str]) -> str:
         group = parse_group(match["square"] or match["wide"])
         if group is None:
             return match.group()
-        if match["square"] and is_index(match.string, match.start()):
+        if match["square"] and checker.is_index(match.start()):
             return match.group()
         return f"(ref. {group.text})"
 
