@@ -41,7 +41,7 @@ def _postgres(setup: DatabaseSetup) -> CheckOut:
         return CheckOut(ok=False, detail="The database could not be set up. See the log.")
     if setup.reported_down:
         setup.reported_down = False
-        logger.info("Health check: the database is back")
+        logger.warning("Health check: the database is back")  # same level as "gone": both show
     return CheckOut(ok=True)
 
 

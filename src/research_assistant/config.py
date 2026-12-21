@@ -4,8 +4,16 @@ import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal, Self
+from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import (
+    Field,
+    SecretStr,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -16,7 +24,10 @@ class Settings(BaseSettings):
     copied as it is. The defaults match ``scripts/dev_services.ps1``.
     """
 
-    model_config = SettingsConfigDict(env_ignore_empty=True, extra="ignore")
+    # Pydantic's error text repeats the value it was given, which here can be a key or a password.
+    model_config = SettingsConfigDict(
+        env_ignore_empty=True, extra="ignore", hide_input_in_errors=True
+    )
 
     # The password here is only the local development value used by dev_services.ps1.
     database_url: str = Field(
@@ -52,6 +63,23 @@ class Settings(BaseSettings):
     demo_accounts: bool = True
     app_env: Literal["local", "test"] = "local"
 
+    @field_validator("database_url", "qdrant_url", "ollama_base_url")
+    @classmethod
+    def _address_that_can_work(cls, value: str, info: ValidationInfo) -> str:
+        """Refuse an address that could never work, and whose password could be shown or logged.
+
+        A special character in the user name or password has to be percent-encoded. Written
+        raw (``/``, ``?``, ``#``, ``@``) it ends the part before the host too early or late, and
+        pieces of the password would be read as a host and a port, and end up in an error text.
+        """
+        if not _address_is_clean(value):
+            raise ValueError(
+                f"{str(info.field_name).upper()} is not a valid address. Special characters in "
+                "the user name or password must be percent-encoded, for example %2F for / "
+                "and %40 for @."
+            )
+        return value
+
     @field_validator("files_dir")
     @classmethod
     def _files_dir_from_project_root(cls, value: Path) -> Path:
@@ -73,15 +101,61 @@ class Settings(BaseSettings):
         return self.llm_provider
 
 
-def redact_url(url: str) -> str:
-    """The address without a user name and password ("http://me:pw@host:1/x" gives
-    "http://host:1/x"). Every address goes through this before it is shown or logged."""
+def _split_address(url: str) -> tuple[str, str, str]:
+    """(scheme and ://, the part up to the first /, ? or #, the rest)."""
     scheme, separator, rest = url.partition("://")
     if not separator:
         scheme, rest = "", url
     ends = [i for i in (rest.find(mark) for mark in "/?#") if i != -1]
     end = min(ends, default=len(rest))
-    return f"{scheme}{separator}{rest[:end].rsplit('@', 1)[-1]}{rest[end:]}"
+    return scheme + separator, rest[:end], rest[end:]
+
+
+def _address_is_clean(url: str) -> bool:
+    """At most one @ in the part before the first /, ? or #, no @ after it, and a host and port
+    that can be read. A scheme is not required."""
+    _, authority, tail = _split_address(url)
+    if authority.count("@") > 1 or "@" in tail:
+        return False
+    try:
+        parts = urlsplit("//" + authority.rsplit("@", 1)[-1])
+        parts.port  # noqa: B018 (reading it raises for a port that is not a number)
+    except ValueError:
+        return False
+    return True
+
+
+def redact_url(url: str) -> str:
+    """The address without a user name and password ("http://me:pw@host:1/x" gives
+    "http://host:1/x"). Every address goes through this before it is shown or logged.
+
+    Settings refuse an address that is not clean (see ``_address_is_clean``), so this normally
+    cuts one user name and password. As a second line of defence it cuts at the last @ of
+    everything after the scheme, so even an address that was not checked shows nothing that
+    stood before an @."""
+    scheme, separator, rest = url.partition("://")
+    if not separator:
+        scheme, rest = "", url
+    return f"{scheme}{separator}{rest.rsplit('@', 1)[-1]}"
+
+
+def start_message(error: ValidationError) -> str:
+    """What is wrong with the settings, one line each, naming each setting and never showing
+    its value (the ``input`` of an error is left out)."""
+    lines = []
+    for problem in error.errors(include_input=False, include_url=False, include_context=False):
+        name = str(problem["loc"][0]).upper() if problem["loc"] else "The settings"
+        text = problem["msg"].removeprefix("Value error, ")
+        lines.append(text if text.startswith(name) else f"{name}: {text}")
+    return "\n".join(lines)
+
+
+def settings_or_exit() -> "Settings":
+    """The settings, or the end of the program with a plain message and no stack trace."""
+    try:
+        return get_settings()
+    except ValidationError as error:
+        raise SystemExit(start_message(error)) from None
 
 
 def project_root(start: Path = Path(__file__)) -> Path | None:

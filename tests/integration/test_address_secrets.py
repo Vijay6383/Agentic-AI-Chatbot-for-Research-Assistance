@@ -155,4 +155,25 @@ def test_database_address_healthy(
     real = make_url(get_settings().database_url)
     response = health(make_app, monkeypatch, caplog, {}, ())
     assert response.json()["checks"]["postgres"]["ok"] is True
-    assert real.password and real.password not in response.text
+    assert real.password and real.password not in response.text + caplog.text
+    check(response, caplog)
+
+
+ENCODED = "Zq7a%2FZq7b%40Zq7c%3F%23"  # a password with / @ ? and # in it, written the right way
+
+
+def test_a_password_with_special_characters_in_all_three_addresses_never_shows(
+    make_app: Callable[..., FastAPI],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    database = make_url(get_settings().database_url)
+    changes = {
+        "LLM_PROVIDER": "ollama",
+        "OLLAMA_BASE_URL": f"http://me:{ENCODED}@127.0.0.1:9",
+        "QDRANT_URL": f"http://me:{ENCODED}@127.0.0.1:9",
+        "DATABASE_URL": f"postgresql+psycopg://me:{ENCODED}@{database.host}:{database.port}/x",
+    }
+    response = health(make_app, monkeypatch, caplog, changes, (deps.get_llm, deps.get_qdrant))
+    for where, text in [("answer", response.text), ("log", caplog.text)]:
+        assert "Zq7" not in text, where

@@ -11,9 +11,14 @@ from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
 import pytest
-from qdrant_client import QdrantClient, models
+from qdrant_client import QdrantClient
 from qdrant_client.http.exceptions import ResponseHandlingException
-from sqlalchemy import Engine, create_engine, text
+from service_support import (
+    TEST_QDRANT_PREFIX,
+    delete_test_qdrant_objects,
+    empty_all_tables,
+)
+from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
@@ -47,10 +52,6 @@ _SERVICE_VARIABLES = {
 # These folders need Postgres and Qdrant, so a configured QDRANT_URL counts in them.
 _INTEGRATION_DIRS = (Path(__file__).parent / "integration", Path(__file__).parent / "security")
 
-# Every Qdrant collection and alias a test makes starts with this, so a test can never touch
-# the ones the program uses. Cleanup deletes only names that start with it.
-TEST_QDRANT_PREFIX = "test_"
-
 
 def derive_test_url(configured_url: str) -> URL:
     """The configured URL with ``_test`` added to the database name."""
@@ -63,22 +64,6 @@ def derive_test_url(configured_url: str) -> URL:
 def _configured_test_url() -> URL:
     """The test database for the DATABASE_URL given by CI or the default; no connection."""
     return derive_test_url(_SERVICE_VARIABLES.get("DATABASE_URL") or Settings().database_url)
-
-
-def refuse_unless_test_database(engine: Engine) -> None:
-    if not (engine.url.database or "").endswith("_test"):
-        raise RuntimeError(
-            f"Refusing to clean database {engine.url.database!r}: its name must end in '_test'"
-        )
-
-
-def empty_all_tables(engine: Engine) -> None:
-    from research_assistant.db.models import Base
-
-    refuse_unless_test_database(engine)
-    names = [t.name for t in Base.metadata.sorted_tables]
-    with engine.begin() as connection:
-        connection.execute(text("TRUNCATE " + ", ".join(f'"{n}"' for n in names) + " CASCADE"))
 
 
 def _is_integration(request: pytest.FixtureRequest) -> bool:
@@ -226,28 +211,6 @@ def make_pdf(tmp_path: Path) -> Callable[[list[list[str]]], Path]:
 @pytest.fixture
 def two_page_pdf(make_pdf: Callable[[list[list[str]]], Path]) -> Path:
     return make_pdf([["First page text"], ["Second page text"]])
-
-
-def refuse_unless_test_name(name: str) -> None:
-    if not name.startswith(TEST_QDRANT_PREFIX):
-        raise RuntimeError(f"Refusing to delete Qdrant name {name!r}: it is not a test name")
-
-
-def delete_test_qdrant_objects(client: QdrantClient) -> None:
-    """Delete the collections and aliases the tests make, and nothing else."""
-    for alias in client.get_aliases().aliases:
-        if alias.alias_name.startswith(TEST_QDRANT_PREFIX):
-            client.update_collection_aliases(
-                [
-                    models.DeleteAliasOperation(
-                        delete_alias=models.DeleteAlias(alias_name=alias.alias_name)
-                    )
-                ]
-            )
-    for collection in client.get_collections().collections:
-        if collection.name.startswith(TEST_QDRANT_PREFIX):
-            refuse_unless_test_name(collection.name)
-            client.delete_collection(collection.name)
 
 
 @pytest.fixture(scope="session")

@@ -11,8 +11,12 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from conftest import TEST_QDRANT_PREFIX, delete_test_qdrant_objects, refuse_unless_test_name
 from qdrant_client import QdrantClient, models
+from service_support import (
+    TEST_QDRANT_PREFIX,
+    delete_test_qdrant_objects,
+    refuse_unless_test_name,
+)
 
 from research_assistant.chunking.model import Chunk
 from research_assistant.config import Settings

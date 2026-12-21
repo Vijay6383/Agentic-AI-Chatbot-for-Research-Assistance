@@ -3,10 +3,10 @@
 from typing import Any
 
 import pytest
-from conftest import delete_test_qdrant_objects
 from httpx import Headers
 from qdrant_client import QdrantClient
 from qdrant_client.http.exceptions import UnexpectedResponse
+from service_support import delete_test_qdrant_objects
 
 from research_assistant.search import index as index_module
 from research_assistant.search.index import ChunkIndex

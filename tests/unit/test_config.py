@@ -97,3 +97,70 @@ def test_a_relative_files_folder_is_inside_the_project_whatever_the_current_fold
 
 def test_an_absolute_files_folder_is_kept(tmp_path: Path):
     assert Settings(files_dir=tmp_path).files_dir == tmp_path  # type: ignore[arg-type]
+
+
+# ---- addresses that could leak a password ----------------------------------------------------
+
+ADDRESS_SETTINGS = {
+    "DATABASE_URL": "postgresql+psycopg://me:{pw}@127.0.0.1:5433/assistant",
+    "QDRANT_URL": "http://me:{pw}@127.0.0.1:6333",
+    "OLLAMA_BASE_URL": "http://me:{pw}@127.0.0.1:11434",
+}
+# Pieces that read like a password, and an address with them is one that can never work.
+BAD_PASSWORDS = ["Zq7a/Zq7b", "Zq7a?Zq7b", "Zq7a#Zq7b", "Zq7a@Zq7b"]
+SPEC_MESSAGE = (
+    "{name} is not a valid address. Special characters in the user name or password must be "
+    "percent-encoded, for example %2F for / and %40 for @."
+)
+
+
+def given(name: str, address: str) -> dict[str, str]:
+    return {name.lower(): address}
+
+
+@pytest.mark.parametrize("name", ADDRESS_SETTINGS)
+@pytest.mark.parametrize("password", BAD_PASSWORDS)
+@pytest.mark.parametrize("scheme", [True, False])
+def test_an_address_with_an_unencoded_special_character_is_refused_without_its_value(
+    name: str, password: str, scheme: bool
+):
+    address = ADDRESS_SETTINGS[name].format(pw=password)
+    if not scheme:
+        address = address.split("://", 1)[1]
+    with pytest.raises(ValidationError) as caught:
+        Settings(**given(name, address))  # type: ignore[arg-type]
+    assert "Zq7" not in str(caught.value)  # pydantic's own text does not repeat the value
+    assert config.start_message(caught.value) == SPEC_MESSAGE.format(name=name)
+
+
+@pytest.mark.parametrize("name", ADDRESS_SETTINGS)
+def test_an_encoded_password_and_ordinary_addresses_are_accepted(name: str):
+    encoded = ADDRESS_SETTINGS[name].format(pw="Zq7a%2FZq7b%40%3F%23")
+    assert getattr(Settings(**given(name, encoded)), name.lower())  # type: ignore[arg-type]
+    plain = ADDRESS_SETTINGS[name].format(pw="pw").replace("me:pw@", "")
+    assert getattr(Settings(**given(name, plain)), name.lower()) == plain  # type: ignore[arg-type]
+
+
+def test_the_default_addresses_are_valid():
+    Settings()
+
+
+def test_no_value_of_any_setting_appears_in_any_start_error(monkeypatch: pytest.MonkeyPatch):
+    for name, value in {
+        "LLM_PROVIDER": "Zq7-not-a-provider",
+        "MAX_FILE_MB": "Zq7-not-a-number",
+        "GROQ_API_KEY": "gsk_Zq7realkey",
+        "TAVILY_API_KEY": "tvly_Zq7realkey",
+        "JWT_SECRET": "Zq7" * 20,
+        "DATABASE_URL": "postgresql+psycopg://me:Zq7@Zq7@127.0.0.1/x",
+    }.items():
+        monkeypatch.setenv(name, value)
+    config.get_settings.cache_clear()
+    with pytest.raises(ValidationError) as caught:
+        config.get_settings()
+    assert "Zq7" not in str(caught.value)
+    with pytest.raises(SystemExit) as stopped:
+        config.settings_or_exit()
+    message = str(stopped.value)
+    assert "Zq7" not in message and "LLM_PROVIDER" in message and "MAX_FILE_MB" in message
+    assert "DATABASE_URL" in message

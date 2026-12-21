@@ -295,6 +295,9 @@ def test_the_health_check_logs_why_the_database_went_away_once_and_when_it_is_ba
             assert client.get("/health/ready").status_code == 200
         back = [r for r in caplog.records if "database" in r.getMessage().lower()]
         assert len(back) == 1 and "back" in back[0].getMessage()
+        # The program sets up no logging, so only warnings and worse are shown: "back" must be
+        # at the level of the message that the database was gone.
+        assert back[0].levelno == gone[0].levelno == logging.WARNING
 
         caplog.clear()
         switch.down = True  # and goes away again: that is worth saying again

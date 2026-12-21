@@ -21,7 +21,7 @@ from research_assistant.api.routes import auth, chats, documents, health
 from research_assistant.api.schemas import ErrorOut
 from research_assistant.auth.passwords import dummy_hash
 from research_assistant.auth.tokens import SecretTooShort, signing_secret
-from research_assistant.config import get_settings
+from research_assistant.config import get_settings, settings_or_exit
 from research_assistant.errors import UserFacingError
 
 logger = logging.getLogger(__name__)
@@ -65,6 +65,7 @@ def _error(message: str, status: int, headers: dict[str, str] | None = None) -> 
 
 
 def create_app() -> FastAPI:
+    settings_or_exit()  # settings that cannot work end the start with a plain message
     try:
         signing_secret()  # a secret that is too short ends the start, however it is started
     except SecretTooShort as error:

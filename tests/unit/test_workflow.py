@@ -93,6 +93,8 @@ def test_every_folder_of_tests_is_run_by_some_job():
 
 
 def test_a_configured_qdrant_counts_in_every_folder_that_runs_with_services():
-    from conftest import _INTEGRATION_DIRS
-
-    assert {d.name for d in _INTEGRATION_DIRS} == {"integration", "security"}
+    """Read by its path: ``import conftest`` gets whichever of the several conftest.py files
+    was imported first."""
+    source = (Path(__file__).parents[1] / "conftest.py").read_text(encoding="utf-8")
+    [folders] = re.findall(r"_INTEGRATION_DIRS = \((.*?)\)\n", source, flags=re.DOTALL)
+    assert re.findall(r'"(\w+)"', folders) == ["integration", "security"]
