@@ -8,7 +8,12 @@ from sqlalchemy import text
 
 from research_assistant.agent.ask import no_model_message
 from research_assistant.agent.llm import model_still_available
-from research_assistant.api.database import UNUSABLE_MESSAGE, DatabaseSetup, is_connection_failure
+from research_assistant.api.database import (
+    UNUSABLE_MESSAGE,
+    DatabaseSetup,
+    connection_failure_reason,
+    is_connection_failure,
+)
 from research_assistant.api.deps import ChatModel, Qdrant
 from research_assistant.api.schemas import CheckOut, ReadyOut
 from research_assistant.config import get_settings
@@ -25,9 +30,18 @@ def _postgres(setup: DatabaseSetup) -> CheckOut:
             session.execute(text("SELECT 1"))
     except Exception as error:
         if is_connection_failure(error):
+            if not setup.reported_down:  # the container asks every few seconds: say it once
+                setup.reported_down = True
+                logger.warning(
+                    "Health check: the database is not reachable: %s",
+                    connection_failure_reason(error),
+                )
             return CheckOut(ok=False, detail=UNUSABLE_MESSAGE)
         logger.warning("Health check: the database is not ready", exc_info=True)
         return CheckOut(ok=False, detail="The database could not be set up. See the log.")
+    if setup.reported_down:
+        setup.reported_down = False
+        logger.info("Health check: the database is back")
     return CheckOut(ok=True)
 
 
@@ -49,7 +63,7 @@ def _qdrant(client: QdrantClient) -> CheckOut:
 
 
 @router.get("/live")
-def live() -> dict[str, bool]:
+async def live() -> dict[str, bool]:
     """The program is running. It checks nothing, so it answers even when a service is down."""
     return {"live": True}
 

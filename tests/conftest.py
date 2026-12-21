@@ -44,7 +44,8 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 _SERVICE_VARIABLES = {
     name: os.environ[name] for name in ("DATABASE_URL", "QDRANT_URL") if name in os.environ
 }
-_INTEGRATION_DIR = Path(__file__).parent / "integration"
+# These folders need Postgres and Qdrant, so a configured QDRANT_URL counts in them.
+_INTEGRATION_DIRS = (Path(__file__).parent / "integration", Path(__file__).parent / "security")
 
 # Every Qdrant collection and alias a test makes starts with this, so a test can never touch
 # the ones the program uses. Cleanup deletes only names that start with it.
@@ -81,7 +82,7 @@ def empty_all_tables(engine: Engine) -> None:
 
 
 def _is_integration(request: pytest.FixtureRequest) -> bool:
-    return _INTEGRATION_DIR in request.path.parents
+    return any(folder in request.path.parents for folder in _INTEGRATION_DIRS)
 
 
 @pytest.fixture(scope="session")

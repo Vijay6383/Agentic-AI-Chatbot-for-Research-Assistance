@@ -7,7 +7,8 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from fastapi import FastAPI
+from fastapi import APIRouter, FastAPI
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
@@ -101,6 +102,53 @@ def nobodys(path: str) -> dict[str, str]:
 
 
 # ---- every route -----------------------------------------------------------------------------
+
+
+def walked_routes(routes: Any) -> list[Any]:
+    """Every API route, found by going through the routers themselves (FastAPI keeps an
+    included router in ``original_router``), whether or not it is shown in the documentation."""
+    found: list[Any] = []
+    for route in routes:
+        inner = getattr(route, "original_router", None)
+        if inner is not None:
+            found += walked_routes(inner.routes)
+        elif isinstance(route, APIRoute):
+            found.append(route)
+    return found
+
+
+def hidden_routes(app: FastAPI) -> list[str]:
+    """Routes that the description of the API (which the other tests read) does not show."""
+    described = {(m, p) for m, p in all_routes(app)}
+    return sorted(
+        f"{method} {route.path}"
+        for route in walked_routes(app.router.routes)
+        for method in route.methods
+        if method not in {"HEAD", "OPTIONS"} and (method, route.path) not in described
+    )
+
+
+def test_no_route_is_hidden_from_the_description_the_tests_read():
+    app = create_app()
+    assert len(walked_routes(app.router.routes)) >= len(ID_ROUTES) > 0
+    assert hidden_routes(app) == []
+
+
+def test_a_hidden_route_is_caught():
+    app = create_app()
+
+    @app.get("/secret/{thing_id}", include_in_schema=False)
+    def secret(thing_id: str) -> str:
+        return thing_id
+
+    router_route = APIRouter()
+
+    @router_route.delete("/hidden/{thing_id}", include_in_schema=False)
+    def hidden(thing_id: str) -> str:
+        return thing_id
+
+    app.include_router(router_route)
+    assert hidden_routes(app) == ["DELETE /hidden/{thing_id}", "GET /secret/{thing_id}"]
 
 
 def test_the_route_finder_finds_the_routes():
@@ -227,7 +275,7 @@ def test_a_question_that_names_another_users_documents_never_searches_them(
     assert answer.status_code in {200, 404, 422}, answer.text  # ignored or refused
     assert asked_for, "the question was never searched"
     assert alices["document_id"] not in answer.text  # no citation, no mention
-    assert "dropout rate of 0.1" not in answer.text
+    assert "dropout rate used for training" not in answer.text  # the words of Alice's file
     bobs_chunks = {c.id for c in db.scalars(select(Chunk).where(Chunk.user_id == bob.id))}
     for user_id, _, found in asked_for:
         assert user_id == bob.id and set(found) <= bobs_chunks  # never a chunk of Alice's

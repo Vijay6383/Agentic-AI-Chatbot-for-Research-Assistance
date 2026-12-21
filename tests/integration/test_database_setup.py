@@ -267,3 +267,36 @@ def test_a_request_that_waited_for_an_attempt_raises_its_own_error(monkeypatch: 
     assert sum(error is failure for error in raised) == 1  # the leader gets the real error
     assert all(is_connection_failure(error) for error in raised)
     assert sum(isinstance(error, SetupFailed) for error in raised) == 3
+
+
+# ---- the health check says when the database goes away, once ---------------------------------
+
+
+def test_the_health_check_logs_why_the_database_went_away_once_and_when_it_is_back(
+    make_app: Callable[..., FastAPI],
+    switch: Switch,
+    scripted_llm: Any,
+    caplog: pytest.LogCaptureFixture,
+):
+    switch.down = False
+    with TestClient(make_app(scripted_llm), raise_server_exceptions=False) as client:
+        assert client.get("/health/ready").status_code == 200  # a good setup
+        caplog.set_level(logging.INFO)
+        caplog.clear()
+        switch.down = True
+        for _ in range(3):  # the container asks every few seconds
+            assert client.get("/health/ready").status_code == 503
+        gone = [r for r in caplog.records if "database" in r.getMessage().lower()]
+        assert len(gone) == 1 and "connection refused" in gone[0].getMessage()
+
+        caplog.clear()
+        switch.down = False
+        for _ in range(2):
+            assert client.get("/health/ready").status_code == 200
+        back = [r for r in caplog.records if "database" in r.getMessage().lower()]
+        assert len(back) == 1 and "back" in back[0].getMessage()
+
+        caplog.clear()
+        switch.down = True  # and goes away again: that is worth saying again
+        client.get("/health/ready")
+        assert len([r for r in caplog.records if "refused" in r.getMessage()]) == 1

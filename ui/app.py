@@ -20,6 +20,7 @@ from typing import NoReturn
 
 import streamlit as st
 from api_client import Answer, ApiClient, ApiError, Citation, Document
+from streamlit.delta_generator import DeltaGenerator
 
 API_URL = os.environ.get("API_URL", "http://127.0.0.1:8000")
 WAIT_MESSAGE = (
@@ -42,18 +43,20 @@ def end_session(notice: str | None = None) -> NoReturn:
     st.rerun()
 
 
-def sign_in_form() -> None:
-    """The form for people who are not signed in. Both buttons send the same two fields."""
-    problem_place = st.empty()
-    notice = st.session_state.pop("sign_in_notice", None)
-    if notice:
-        problem_place.text(notice)
-    with st.form("sign-in"):
-        email = st.text_input("Email", key="email-field")
-        password = st.text_input("Password", type="password", key="password-field")
-        st.caption("A new password needs at least 10 characters.")
-        sign_in = st.form_submit_button("Sign in", key="sign-in-button")
-        create = st.form_submit_button("Create account", key="create-account-button")
+def sign_in_form(place: DeltaGenerator) -> None:
+    """The form for people who are not signed in. Both buttons send the same two fields.
+    ``place`` is the fixed place that the signed-in screen leaves empty."""
+    with place.container():
+        problem_place = st.empty()
+        notice = st.session_state.pop("sign_in_notice", None)
+        if notice:
+            problem_place.text(notice)
+        with st.form("sign-in"):
+            email = st.text_input("Email", key="email-field")
+            password = st.text_input("Password", type="password", key="password-field")
+            st.caption("A new password needs at least 10 characters.")
+            sign_in = st.form_submit_button("Sign in", key="sign-in-button")
+            create = st.form_submit_button("Create account", key="create-account-button")
     if not (sign_in or create):
         return
     try:
@@ -203,11 +206,12 @@ def main() -> None:
     st.set_page_config(page_title="Research Assistant", page_icon=None)
     st.title("Research Assistant")
     st.caption("Ask questions about your own documents. Each answer names the pages it uses.")
+    hint_place = st.empty()  # above the chat, so what is added below it never moves it
+    sign_in_place = st.empty()  # the form, or nothing: the same place in every run
     token = st.session_state.get("token")
     if token is None:
-        sign_in_form()
+        sign_in_form(sign_in_place)
         return
-    hint_place = st.empty()  # above the chat, so what is added below it never moves it
     st.session_state.setdefault("messages", [])
     client = ApiClient(API_URL, token)
     documents = sidebar(client)

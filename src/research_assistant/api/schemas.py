@@ -9,10 +9,15 @@ from pydantic_core import PydanticCustomError
 
 
 def _no_nul(value: str) -> str:
-    """Postgres cannot store the NUL character (\\u0000) in text; refuse it with a plain 422
+    """Postgres cannot store the NUL character (\\u0000) in text, and a lone surrogate cannot be
+    written as UTF-8 at all; refuse it with a plain 422
     instead of failing later with a 500. Every piece of text a person sends gets this."""
     if "\x00" in value:
         raise PydanticCustomError("nul", "must not contain the NUL character (\\u0000)")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:  # JSON can carry a lone surrogate such as \\ud800
+        raise PydanticCustomError("text", "must be valid text") from None
     return value
 
 

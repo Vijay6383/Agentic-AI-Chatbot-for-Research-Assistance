@@ -1,17 +1,15 @@
 """Password hashing with Argon2id.
 
-Hashing is slow and uses memory on purpose. It runs in the normal worker threads, and at most
-``MAX_AT_ONCE`` run at a time, so a burst of sign-ins cannot use up every thread or the memory.
+Hashing is slow and uses memory on purpose. These functions only hash; they do not limit how
+many run at once. The two sign-in routes do that (``api/routes/auth.py``), so that requests
+waiting for their turn cost no worker thread.
 """
 
-import threading
 from functools import lru_cache
 from typing import Any
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
-
-MAX_AT_ONCE = 4
 
 
 def make_hasher() -> PasswordHasher:
@@ -20,22 +18,19 @@ def make_hasher() -> PasswordHasher:
 
 
 HASHER = make_hasher()  # tests swap in cheap settings (tests/conftest.py)
-_slots = threading.BoundedSemaphore(MAX_AT_ONCE)
 
 
 def hash_password(password: str) -> str:
-    with _slots:
-        return HASHER.hash(password)
+    return HASHER.hash(password)
 
 
 def verify_password(password: str, hashed: str) -> bool:
     """Whether ``password`` matches ``hashed``. Anything that is not a hash made by Argon2
     (such as the "!" of a user that cannot sign in) matches nothing."""
-    with _slots:
-        try:
-            return HASHER.verify(hashed, password)
-        except (VerificationError, InvalidHashError):
-            return False
+    try:
+        return HASHER.verify(hashed, password)
+    except (VerificationError, InvalidHashError):
+        return False
 
 
 @lru_cache(maxsize=2)

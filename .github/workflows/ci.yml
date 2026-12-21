@@ -76,7 +76,7 @@ jobs:
       # The Qdrant image has no health check that a service container could use.
       - name: Wait for Qdrant
         run: curl --silent --show-error --fail --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:6333/readyz
-      - run: uv run pytest tests/integration -v
+      - run: uv run pytest tests/integration tests/security -v
 
   smoke:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.fork

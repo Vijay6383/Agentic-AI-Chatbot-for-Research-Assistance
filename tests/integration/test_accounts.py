@@ -1,5 +1,6 @@
 """Registering, signing in and what a token does."""
 
+import logging
 import threading
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
@@ -264,13 +265,56 @@ def test_health_live_answers_without_checking_anything(
     assert anonymous.get("/health/live").status_code == 200
 
 
-def test_a_secret_that_is_too_short_stops_the_api_from_starting(
+def test_a_secret_that_is_too_short_stops_the_api_from_being_made(
     make_app: Callable[..., FastAPI], monkeypatch: pytest.MonkeyPatch, scripted_llm: Any
 ):
     from research_assistant.config import get_settings
 
     monkeypatch.setenv("JWT_SECRET", "too short")
     get_settings.cache_clear()
-    with pytest.raises(tokens.SecretTooShort):
-        with TestClient(make_app(scripted_llm)):
-            pass
+    with pytest.raises(SystemExit, match="JWT_SECRET is too short"):  # a plain exit, no trace
+        make_app(scripted_llm)
+
+
+def test_a_lone_surrogate_gives_422_not_500(anonymous: TestClient):
+    """JSON can carry \\ud800, which is not text that can be stored or hashed."""
+    for path in ["/auth/register", "/auth/login"]:
+        body = b'{"email": "\\ud800a@example.com", "password": "a long enough password"}'
+        response = anonymous.post(path, content=body, headers={"Content-Type": "application/json"})
+        assert response.status_code == 422, (path, response.text)
+        assert "valid text" in message(response)
+    body = b'{"email": "a@example.com", "password": "a long \\udfff password"}'
+    response = anonymous.post(
+        "/auth/register", content=body, headers={"Content-Type": "application/json"}
+    )
+    assert response.status_code == 422
+
+
+def test_a_database_error_during_registration_logs_no_hash_password_or_token(
+    anonymous: TestClient, caplog: pytest.LogCaptureFixture
+):
+    """SQLAlchemy puts the parameters of a failed statement into its error text, and the API
+    logs that text. The engine must not keep them."""
+    import psycopg
+    from sqlalchemy import event
+
+    from research_assistant.db.session import get_engine
+
+    engine = get_engine()
+
+    def break_the_insert(conn: Any, cursor: Any, statement: str, *rest: Any) -> None:
+        if statement.startswith("INSERT INTO users"):
+            raise psycopg.OperationalError("server closed the connection unexpectedly")
+
+    event.listen(engine, "before_cursor_execute", break_the_insert)
+    caplog.set_level(logging.DEBUG)
+    try:
+        response = register(anonymous, "ann@example.com", "my secret password 99")
+    finally:
+        event.remove(engine, "before_cursor_execute", break_the_insert)
+    assert response.status_code == 503
+    logged = caplog.text
+    assert "server closed the connection" in logged  # the failure itself is logged
+    assert "$argon2" not in logged and "my secret password 99" not in logged
+    assert "ann@example.com" not in logged  # the parameters are hidden, e-mail included
+    assert "token" not in logged.lower().replace("tokens.py", "")

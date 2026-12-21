@@ -73,6 +73,17 @@ class Settings(BaseSettings):
         return self.llm_provider
 
 
+def redact_url(url: str) -> str:
+    """The address without a user name and password ("http://me:pw@host:1/x" gives
+    "http://host:1/x"). Every address goes through this before it is shown or logged."""
+    scheme, separator, rest = url.partition("://")
+    if not separator:
+        scheme, rest = "", url
+    ends = [i for i in (rest.find(mark) for mark in "/?#") if i != -1]
+    end = min(ends, default=len(rest))
+    return f"{scheme}{separator}{rest[:end].rsplit('@', 1)[-1]}{rest[end:]}"
+
+
 def project_root(start: Path = Path(__file__)) -> Path | None:
     """The nearest folder above ``start`` with a ``pyproject.toml``, or None.
 

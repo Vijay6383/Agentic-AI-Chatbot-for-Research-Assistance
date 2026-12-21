@@ -12,7 +12,7 @@ from langchain_core.language_models import BaseChatModel
 
 from research_assistant.agent.citations import check_citations
 from research_assistant.agent.prompts import NOT_COVERED, build_prompt
-from research_assistant.config import Settings, get_settings
+from research_assistant.config import Settings, get_settings, redact_url
 from research_assistant.db.models import AnswerLabel
 from research_assistant.errors import UserFacingError
 from research_assistant.search.service import SearchHit, SearchService
@@ -26,7 +26,7 @@ def no_model_message(settings: Settings) -> str:
     groq = "Put a GROQ_API_KEY in the .env file and restart the app."
     ollama = (
         f"Start Ollama and run `ollama pull {settings.ollama_model}` "
-        f"(Ollama must answer at {settings.ollama_base_url}); no restart is needed."
+        f"(Ollama must answer at {redact_url(settings.ollama_base_url)}); no restart is needed."
     )
     if settings.llm_provider == "groq":
         return intro + "LLM_PROVIDER is 'groq'. " + groq

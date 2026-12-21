@@ -19,6 +19,9 @@ def get_engine() -> Engine:
     return create_engine(
         get_settings().database_url,
         pool_pre_ping=True,
+        # An error text would otherwise hold the values of the statement, which can be a
+        # password hash. Every engine of the program comes from here.
+        hide_parameters=True,
         connect_args={"options": "-c timezone=UTC"},
     )
 

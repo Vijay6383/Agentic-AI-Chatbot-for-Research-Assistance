@@ -66,6 +66,7 @@ class DatabaseSetup:
         self._guard = threading.Lock()
         self._attempt: _Attempt | None = None
         self._ready = False
+        self.reported_down = False  # the health check has said that the database is gone
 
     @property
     def ready(self) -> bool:

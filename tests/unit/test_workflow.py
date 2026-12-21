@@ -79,3 +79,20 @@ def test_docling_and_pytorch_are_not_installed_where_no_test_needs_them_yet():
 
 def test_the_type_check_covers_the_screen_too():
     assert "uv run mypy src ui" in TEXT
+
+
+def test_every_folder_of_tests_is_run_by_some_job():
+    """A folder that no job runs is checked by nobody on GitHub."""
+    tests_dir = Path(__file__).parents[1]
+    folders = {p.parent.relative_to(tests_dir).parts[0] for p in tests_dir.glob("*/**/test_*.py")}
+    runs = " ".join(
+        step.get("run", "") for job in WORKFLOW["jobs"].values() for step in job["steps"]
+    )
+    assert {"unit", "integration", "security", "smoke"} <= folders
+    assert [f for f in sorted(folders) if f"tests/{f}" not in runs] == []
+
+
+def test_a_configured_qdrant_counts_in_every_folder_that_runs_with_services():
+    from conftest import _INTEGRATION_DIRS
+
+    assert {d.name for d in _INTEGRATION_DIRS} == {"integration", "security"}

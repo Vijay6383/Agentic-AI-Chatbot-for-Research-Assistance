@@ -1,15 +1,12 @@
 """Passwords and tokens, without a database or the API."""
 
 import logging
-import threading
-import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
 import jwt
 import pytest
-from argon2 import PasswordHasher
 
 from research_assistant.auth import passwords, tokens
 from research_assistant.config import get_settings
@@ -37,46 +34,6 @@ def test_a_password_checks_out_only_against_its_own_hash():
 def test_something_that_is_not_a_hash_never_matches(stored: str):
     assert passwords.verify_password("!", stored) is False
     assert passwords.verify_password("anything at all", stored) is False
-
-
-class CountingHasher:
-    """Stands in for the Argon2 hasher and records how many calls run at the same time."""
-
-    def __init__(self) -> None:
-        self.running = 0
-        self.most = 0
-        self._lock = threading.Lock()
-        self._real = PasswordHasher(time_cost=1, memory_cost=8, parallelism=1)
-
-    def hash(self, password: str) -> str:
-        return self._slowly(lambda: self._real.hash(password))
-
-    def verify(self, hashed: str, password: str) -> bool:
-        return self._slowly(lambda: self._real.verify(hashed, password))
-
-    def _slowly(self, work: Any) -> Any:
-        with self._lock:
-            self.running += 1
-            self.most = max(self.most, self.running)
-        try:
-            time.sleep(0.05)
-            return work()
-        finally:
-            with self._lock:
-                self.running -= 1
-
-
-def test_only_a_few_passwords_are_hashed_at_the_same_time(monkeypatch: pytest.MonkeyPatch):
-    counting = CountingHasher()
-    monkeypatch.setattr(passwords, "HASHER", counting)
-    threads = [
-        threading.Thread(target=passwords.hash_password, args=("x" * 12,)) for _ in range(16)
-    ]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=30)
-    assert 1 < counting.most <= passwords.MAX_AT_ONCE
 
 
 # ---- tokens ---------------------------------------------------------------------------------

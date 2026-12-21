@@ -389,3 +389,14 @@ def test_a_401_while_using_the_screen_returns_to_the_form_with_a_plain_message(
     assert texts(app) == ["Your sign-in has ended. Sign in again."]
     assert kept_state(app) == []
     assert not app.exception
+
+
+def test_the_sign_in_form_has_a_fixed_place_that_the_signed_in_screen_empties(api: StubApi):
+    """Streamlit keeps what the last run showed until the new run writes at the same place.
+    So the form must be at a place that the signed-in screen also makes, and leaves empty."""
+    api.documents.append(DOCUMENT)  # so the hint above the chat stays empty
+    signed_out = layout(open_screen(None).main)
+    signed_in = layout(open_screen("ann@example.com").main)
+    assert signed_out[:3] == signed_in[:3] == ["title", "caption", "empty"]
+    assert signed_out[3] == "flex_container"  # the form, in the place that ...
+    assert signed_in[3] == "empty"  # ... the signed-in screen makes and leaves empty

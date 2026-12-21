@@ -19,6 +19,7 @@ from research_assistant.api.database import DatabaseSetup, database_ready, is_co
 from research_assistant.api.deps import get_index, get_llm, provide
 from research_assistant.api.routes import auth, chats, documents, health
 from research_assistant.api.schemas import ErrorOut
+from research_assistant.auth.passwords import dummy_hash
 from research_assistant.auth.tokens import SecretTooShort, signing_secret
 from research_assistant.config import get_settings
 from research_assistant.errors import UserFacingError
@@ -31,7 +32,7 @@ PORT = 8000
 
 
 def _start(app: FastAPI) -> None:
-    signing_secret()  # a secret that is too short stops the start; none makes a random one
+    dummy_hash()  # made now, so the first unknown email does not cost two hashes
     try:
         app.state.database.ensure()
     except Exception as error:
@@ -64,6 +65,10 @@ def _error(message: str, status: int, headers: dict[str, str] | None = None) -> 
 
 
 def create_app() -> FastAPI:
+    try:
+        signing_secret()  # a secret that is too short ends the start, however it is started
+    except SecretTooShort as error:
+        raise SystemExit(str(error)) from None
     app = FastAPI(title="Research Assistant", lifespan=_lifespan)
     app.state.database = DatabaseSetup()
 
@@ -110,10 +115,6 @@ def create_app() -> FastAPI:
 
 
 def main() -> None:
-    try:
-        signing_secret()
-    except SecretTooShort as error:
-        raise SystemExit(str(error)) from None
     uvicorn.run(create_app(), host=HOST, port=PORT)
 
 

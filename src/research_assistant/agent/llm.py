@@ -1,5 +1,6 @@
 """The chat language model: Groq or a local Ollama, plus a scripted stand-in for tests."""
 
+import base64
 import hashlib
 import http.client
 import json
@@ -8,6 +9,7 @@ import threading
 import urllib.error
 import urllib.request
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models import BaseChatModel
@@ -17,7 +19,7 @@ from langchain_groq import ChatGroq
 from langchain_ollama import ChatOllama
 from pydantic import ConfigDict, Field, PrivateAttr
 
-from research_assistant.config import Settings, get_settings
+from research_assistant.config import Settings, get_settings, redact_url
 
 logger = logging.getLogger(__name__)
 
@@ -138,9 +140,16 @@ def _ollama_has_model(base_url: str, model: str) -> bool:
 
     Any reply that is not a list of models, such as ``{"models": null}``, means no model.
     """
-    url = base_url.rstrip("/") + "/api/tags"
     try:
-        with urllib.request.urlopen(url, timeout=OLLAMA_CHECK_SECONDS) as response:
+        # urllib does not take a login from the address: send it as a header instead.
+        request = urllib.request.Request(redact_url(base_url).rstrip("/") + "/api/tags")
+        parts = urlsplit(base_url)
+        if parts.username is not None:
+            login = f"{unquote(parts.username)}:{unquote(parts.password or '')}"
+            request.add_header(
+                "Authorization", "Basic " + base64.b64encode(login.encode()).decode()
+            )
+        with urllib.request.urlopen(request, timeout=OLLAMA_CHECK_SECONDS) as response:
             listed = json.load(response)
     except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException):
         return False
