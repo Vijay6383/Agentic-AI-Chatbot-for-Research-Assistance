@@ -18,7 +18,7 @@ import types
 import pytest
 
 sys.path.insert(0, {smoke_dir!r})
-from smoke_support import print_service_logs
+from smoke_support import ServiceLogs
 
 
 def fake_compose(*arguments, check=False):
@@ -29,7 +29,7 @@ def fake_compose(*arguments, check=False):
 def services(request):
     yield
     if request.session.testsfailed:
-        print_service_logs(request, fake_compose)
+        ServiceLogs(request, fake_compose).print_once()
 """
 
 TESTS = """
@@ -89,3 +89,32 @@ def test_the_output_of_docker_is_read_as_utf8_and_odd_bytes_do_not_stop_the_repo
     code = "import sys; sys.stdout.buffer.write(b'caf\\xc3\\xa9 \\xff')"
     done = run([sys.executable, "-c", code])
     assert done.stdout.startswith("caf\u00e9 ") and "\ufffd" in done.stdout
+
+
+def test_the_report_also_works_when_pytests_capture_is_off(tmp_path: Path):
+    (tmp_path / "conftest.py").write_text(CONFTEST.format(smoke_dir=str(SMOKE_DIR)))
+    (tmp_path / "test_inner.py").write_text(textwrap.dedent(TESTS))
+    done = subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-p", "no:capture", "-q"]
+        + ["--rootdir", str(tmp_path)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert "1 failed, 2 passed" in done.stdout and "FAKE-OUTPUT-OF compose ps --all" in done.stdout
+
+
+def test_asking_twice_prints_the_logs_once(tmp_path: Path):
+    tests = """
+    from smoke_support import ServiceLogs
+
+    def test_twice(services, request):
+        from conftest import fake_compose
+        reporter = ServiceLogs(request, fake_compose)
+        reporter.print_once()
+        reporter.print_once()
+    """
+    done = run_inner(tmp_path, tests)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stdout.count("FAKE-OUTPUT-OF compose logs") == 1

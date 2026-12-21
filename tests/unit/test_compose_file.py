@@ -317,3 +317,14 @@ def test_the_api_runs_from_a_folder_that_only_root_can_write_to():
     # python -m puts the current folder on the import path, so it must not be writable by the app
     assert workdirs == ["WORKDIR /app"]
     assert not any("chown" in line and "/app" in line for line in lines)
+
+
+@pytest.mark.parametrize("name", ["api", "ui"])
+def test_the_working_folder_is_made_by_root_before_the_user_is_switched(name: str):
+    """BuildKit makes a missing WORKDIR with the owner that USER names at that point."""
+    lines = instructions(dockerfile(name))
+    last_stage = [i for i, line in enumerate(lines) if line.startswith("FROM ")][-1]
+    stage = lines[last_stage:]
+    workdir = next(i for i, line in enumerate(stage) if line.startswith("WORKDIR /app"))
+    user = next(i for i, line in enumerate(stage) if line.startswith("USER "))
+    assert workdir < user

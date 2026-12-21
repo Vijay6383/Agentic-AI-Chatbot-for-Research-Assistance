@@ -7,15 +7,13 @@ yourself with ``APP_ENV=test`` and ``LLM_PROVIDER=scripted`` and name its addres
 
 import os
 import shutil
-import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from subprocess import CompletedProcess
 
-import httpx
 import pytest
 from api_client import ApiClient
-from smoke_support import print_service_logs, run
+from smoke_support import ServiceLogs, run, wait_for_http
 
 ROOT = Path(__file__).parents[2]
 PROJECT = "research-assistant-smoke"  # nothing outside this Compose project is touched
@@ -48,43 +46,31 @@ def compose(*arguments: str, check: bool = True) -> CompletedProcess[str]:
     )
 
 
-def _wait_until_ready(address: str) -> None:
-    deadline = time.monotonic() + START_TIMEOUT_SECONDS
-    last = "no answer yet"
-    while time.monotonic() < deadline:
-        try:
-            response = httpx.get(f"{address}/health/ready", timeout=5)
-            if response.status_code == 200:
-                return
-            last = response.text
-        except httpx.HTTPError as error:
-            last = type(error).__name__
-        time.sleep(2)
-    raise TimeoutError(f"{address}/health/ready was not ready after the timeout: {last}")
-
-
 @pytest.fixture(scope="session")
 def api_address(_compose_requested: None, request: pytest.FixtureRequest) -> Iterator[str]:
     given = os.environ.get("SMOKE_API_URL")
     if given:
-        _wait_until_ready(given)
+        wait_for_http(f"{given.rstrip('/')}/health/ready", "the API", timeout=START_TIMEOUT_SECONDS)
         yield given.rstrip("/")
         return
     if shutil.which("docker") is None:
         pytest.fail("--compose needs Docker, and `docker` was not found.", pytrace=False)
     address = f"http://127.0.0.1:{API_PORT}"
+    reporter = ServiceLogs(request, compose)
     try:
         started = compose("up", "--build", "--detach", check=False)
         if started.returncode != 0:
             raise RuntimeError(f"docker compose up failed:\n{started.stdout}\n{started.stderr}")
-        _wait_until_ready(address)
+        wait_for_http(f"{address}/health/ready", "the API", timeout=START_TIMEOUT_SECONDS)
+        # Started is not the same as listening: Streamlit needs a few seconds after its container.
+        wait_for_http(f"http://127.0.0.1:{UI_PORT}/_stcore/health", "the screen", timeout=60)
         yield address
     except BaseException:
-        print_service_logs(request, compose)  # the start itself failed
+        reporter.print_once()  # the start itself failed
         raise
     finally:
         if request.session.testsfailed:
-            print_service_logs(request, compose)
+            reporter.print_once()
         # Only this project: its containers, its network and its volumes.
         compose("down", "--volumes", "--remove-orphans", check=False)
 

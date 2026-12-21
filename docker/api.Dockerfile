@@ -46,8 +46,9 @@ ENV PATH="/opt/venv/bin:$PATH" \
     HF_HUB_OFFLINE=1
 # An absolute folder: in an installed copy a relative one would depend on the current folder.
 ENV FILES_DIR=/data/files
-USER app
-# Owned by root, so the app cannot put a file where `python -m` would import it from.
+# Made here, as root: a missing WORKDIR is made with the owner that USER names at that point,
+# and the app must not be able to put a file where `python -m` would import it from.
 WORKDIR /app
+USER app
 EXPOSE 8000
 CMD ["uvicorn", "--factory", "research_assistant.api.app:create_app", "--host", "0.0.0.0", "--port", "8000"]
