@@ -1,24 +1,57 @@
 """Setting the database up: migrate it, then fail documents that an earlier run left half done.
 
 Like the search index, this runs at start if the database can be reached, and otherwise on
-first use. It runs once per process, under a lock, before any route uses the database.
+first use. It runs once per process, before any route uses the database. Requests that arrive
+while an attempt is running share its result instead of starting their own.
 """
 
+import logging
 import threading
 
 from fastapi import Request
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import OperationalError
 
+from research_assistant.config import get_settings
 from research_assistant.db.migrate import upgrade_database_locked
-from research_assistant.db.session import get_engine
 from research_assistant.documents.service import fail_interrupted_documents
 from research_assistant.errors import UserFacingError
 
-NOT_REACHABLE_MESSAGE = "The database is not reachable. Start Postgres and try again."
+logger = logging.getLogger(__name__)
+
+UNUSABLE_MESSAGE = (
+    "The database can't be used right now. Check that Postgres is running and that "
+    "DATABASE_URL in .env is right, then try again."
+)
+
+
+def is_connection_failure(error: BaseException) -> bool:
+    """Whether the database refused or did not answer the connection (Postgres also does this
+    while it starts up). A failed query carries an SQL state; a failed connection does not."""
+    return isinstance(error, OperationalError) and getattr(error.orig, "sqlstate", None) is None
+
+
+def connection_failure_reason(error: BaseException) -> str:
+    """The driver's own reason ("password authentication failed for user ..."), without the
+    address and without the password."""
+    reason = str(getattr(error, "orig", error)).strip().splitlines()[0]
+    reason = reason.rsplit(" failed: ", 1)[-1]  # drops 'connection to server at "host", port N'
+    password = make_url(get_settings().database_url).password
+    if password:
+        reason = reason.replace(password, "***")
+    return reason
+
+
+class _Attempt:
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.error: BaseException | None = None
 
 
 class DatabaseSetup:
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._guard = threading.Lock()
+        self._attempt: _Attempt | None = None
         self._ready = False
 
     @property
@@ -26,26 +59,44 @@ class DatabaseSetup:
         return self._ready
 
     def ensure(self) -> None:
-        """Do the setup if it has not worked yet. Raises what went wrong."""
+        """Do the setup if it has not worked yet. Raises what went wrong, to every request
+        that waited for the attempt; a later request starts a new attempt."""
         if self._ready:
             return
-        with self._lock:
+        with self._guard:
             if self._ready:
                 return
+            attempt = self._attempt
+            leader = attempt is None
+            if attempt is None:
+                attempt = self._attempt = _Attempt()
+        if leader:
+            try:
+                self._run()
+            except BaseException as error:
+                attempt.error = error
+            finally:
+                with self._guard:
+                    self._attempt = None
+                attempt.done.set()
+        else:
+            attempt.done.wait()
+        if attempt.error is not None:
+            raise attempt.error
+
+    def _run(self) -> None:
+        try:
             upgrade_database_locked()
-            # Safe here: this runs before this process starts any document, so every
-            # "processing" row belongs to an earlier run.
-            fail_interrupted_documents()
-            self._ready = True
-
-
-def database_unreachable() -> bool:
-    """Whether a plain connection to the database fails right now."""
-    try:
-        with get_engine().connect():
-            return False
-    except Exception:
-        return True
+        except OperationalError as error:
+            if is_connection_failure(error):
+                logger.warning(
+                    "The database refused the connection: %s", connection_failure_reason(error)
+                )
+            raise
+        # Safe here: this runs before this process starts any document, so every
+        # "processing" row belongs to an earlier run.
+        fail_interrupted_documents()
+        self._ready = True
 
 
 def database_ready(request: Request) -> None:
@@ -54,6 +105,6 @@ def database_ready(request: Request) -> None:
     try:
         setup.ensure()
     except Exception as error:
-        if database_unreachable():
-            raise UserFacingError(NOT_REACHABLE_MESSAGE, status=503) from error
+        if is_connection_failure(error):
+            raise UserFacingError(UNUSABLE_MESSAGE, status=503) from error
         raise

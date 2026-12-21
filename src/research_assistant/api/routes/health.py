@@ -6,7 +6,7 @@ from qdrant_client import QdrantClient
 from sqlalchemy import text
 
 from research_assistant.agent.ask import no_model_message
-from research_assistant.api.database import DatabaseSetup, database_unreachable
+from research_assistant.api.database import UNUSABLE_MESSAGE, DatabaseSetup, is_connection_failure
 from research_assistant.api.deps import ChatModel, Qdrant
 from research_assistant.api.schemas import CheckOut, ReadyOut
 from research_assistant.config import get_settings
@@ -21,10 +21,10 @@ def _postgres(setup: DatabaseSetup) -> CheckOut:
         setup.ensure()
         with session_scope() as session:
             session.execute(text("SELECT 1"))
-    except Exception:
+    except Exception as error:
+        if is_connection_failure(error):
+            return CheckOut(ok=False, detail=UNUSABLE_MESSAGE)
         logger.warning("Health check: the database is not ready", exc_info=True)
-        if database_unreachable():
-            return CheckOut(ok=False, detail="Postgres is not reachable.")
         return CheckOut(ok=False, detail="The database could not be set up. See the log.")
     return CheckOut(ok=True)
 

@@ -36,7 +36,6 @@ def switch(monkeypatch: pytest.MonkeyPatch, db: Session) -> Switch:
     switch = Switch()
     monkeypatch.setattr(session_module, "get_engine", switch)
     monkeypatch.setattr(migrate_module, "get_engine", switch)
-    monkeypatch.setattr(database_module, "get_engine", switch)
     return switch
 
 
@@ -123,3 +122,96 @@ def test_two_first_requests_at_once_set_the_database_up_once(
         for thread in threads:
             thread.join(timeout=60)
     assert codes == [200, 200] and len(runs) == 1
+
+
+# ---- why the database refuses, and requests that share one attempt ---------------------------
+
+UNUSABLE_MESSAGE = (
+    "The database can't be used right now. Check that Postgres is running and that "
+    "DATABASE_URL in .env is right, then try again."
+)
+
+
+def url_with(**changes: str) -> str:
+    from sqlalchemy.engine import make_url
+
+    from research_assistant.config import get_settings
+
+    url = make_url(get_settings().database_url)
+    return url.set(**changes).render_as_string(hide_password=False)
+
+
+def reset_engine() -> None:
+    """Close the connections of the engine and make the next one from the current settings."""
+    session_module.get_engine().dispose()
+    session_module.get_engine.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"password": "wrong-pw-123"}, "password authentication failed"),
+        ({"database": "no_such_database_xyz"}, "does not exist"),
+    ],
+)
+def test_the_reason_a_database_refuses_is_logged_and_the_password_is_not(
+    make_app: Callable[..., FastAPI],
+    monkeypatch: pytest.MonkeyPatch,
+    scripted_llm: Any,
+    caplog: pytest.LogCaptureFixture,
+    changes: dict[str, str],
+    reason: str,
+):
+    from research_assistant.config import get_settings
+
+    app = make_app(scripted_llm)
+    good_url = get_settings().database_url
+    monkeypatch.setenv("DATABASE_URL", url_with(**changes))
+    get_settings.cache_clear()
+    reset_engine()
+    caplog.set_level(logging.WARNING)
+    try:
+        with TestClient(app, raise_server_exceptions=False) as client:  # it still starts
+            response = client.get("/documents")
+    finally:
+        monkeypatch.setenv("DATABASE_URL", good_url)
+        get_settings.cache_clear()
+        reset_engine()
+    assert response.status_code == 503 and response.json() == {"message": UNUSABLE_MESSAGE}
+    assert reason in caplog.text
+    if "password" in changes:
+        assert changes["password"] not in caplog.text + response.text
+    assert "assistant:assistant" not in caplog.text + response.text
+    assert "5433" not in response.text and "127.0.0.1" not in caplog.text
+
+
+def test_requests_that_arrive_during_one_attempt_share_it(
+    make_app: Callable[..., FastAPI], monkeypatch: pytest.MonkeyPatch, scripted_llm: Any
+):
+    attempts: list[int] = []
+    real = database_module.upgrade_database_locked
+
+    def slow_and_down() -> None:
+        attempts.append(1)
+        time.sleep(1.5)
+        raise OperationalError("connect", {}, Exception("connection refused"))
+
+    monkeypatch.setattr(database_module, "upgrade_database_locked", slow_and_down)
+    with TestClient(make_app(scripted_llm), raise_server_exceptions=False) as client:
+        attempts.clear()
+        codes: list[int] = []
+        threads = [
+            threading.Thread(target=lambda: codes.append(client.get("/documents").status_code))
+            for _ in range(20)
+        ]
+        started = time.perf_counter()
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+        elapsed = time.perf_counter() - started
+        assert codes == [503] * 20
+        assert elapsed < 6.0 and len(attempts) <= 3  # one attempt, not twenty in a row
+
+        monkeypatch.setattr(database_module, "upgrade_database_locked", real)  # it is back
+        assert client.get("/documents").status_code == 200

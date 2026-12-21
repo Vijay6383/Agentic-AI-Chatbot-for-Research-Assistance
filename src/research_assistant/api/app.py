@@ -15,7 +15,7 @@ from sqlalchemy.exc import OperationalError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from research_assistant.agent.llm import warm_up_in_background
-from research_assistant.api.database import DatabaseSetup, database_ready, database_unreachable
+from research_assistant.api.database import DatabaseSetup, database_ready, is_connection_failure
 from research_assistant.api.deps import get_index, get_llm, provide
 from research_assistant.api.routes import chats, documents, health
 from research_assistant.api.schemas import ErrorOut
@@ -33,13 +33,10 @@ def _start(app: FastAPI) -> None:
     try:
         app.state.database.ensure()
     except Exception as error:
-        if not database_unreachable():  # a migration that really fails stops the start
+        if not is_connection_failure(error):  # a migration that really fails stops the start
             logger.exception("Setting up the database failed")
             raise
-        logger.warning(
-            "The database cannot be reached at start (%s). It is set up on first use.",
-            type(error).__name__,
-        )
+        logger.warning("The database is not usable at start. It is set up on first use.")
     try:
         provide(app, get_index)
     except Exception as error:  # Qdrant down: the index is set up when it is used
