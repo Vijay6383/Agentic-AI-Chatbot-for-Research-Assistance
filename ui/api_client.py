@@ -27,6 +27,14 @@ class ApiError(Exception):
 
 
 @dataclass(frozen=True)
+class Account:
+    """What signing in or registering gives back: the token, and the email as the API keeps it."""
+
+    token: str
+    email: str
+
+
+@dataclass(frozen=True)
 class Document:
     id: str
     filename: str
@@ -52,6 +60,10 @@ class Answer:
     text: str
     label: str | None
     citations: list[Citation]
+
+
+def _account(data: dict[str, Any]) -> Account:
+    return Account(token=str(data["token"]), email=str(data["email"]))
 
 
 def _document(data: dict[str, Any]) -> Document:
@@ -91,6 +103,19 @@ class ApiClient:
         self._timeout = timeout
         self._upload_timeout = upload_timeout
         self._ask_timeout = ask_timeout
+
+    def register(self, email: str, password: str) -> Account:
+        """Make an account and sign in to it."""
+        body = self._send(
+            "POST", "/auth/register", self._timeout, json={"email": email, "password": password}
+        )
+        return self._read(body, _account)
+
+    def login(self, email: str, password: str) -> Account:
+        body = self._send(
+            "POST", "/auth/login", self._timeout, json={"email": email, "password": password}
+        )
+        return self._read(body, _account)
 
     def upload(self, filename: str, data: bytes) -> Document:
         """Add a file. The same file again gives back the document it made the first time."""

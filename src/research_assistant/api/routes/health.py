@@ -48,6 +48,12 @@ def _qdrant(client: QdrantClient) -> CheckOut:
     return CheckOut(ok=True)
 
 
+@router.get("/live")
+def live() -> dict[str, bool]:
+    """The program is running. It checks nothing, so it answers even when a service is down."""
+    return {"live": True}
+
+
 @router.get("/ready", response_model=ReadyOut)
 def ready(request: Request, client: Qdrant, llm: ChatModel) -> JSONResponse:
     """Each dependency on its own. Ready means Postgres and Qdrant work; a missing model is

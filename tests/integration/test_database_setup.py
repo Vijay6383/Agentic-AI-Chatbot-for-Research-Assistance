@@ -56,6 +56,7 @@ def test_a_database_that_is_down_at_start_is_set_up_when_it_is_back(
     make_user: Callable[..., User],
     scripted_llm: Any,
     caplog: pytest.LogCaptureFixture,
+    sign_up: Callable[..., dict[str, str]],
 ):
     user = make_user()
     first = add_processing(db, user, "first.txt")
@@ -67,12 +68,13 @@ def test_a_database_that_is_down_at_start_is_set_up_when_it_is_back(
         assert health.status_code == 503 and health.json()["checks"]["postgres"]["ok"] is False
 
         switch.down = False  # Postgres is back; no restart
-        assert client.get("/documents").status_code == 200
+        headers = sign_up(client)  # the first thing that works sets the database up
+        assert client.get("/documents", headers=headers).status_code == 200
         db.refresh(first)
         assert first.status == "failed"
 
         second = add_processing(db, user, "second.txt")  # processing now, by this process
-        assert client.get("/documents").status_code == 200
+        assert client.get("/documents", headers=headers).status_code == 200
         db.refresh(second)
         assert second.status == "processing"  # the setup ran once, not again
 
@@ -121,7 +123,8 @@ def test_two_first_requests_at_once_set_the_database_up_once(
             thread.start()
         for thread in threads:
             thread.join(timeout=60)
-    assert codes == [200, 200] and len(runs) == 1
+    # 401: the setup worked, and these requests carry no sign-in.
+    assert codes == [401, 401] and len(runs) == 1
 
 
 # ---- why the database refuses, and requests that share one attempt ---------------------------
@@ -186,7 +189,10 @@ def test_the_reason_a_database_refuses_is_logged_and_the_password_is_not(
 
 
 def test_requests_that_arrive_during_one_attempt_share_it(
-    make_app: Callable[..., FastAPI], monkeypatch: pytest.MonkeyPatch, scripted_llm: Any
+    make_app: Callable[..., FastAPI],
+    monkeypatch: pytest.MonkeyPatch,
+    scripted_llm: Any,
+    sign_up: Callable[..., dict[str, str]],
 ):
     attempts: list[int] = []
     real = database_module.upgrade_database_locked
@@ -214,4 +220,50 @@ def test_requests_that_arrive_during_one_attempt_share_it(
         assert elapsed < 6.0 and len(attempts) <= 3  # one attempt, not twenty in a row
 
         monkeypatch.setattr(database_module, "upgrade_database_locked", real)  # it is back
-        assert client.get("/documents").status_code == 200
+        headers = sign_up(client)
+        assert client.get("/documents", headers=headers).status_code == 200
+
+
+def test_an_empty_driver_message_does_not_break_the_reason():
+    from research_assistant.api.database import connection_failure_reason
+
+    for empty in ["", "\n", "   "]:
+        reason = connection_failure_reason(OperationalError("connect", {}, Exception(empty)))
+        assert reason and "\n" not in reason
+
+
+def test_a_request_that_waited_for_an_attempt_raises_its_own_error(monkeypatch: pytest.MonkeyPatch):
+    from research_assistant.api.database import DatabaseSetup, SetupFailed, is_connection_failure
+
+    started, release = threading.Event(), threading.Event()
+    failure = OperationalError("connect", {}, Exception("connection refused"))
+
+    def slow_and_down() -> None:
+        started.set()
+        release.wait(timeout=30)
+        raise failure
+
+    monkeypatch.setattr(database_module, "upgrade_database_locked", slow_and_down)
+    setup = DatabaseSetup()
+    raised: list[BaseException] = []
+
+    def attempt() -> None:
+        try:
+            setup.ensure()
+        except BaseException as error:
+            raised.append(error)
+
+    leader = threading.Thread(target=attempt)
+    leader.start()
+    assert started.wait(timeout=30)
+    waiters = [threading.Thread(target=attempt) for _ in range(3)]
+    for waiter in waiters:
+        waiter.start()
+    time.sleep(0.3)  # they are waiting for the leader's attempt
+    release.set()
+    for thread in [leader, *waiters]:
+        thread.join(timeout=30)
+    assert len(raised) == 4 and len({id(error) for error in raised}) == 4  # no shared object
+    assert sum(error is failure for error in raised) == 1  # the leader gets the real error
+    assert all(is_connection_failure(error) for error in raised)
+    assert sum(isinstance(error, SetupFailed) for error in raised) == 3

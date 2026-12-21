@@ -17,19 +17,21 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from research_assistant.agent.llm import warm_up_in_background
 from research_assistant.api.database import DatabaseSetup, database_ready, is_connection_failure
 from research_assistant.api.deps import get_index, get_llm, provide
-from research_assistant.api.routes import chats, documents, health
+from research_assistant.api.routes import auth, chats, documents, health
 from research_assistant.api.schemas import ErrorOut
+from research_assistant.auth.tokens import SecretTooShort, signing_secret
 from research_assistant.config import get_settings
 from research_assistant.errors import UserFacingError
 
 logger = logging.getLogger(__name__)
 
-# Until sign-in exists (Task 7) anyone who can reach the API is the one local user.
+# There is no HTTPS and registration is open, so the API listens on this computer only.
 HOST = "127.0.0.1"
 PORT = 8000
 
 
 def _start(app: FastAPI) -> None:
+    signing_secret()  # a secret that is too short stops the start; none makes a random one
     try:
         app.state.database.ensure()
     except Exception as error:
@@ -67,8 +69,10 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(UserFacingError)
     async def user_facing(_: Request, error: UserFacingError) -> JSONResponse:
-        headers = None if error.retry_after is None else {"Retry-After": str(error.retry_after)}
-        return _error(error.message, error.status, headers)
+        headers = dict(error.headers or {})
+        if error.retry_after is not None:
+            headers["Retry-After"] = str(error.retry_after)
+        return _error(error.message, error.status, headers or None)
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_: Request, error: RequestValidationError) -> JSONResponse:
@@ -98,6 +102,7 @@ def create_app() -> FastAPI:
         return _error("Something went wrong on our side. Try again in a moment.", 500)
 
     needs_database = [Depends(database_ready)]
+    app.include_router(auth.router, dependencies=needs_database)
     app.include_router(documents.router, dependencies=needs_database)
     app.include_router(chats.router, dependencies=needs_database)
     app.include_router(health.router)
@@ -105,6 +110,10 @@ def create_app() -> FastAPI:
 
 
 def main() -> None:
+    try:
+        signing_secret()
+    except SecretTooShort as error:
+        raise SystemExit(str(error)) from None
     uvicorn.run(create_app(), host=HOST, port=PORT)
 
 

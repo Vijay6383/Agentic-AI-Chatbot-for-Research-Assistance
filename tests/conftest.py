@@ -152,6 +152,21 @@ def _clean_environment(
     get_settings.cache_clear()
 
 
+@pytest.fixture(autouse=True)
+def _cheap_password_hashing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hash passwords with the cheapest Argon2 settings, in every test.
+
+    The real settings are slow on purpose (tests/unit/test_auth.py checks them), and a test that
+    signs up would otherwise wait a fraction of a second for each password.
+    """
+    from argon2 import PasswordHasher
+
+    from research_assistant.auth import passwords
+
+    cheap = PasswordHasher(time_cost=1, memory_cost=8, parallelism=1)
+    monkeypatch.setattr(passwords, "HASHER", cheap)
+
+
 @pytest.fixture
 def _prepared_database(_migrated_test_database: None) -> None:
     """The test database, migrated, with every table empty."""
@@ -397,13 +412,36 @@ def make_app(
     delete_test_qdrant_objects(qdrant)
 
 
+TEST_PASSWORD = "correct horse battery"  # 10 characters or more, as the API wants
+
+
+def sign_up_headers(
+    client: "TestClient", email: str = "reader@example.com", password: str = TEST_PASSWORD
+) -> dict[str, str]:
+    """Register (or, when the account exists, sign in) and return the header that proves it."""
+    body = {"email": email, "password": password}
+    response = client.post("/auth/register", json=body)
+    if response.status_code == 409:
+        response = client.post("/auth/login", json=body)
+    assert response.status_code in (200, 201), response.text
+    return {"Authorization": f"Bearer {response.json()['token']}"}
+
+
+@pytest.fixture
+def sign_up() -> "Callable[..., dict[str, str]]":
+    """``sign_up(client, email)`` makes the account if needed and returns its sign-in header."""
+    return sign_up_headers
+
+
 @pytest.fixture
 def client(
     make_app: "Callable[[BaseChatModel | None], FastAPI]", scripted_llm: "ScriptedLLM"
 ) -> Iterator["TestClient"]:
+    """A client of the API, signed in as ``reader@example.com`` (override per request)."""
     from fastapi.testclient import TestClient
 
     with TestClient(make_app(scripted_llm), raise_server_exceptions=False) as test_client:
+        test_client.headers.update(sign_up_headers(test_client))
         yield test_client
 
 
@@ -414,4 +452,5 @@ def client_without_llm(
     from fastapi.testclient import TestClient
 
     with TestClient(make_app(None), raise_server_exceptions=False) as test_client:
+        test_client.headers.update(sign_up_headers(test_client))
         yield test_client

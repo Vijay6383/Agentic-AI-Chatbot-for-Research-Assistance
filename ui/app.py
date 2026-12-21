@@ -1,6 +1,10 @@
-"""The screen: add documents, see them, ask questions and read answers with their pages.
+"""The screen: sign in, add documents, see them, ask questions and read answers with their pages.
 
 Run it with ``streamlit run ui/app.py``. It talks only to the web API (``API_URL``).
+
+The sign-in token lives in Streamlit's session state and nowhere else, so refreshing the page
+signs the person out. Signing out, signing in as someone else and a 401 from the API all clear
+the whole session state, so nothing of the earlier person (documents, chat, notices) is left.
 
 Text that comes from a document, a question or a model is always shown with ``st.text``, which
 does no Markdown at all: an image address in an answer can carry data out of the page as soon as
@@ -12,6 +16,7 @@ new run has not reached; a fixed place keeps them from moving and from showing t
 """
 
 import os
+from typing import NoReturn
 
 import streamlit as st
 from api_client import Answer, ApiClient, ApiError, Citation, Document
@@ -23,6 +28,45 @@ WAIT_MESSAGE = (
 )
 
 Message = tuple[str, str, list[Citation]]  # role ("user", "assistant" or "error"), text, sources
+
+
+SIGNED_OUT_NOTICE = "Your sign-in has ended. Sign in again."
+UNAUTHORIZED = 401
+
+
+def end_session(notice: str | None = None) -> NoReturn:
+    """Forget everything the signed-in person had on screen, then show the sign-in form."""
+    st.session_state.clear()
+    if notice:
+        st.session_state["sign_in_notice"] = notice
+    st.rerun()
+
+
+def sign_in_form() -> None:
+    """The form for people who are not signed in. Both buttons send the same two fields."""
+    problem_place = st.empty()
+    notice = st.session_state.pop("sign_in_notice", None)
+    if notice:
+        problem_place.text(notice)
+    with st.form("sign-in"):
+        email = st.text_input("Email", key="email-field")
+        password = st.text_input("Password", type="password", key="password-field")
+        st.caption("A new password needs at least 10 characters.")
+        sign_in = st.form_submit_button("Sign in", key="sign-in-button")
+        create = st.form_submit_button("Create account", key="create-account-button")
+    if not (sign_in or create):
+        return
+    try:
+        client = ApiClient(API_URL)
+        account = client.register(email, password) if create else client.login(email, password)
+    except ApiError as error:
+        with problem_place.container():
+            show_error(str(error))
+        return
+    st.session_state.clear()  # nothing of an earlier person stays
+    st.session_state["token"] = account.token
+    st.session_state["email"] = account.email
+    st.rerun()
 
 
 def pages(citation: Citation) -> str:
@@ -70,6 +114,7 @@ def sidebar(client: ApiClient) -> list[Document] | None:
         problem_place = st.empty()
         notice_place = st.empty()
         list_place = st.container()
+        account_place = st.container()  # last, so the buttons above keep their places
 
     with chooser_place:
         uploaded = st.file_uploader(
@@ -77,7 +122,7 @@ def sidebar(client: ApiClient) -> list[Document] | None:
             key=f"upload-{st.session_state.setdefault('uploads', 0)}",
             help="A PDF with text in it, a Markdown file or a plain text file. Up to 50 MB.",
         )
-    if uploaded is not None and button_place.button("Add to my documents"):
+    if uploaded is not None and button_place.button("Add to my documents", key="add-button"):
         with problem_place.container(), st.spinner("Reading the file…"):
             problem = add_document(client, uploaded.name, uploaded.getvalue())
         if problem is None:
@@ -88,10 +133,17 @@ def sidebar(client: ApiClient) -> list[Document] | None:
     if notice:
         notice_place.text(notice)
 
+    with account_place:
+        st.text(f"Signed in as {st.session_state['email']}")
+        if st.button("Sign out", key="sign-out-button"):
+            end_session()
+
     with list_place:
         try:
             documents = client.documents()
         except ApiError as error:
+            if error.status == UNAUTHORIZED:
+                end_session(SIGNED_OUT_NOTICE)
             show_error(str(error))
             return None
         if not documents:
@@ -106,6 +158,8 @@ def add_document(client: ApiClient, name: str, data: bytes) -> str | None:
     try:
         document = client.upload(name, data)
     except ApiError as error:
+        if error.status == UNAUTHORIZED:
+            end_session(SIGNED_OUT_NOTICE)
         return str(error)
     if document.status == "failed":
         return f"{document.filename} could not be used: {document.error or 'it could not be read'}"
@@ -134,6 +188,8 @@ def ask(client: ApiClient, question: str) -> None:
             with st.spinner(WAIT_MESSAGE):
                 answer: Answer = client.ask(question, chat_id=st.session_state.get("chat_id"))
         except ApiError as error:
+            if error.status == UNAUTHORIZED:
+                end_session(SIGNED_OUT_NOTICE)
             show_error(str(error))
             messages.append(("error", str(error), []))  # still there after the next question
             return
@@ -147,9 +203,13 @@ def main() -> None:
     st.set_page_config(page_title="Research Assistant", page_icon=None)
     st.title("Research Assistant")
     st.caption("Ask questions about your own documents. Each answer names the pages it uses.")
+    token = st.session_state.get("token")
+    if token is None:
+        sign_in_form()
+        return
     hint_place = st.empty()  # above the chat, so what is added below it never moves it
     st.session_state.setdefault("messages", [])
-    client = ApiClient(API_URL)
+    client = ApiClient(API_URL, token)
     documents = sidebar(client)
     if documents == []:
         hint_place.info("Add a document in the sidebar first, then ask about it.")

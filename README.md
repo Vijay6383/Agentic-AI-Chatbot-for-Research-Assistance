@@ -13,11 +13,19 @@ features are not in this version and come back with the agent (see "What is comi
   do not contain the answer, it says so.
 - The language model is Groq (put a `GROQ_API_KEY` in `.env`) or a local Ollama with `qwen3:8b`.
 - Everything is stored in Postgres and Qdrant on your own computer.
+- People create an account with an email and a password (at least 10 characters) and sign in. Each
+  person sees only their own documents and chats; asking for someone else's gives "not found".
+  Passwords are stored as Argon2id hashes. A sign-in lasts 60 minutes, and refreshing the browser
+  page signs you out.
 
 Limits of this version:
 
-- There is no sign-in. Whoever can reach the API is the same single local user, so the API and the
-  screen listen on `127.0.0.1` only. Do not expose them to a network.
+- Anyone who can reach the API can create an account (registration is open, and it says when an
+  email is already taken), and there is no HTTPS. So the API and the screen listen on `127.0.0.1`
+  only. Do not expose them to a network.
+- Sign-in tokens are signed with `JWT_SECRET` (at least 32 characters; see `.env.example`). Without
+  one, the API makes a random secret each time it starts and everyone has to sign in again. With
+  Docker, put it in `.env`; the containers read it from there.
 - Word files and scanned PDFs are refused with a message. Tables are read as plain text.
 - An answer comes from one search and one call to the model. The first answer from a local model can
   take over a minute, because the model has to be loaded.
@@ -86,7 +94,7 @@ uv run pytest tests/smoke --compose       # builds and starts everything with Do
 
 ## What is coming
 
-Sign-in and separate data per user; a background worker; reading Word files and tables with Docling;
+A background worker; reading Word files and tables with Docling;
 search that mixes keywords and meaning with reranking, and a published benchmark of it; an agent that
 brings back web search and Python with plots; streamed answers and a saved chat list; summaries of whole
 documents; a sandbox for the Python tool; a finished screen.

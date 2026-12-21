@@ -25,16 +25,29 @@ UNUSABLE_MESSAGE = (
 )
 
 
+class SetupFailed(Exception):
+    """The attempt another request was making failed, and this request had waited for it. Each
+    waiting request raises its own error, with the attempt's error as ``cause``: one exception
+    object raised in several threads at once would have its traceback overwritten by each."""
+
+    def __init__(self, cause: BaseException) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+
+
 def is_connection_failure(error: BaseException) -> bool:
     """Whether the database refused or did not answer the connection (Postgres also does this
     while it starts up). A failed query carries an SQL state; a failed connection does not."""
+    if isinstance(error, SetupFailed):
+        error = error.cause
     return isinstance(error, OperationalError) and getattr(error.orig, "sqlstate", None) is None
 
 
 def connection_failure_reason(error: BaseException) -> str:
     """The driver's own reason ("password authentication failed for user ..."), without the
     address and without the password."""
-    reason = str(getattr(error, "orig", error)).strip().splitlines()[0]
+    lines = str(getattr(error, "orig", error)).strip().splitlines()
+    reason = lines[0] if lines else "the driver gave no reason"
     reason = reason.rsplit(" failed: ", 1)[-1]  # drops 'connection to server at "host", port N'
     password = make_url(get_settings().database_url).password
     if password:
@@ -59,8 +72,9 @@ class DatabaseSetup:
         return self._ready
 
     def ensure(self) -> None:
-        """Do the setup if it has not worked yet. Raises what went wrong, to every request
-        that waited for the attempt; a later request starts a new attempt."""
+        """Do the setup if it has not worked yet. Raises what went wrong to the request that
+        made the attempt, and ``SetupFailed`` to each request that waited for it. A later
+        request starts a new attempt."""
         if self._ready:
             return
         with self._guard:
@@ -82,7 +96,9 @@ class DatabaseSetup:
         else:
             attempt.done.wait()
         if attempt.error is not None:
-            raise attempt.error
+            if leader:
+                raise attempt.error
+            raise SetupFailed(attempt.error) from attempt.error
 
     def _run(self) -> None:
         try:

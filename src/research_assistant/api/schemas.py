@@ -4,13 +4,63 @@ from datetime import datetime
 from typing import Annotated, Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, StringConstraints
+from pydantic import AfterValidator, BaseModel, ConfigDict, StringConstraints
+from pydantic_core import PydanticCustomError
+
+
+def _no_nul(value: str) -> str:
+    """Postgres cannot store the NUL character (\\u0000) in text; refuse it with a plain 422
+    instead of failing later with a 500. Every piece of text a person sends gets this."""
+    if "\x00" in value:
+        raise PydanticCustomError("nul", "must not contain the NUL character (\\u0000)")
+    return value
+
+
+NO_NUL = AfterValidator(_no_nul)
+MIN_PASSWORD_LENGTH = 10
+MAX_PASSWORD_LENGTH = 128
+MAX_EMAIL_LENGTH = 254
+
+
+def _email(value: str) -> str:
+    """Trimmed, lower case, and shaped like name@domain. No mail is sent, so nothing more."""
+    value = value.strip().lower()
+    name, _, domain = value.partition("@")
+    if not name or not domain or "@" in domain or len(value) > MAX_EMAIL_LENGTH:
+        raise PydanticCustomError(
+            "email", "must be an email address like name@example.com (at most 254 characters)"
+        )
+    return value
+
+
+Email = Annotated[str, NO_NUL, AfterValidator(_email)]
+# On sign-in the shape is not checked: an address that is not one is simply not found.
+LoginEmail = Annotated[str, NO_NUL, AfterValidator(lambda value: value.strip().lower())]
+NewPassword = Annotated[
+    str, StringConstraints(min_length=MIN_PASSWORD_LENGTH, max_length=MAX_PASSWORD_LENGTH), NO_NUL
+]
+Password = Annotated[str, StringConstraints(min_length=1, max_length=MAX_PASSWORD_LENGTH), NO_NUL]
 
 
 class ErrorOut(BaseModel):
     """Every error, whatever caused it, looks like this."""
 
     message: str
+
+
+class RegisterIn(BaseModel):
+    email: Email
+    password: NewPassword
+
+
+class LoginIn(BaseModel):
+    email: LoginEmail
+    password: Password
+
+
+class TokenOut(BaseModel):
+    token: str
+    email: str
 
 
 class DocumentOut(BaseModel):
@@ -53,7 +103,7 @@ class MessageOut(BaseModel):
 
 class ChatIn(BaseModel):
     title: Annotated[
-        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200), NO_NUL
     ] = "New chat"
 
 
@@ -66,7 +116,7 @@ class ChatOut(BaseModel):
 
 class AskIn(BaseModel):
     question: Annotated[
-        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000), NO_NUL
     ]
     document_ids: list[UUID] | None = None
 

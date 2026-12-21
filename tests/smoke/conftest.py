@@ -7,6 +7,7 @@ yourself with ``APP_ENV=test`` and ``LLM_PROVIDER=scripted`` and name its addres
 
 import os
 import shutil
+import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -83,7 +84,11 @@ def screen_address(api_address: str) -> str | None:
 
 @pytest.fixture
 def api(api_address: str) -> ApiClient:
-    return ApiClient(api_address)
+    """A client signed in as a new account, made through the API like a person would."""
+    account = ApiClient(api_address).register(
+        f"smoke-{uuid.uuid4().hex[:12]}@example.com", "smoke test password"
+    )
+    return ApiClient(api_address, account.token)
 
 
 @pytest.fixture

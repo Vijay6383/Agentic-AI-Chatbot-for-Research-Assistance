@@ -29,8 +29,19 @@ def api(monkeypatch: pytest.MonkeyPatch) -> Iterator[StubApi]:
     stub.stop()
 
 
-def open_screen() -> AppTest:
-    return AppTest.from_file(str(SCREEN), default_timeout=30).run()
+def open_screen(email: str | None = "reader@example.com") -> AppTest:
+    """The screen, with that person already signed in (None: nobody is)."""
+    app = AppTest.from_file(str(SCREEN), default_timeout=30)
+    if email is not None:
+        app.session_state["token"] = f"token:{email}"
+        app.session_state["email"] = email
+    return app.run()
+
+
+def add_button(app: AppTest) -> Any:
+    """The button that adds the chosen file; the one that signs out is another."""
+    found = [b for b in app.sidebar.button if b.key == "add-button"]
+    return found[0] if found else None
 
 
 def ask(app: AppTest, question: str) -> AppTest:
@@ -69,7 +80,8 @@ def test_documents_are_listed_with_their_pages_and_state(api: StubApi):
         | {"error": "No text found."},
     ]
     app = open_screen()
-    assert texts(app) == ["paper.pdf\n2 pages, ready", "bad.pdf\nfailed: No text found."]
+    listed = [t for t in texts(app) if not t.startswith("Signed in as")]
+    assert listed == ["paper.pdf\n2 pages, ready", "bad.pdf\nfailed: No text found."]
     assert not app.info  # there are documents, so no invitation
 
 
@@ -195,11 +207,11 @@ def test_a_chosen_file_is_added_only_when_the_button_is_pressed(
     api: StubApi, choose_file: Callable[[FakeUpload | None], None]
 ):
     app = open_screen()
-    assert not app.sidebar.button  # nothing chosen, nothing to press
+    assert add_button(app) is None  # nothing chosen, nothing to press
     choose_file(FakeUpload("notes.txt", b"hello"))
     app.run()
     assert api.documents == []  # choosing is not enough
-    app.sidebar.button[0].click().run()
+    add_button(app).click().run()
     assert [d["filename"] for d in api.documents] == ["notes.txt"]
     assert "Added notes.txt." in texts(app)
     assert "notes.txt\n2 pages, ready" in texts(app)
@@ -212,7 +224,7 @@ def test_a_file_the_api_refuses_shows_its_reason(
     api.route("POST", "/documents", lambda r: json_reply(415, {"message": "Not *supported*."}))
     choose_file(FakeUpload("a.bin", b"\x00"))
     app = open_screen()
-    app.sidebar.button[0].click().run()
+    add_button(app).click().run()
     assert "Error: Not *supported*." in [t.value for t in app.sidebar.get("text")]
     assert not app.exception
 
@@ -224,10 +236,10 @@ def test_a_file_that_could_not_be_read_shows_why(
     api.route("POST", "/documents", lambda r: json_reply(200, failed))
     choose_file(FakeUpload("scan.pdf", b"%PDF"))
     app = open_screen()
-    app.sidebar.button[0].click().run()
+    add_button(app).click().run()
     assert "Error: scan.pdf could not be used: No text found." in texts(app)
     failed["error"] = None
-    app.sidebar.button[0].click().run()
+    add_button(app).click().run()
     assert "Error: scan.pdf could not be used: it could not be read" in texts(app)
 
 
@@ -245,7 +257,7 @@ def test_the_places_that_come_and_go_stay_where_they_are(
     before_sidebar = layout(app.sidebar)
     assert "info" in layout(app.main)  # the hint is shown
     hint_position = layout(app.main).index("info")
-    app.sidebar.button[0].click().run()  # the run with the notice "Added notes.txt."
+    add_button(app).click().run()  # the run with the notice "Added notes.txt."
     with_notice = layout(app.sidebar)
     choose_file(None)
     ask(app, "Q?")  # the run in which the notice is gone and the model works
@@ -269,3 +281,111 @@ def test_the_citation_names_the_pages_and_nothing_for_a_file_without_pages(
     api.documents.append(DOCUMENT)
     api.pages = pages
     assert line in texts(ask(open_screen(), "Q?"))
+
+
+# ---- accounts --------------------------------------------------------------------------------
+
+
+def kept_state(app: AppTest) -> list[str]:
+    """What the screen remembers about the person, apart from the boxes of the sign-in form."""
+    return sorted(k for k in app.session_state.keys() if not k.endswith(("-field", "-button")))
+
+
+def fill_in(app: AppTest, email: str, password: str, button: str) -> AppTest:
+    app.text_input(key="email-field").set_value(email)
+    app.text_input(key="password-field").set_value(password)
+    app.button(key=button).click()
+    return app.run()
+
+
+def test_nobody_signed_in_sees_only_the_sign_in_form(api: StubApi):
+    app = open_screen(None)
+    assert not app.exception
+    assert [b.label for b in app.button] == ["Sign in", "Create account"]
+    assert app.text_input(key="password-field").proto.type == 1  # typing is not shown
+    assert not app.sidebar.header and not app.chat_input and not app.file_uploader
+    assert api.requests == []  # nothing is asked of the API before sign-in
+
+
+def test_an_account_can_be_made_and_signs_in_at_once(api: StubApi):
+    api.documents_of["ann@example.com"] = [DOCUMENT]
+    app = fill_in(
+        open_screen(None), " Ann@Example.com", "correct horse battery", "create-account-button"
+    )
+    assert not app.exception and not app.error
+    assert app.session_state["email"] == "ann@example.com"
+    assert "Signed in as ann@example.com" in texts(app)
+    assert "paper.pdf\n2 pages, ready" in texts(app)
+    assert not app.text_input  # the form is gone
+
+
+def test_signing_in_with_a_wrong_password_shows_the_reason_and_stays_on_the_form(api: StubApi):
+    api.accounts["ann@example.com"] = "correct horse battery"
+    app = fill_in(open_screen(None), "ann@example.com", "not the password", "sign-in-button")
+    assert "Error: The email or the password is not right." in texts(app)
+    assert "token" not in app.session_state and not app.chat_input
+    app = fill_in(app, "ann@example.com", "correct horse battery", "sign-in-button")
+    assert app.session_state["token"] == "token:ann@example.com" and app.chat_input
+
+
+def test_the_password_is_not_kept_or_shown_after_signing_in(api: StubApi):
+    app = fill_in(
+        open_screen(None), "ann@example.com", "correct horse battery", "create-account-button"
+    )
+    kept = repr([app.session_state[k] for k in kept_state(app)]) + "".join(
+        texts(app) + markdown_texts(app)
+    )
+    assert "correct horse battery" not in kept
+
+
+def test_signing_out_clears_everything_the_person_had_on_screen(api: StubApi):
+    api.documents_of["ann@example.com"] = [DOCUMENT]
+    app = ask(open_screen("ann@example.com"), "What dropout rate was used?")
+    assert "The dropout rate was 0.1 [1]." in texts(app) and "chat_id" in app.session_state
+    app.button(key="sign-out-button").click().run()
+    assert [b.label for b in app.button] == ["Sign in", "Create account"]
+    shown = "\n".join(texts(app) + markdown_texts(app))
+    assert "paper.pdf" not in shown and "dropout" not in shown and "ann@example.com" not in shown
+    assert not app.chat_message and not app.expander
+    assert kept_state(app) == []
+
+
+def test_the_next_person_to_sign_in_sees_nothing_of_the_one_before(api: StubApi):
+    api.documents_of["ann@example.com"] = [DOCUMENT]
+    api.documents_of["ben@example.com"] = []
+    api.accounts["ben@example.com"] = "another long password"
+    app = ask(open_screen("ann@example.com"), "What dropout rate was used?")
+    app.button(key="sign-out-button").click().run()
+    app = fill_in(app, "ben@example.com", "another long password", "sign-in-button")
+    shown = "\n".join(texts(app) + markdown_texts(app))
+    assert "Signed in as ben@example.com" in shown and "No documents yet." in shown
+    assert "paper.pdf" not in shown and "dropout" not in shown and "ann@example.com" not in shown
+    assert not app.chat_message
+    assert "chat_id" not in app.session_state and app.session_state["messages"] == []
+
+
+def test_signing_in_as_someone_else_without_signing_out_first_also_clears_the_screen(api: StubApi):
+    """A screen left open on the form (a second tab, say) still starts from nothing."""
+    app = open_screen(None)
+    app.session_state["messages"] = [("user", "Ann's private question", [])]
+    api.accounts["ben@example.com"] = "another long password"
+    app = fill_in(app, "ben@example.com", "another long password", "sign-in-button")
+    assert "Ann's private question" not in "\n".join(texts(app))
+
+
+@pytest.mark.parametrize("what", ["list", "question"])
+def test_a_401_while_using_the_screen_returns_to_the_form_with_a_plain_message(
+    api: StubApi, what: str
+):
+    api.documents.append(DOCUMENT)
+    app = open_screen("ann@example.com")
+    assert "paper.pdf\n2 pages, ready" in texts(app)
+    api.signed_out = True  # the token ran out, or the API was restarted
+    if what == "list":
+        app.run()
+    else:
+        ask(app, "A question?")
+    assert [b.label for b in app.button] == ["Sign in", "Create account"]
+    assert texts(app) == ["Your sign-in has ended. Sign in again."]
+    assert kept_state(app) == []
+    assert not app.exception

@@ -37,6 +37,9 @@ class StubApi:
         self.pages: tuple[int | None, int | None] = (2, 2)
         self.passage = "We used a dropout rate of 0.1 during training."
         self.delay = 0.0  # seconds before every answer
+        self.accounts: dict[str, str] = {}  # email -> password
+        self.documents_of: dict[str, list[dict[str, Any]]] = {}  # email -> documents; else all
+        self.signed_out = False  # every request that needs sign-in answers 401
         self.reject_early: Reply | None = None  # answer an upload before its body has been read
         self._routes: list[tuple[str, re.Pattern[str], Handler]] = []
         owner = self
@@ -102,9 +105,11 @@ class StubApi:
         threading.Thread(
             target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
         ).start()
-        self.route("GET", "/documents", lambda r: json_reply(200, self.documents))
+        self.route("GET", "/documents", self._documents)
+        self.route("POST", "/auth/register", self._register)
+        self.route("POST", "/auth/login", self._login)
         self.route("POST", "/documents", self._upload)
-        self.route("POST", "/chats", lambda r: json_reply(201, {"id": str(uuid4()), "title": "x"}))
+        self.route("POST", "/chats", self._new_chat)
         self.route("POST", r"/chats/[^/]+/messages", self._answer)
 
     def route(self, method: str, pattern: str, handler: Handler) -> None:
@@ -116,7 +121,46 @@ class StubApi:
         self.server.shutdown()
         self.server.server_close()
 
+    def _new_chat(self, request: Request) -> Reply:
+        if self.signed_out:
+            return self.ended()
+        return json_reply(201, {"id": str(uuid4()), "title": "x"})
+
+    def _documents(self, request: Request) -> Reply:
+        if self.signed_out:
+            return self.ended()
+        return json_reply(200, self.documents_of.get(self.email_of(request), self.documents))
+
+    @staticmethod
+    def email_of(request: Request) -> str:
+        """The token of this stand-in is ``token:<email>``."""
+        return request.headers.get("authorization", "").removeprefix("Bearer token:")
+
+    @staticmethod
+    def ended() -> Reply:
+        status, body, headers = json_reply(
+            401, {"message": "Your sign-in has ended. Sign in again."}
+        )
+        return status, body, headers | {"WWW-Authenticate": "Bearer"}
+
+    def _register(self, request: Request) -> Reply:
+        sent = json.loads(request.body)
+        email = sent["email"].strip().lower()
+        if email in self.accounts:
+            return json_reply(409, {"message": "There is already an account with this email."})
+        self.accounts[email] = sent["password"]
+        return json_reply(201, {"token": f"token:{email}", "email": email})
+
+    def _login(self, request: Request) -> Reply:
+        sent = json.loads(request.body)
+        email = sent["email"].strip().lower()
+        if self.accounts.get(email) != sent["password"]:
+            return json_reply(401, {"message": "The email or the password is not right."})
+        return json_reply(200, {"token": f"token:{email}", "email": email})
+
     def _upload(self, request: Request) -> Reply:
+        if self.signed_out:
+            return self.ended()
         match = re.search(rb'filename="([^"]*)"', request.body)
         document = {
             "id": str(uuid4()),
@@ -133,6 +177,8 @@ class StubApi:
         return json_reply(200, document)
 
     def _answer(self, request: Request) -> Reply:
+        if self.signed_out:
+            return self.ended()
         citations = []
         if self.documents:
             citations = [

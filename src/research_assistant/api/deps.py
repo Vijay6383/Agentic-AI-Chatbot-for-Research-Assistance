@@ -7,25 +7,25 @@ from functools import lru_cache
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from langchain_core.language_models import BaseChatModel
 from qdrant_client import QdrantClient
-from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert
 
 from research_assistant.agent.llm import make_llm
+from research_assistant.api.database import database_ready
+from research_assistant.auth.tokens import InvalidToken, read_token
 from research_assistant.config import get_settings
 from research_assistant.db.models import User
 from research_assistant.db.session import session_scope
 from research_assistant.documents.service import DocumentService
 from research_assistant.documents.storage import FileStore
+from research_assistant.errors import unauthorized
 from research_assistant.search.embedder import Embedder
 from research_assistant.search.index import ChunkIndex
 from research_assistant.search.qdrant import make_qdrant_client
 from research_assistant.search.service import SearchService
 
 logger = logging.getLogger(__name__)
-
-LOCAL_USER_EMAIL = "local@localhost"
 
 
 @lru_cache
@@ -78,16 +78,27 @@ def get_document_service(
     return DocumentService(store, index, embedder, get_settings())
 
 
-def current_user() -> User:
-    """The person making the request. Until sign-in exists (Task 7) that is one fixed local
-    user, created on first use. Task 7 replaces this function and nothing else."""
+_bearer = HTTPBearer(auto_error=False)
+
+
+def current_user(
+    _: Annotated[None, Depends(database_ready)],
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
+) -> User:
+    """The person making the request, from the sign-in token. The user's ID comes from nowhere
+    else: not from the request body, not from the model. It runs after ``database_ready``, so a
+    database that is down gives 503 and not 401."""
+    if credentials is None:
+        raise unauthorized("Sign in to continue.")
+    try:
+        user_id = read_token(credentials.credentials)
+    except InvalidToken:
+        raise unauthorized("Your sign-in has ended. Sign in again.") from None
     with session_scope() as session:
-        session.execute(
-            insert(User)
-            .values(email=LOCAL_USER_EMAIL, password_hash="!", is_demo=False)  # "!" matches nothing
-            .on_conflict_do_nothing(index_elements=["email"])
-        )
-        return session.scalars(select(User).where(User.email == LOCAL_USER_EMAIL)).one()
+        user = session.get(User, user_id)
+    if user is None:  # the account was removed after the token was made
+        raise unauthorized("Your sign-in has ended. Sign in again.")
+    return user
 
 
 CurrentUser = Annotated[User, Depends(current_user)]

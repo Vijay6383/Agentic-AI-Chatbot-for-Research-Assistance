@@ -314,6 +314,7 @@ def test_the_api_starts_while_qdrant_is_down_and_sets_up_the_index_when_it_is_ba
     scripted_llm: ScriptedLLM,
     monkeypatch: pytest.MonkeyPatch,
     two_page_pdf_bytes: bytes,
+    sign_up: Callable[..., dict[str, str]],
 ):
     flaky = FlakyQdrant(qdrant)
     real_get_qdrant, real_get_embedder = deps.get_qdrant, deps.get_embedder
@@ -326,6 +327,7 @@ def test_the_api_starts_while_qdrant_is_down_and_sets_up_the_index_when_it_is_ba
             patch.setattr(deps, "get_qdrant", lambda: flaky)
             patch.setattr(deps, "get_embedder", lambda: embedder)
             with TestClient(app, raise_server_exceptions=False) as client:  # the start works
+                client.headers.update(sign_up(client))
                 health = client.get("/health/ready")
                 assert health.status_code == 503
                 assert health.json()["ready"] is False
@@ -365,13 +367,6 @@ def test_programs_that_start_together_take_turns_migrating(db: Session):
         holder.close()
     assert finished.wait(timeout=30)
     thread.join()
-
-
-def test_the_fixed_local_user_is_created_once(db: Session):
-    first = current_user()
-    second = current_user()
-    assert first.id == second.id
-    assert db.scalar(select(func.count()).select_from(User)) == 1
 
 
 def test_unknown_document_gives_404_with_a_message(client: TestClient):
