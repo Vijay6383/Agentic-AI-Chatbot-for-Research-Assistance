@@ -47,6 +47,7 @@ ENV PATH="/opt/venv/bin:$PATH" \
 # An absolute folder: in an installed copy a relative one would depend on the current folder.
 ENV FILES_DIR=/data/files
 USER app
-WORKDIR /tmp
+# Owned by root, so the app cannot put a file where `python -m` would import it from.
+WORKDIR /app
 EXPOSE 8000
 CMD ["uvicorn", "--factory", "research_assistant.api.app:create_app", "--host", "0.0.0.0", "--port", "8000"]

@@ -4,10 +4,8 @@
 name: research-assistant
 
 x-api: &api
+  # The image is built by the api service only, so one tag is never built twice at once.
   image: research-assistant-api:local
-  build:
-    context: .
-    dockerfile: docker/api.Dockerfile
   # Settings from a .env file are used when the file exists (a GROQ_API_KEY, for example).
   # What is under "environment" wins, so addresses written for running without Docker
   # cannot break the containers.
@@ -31,6 +29,8 @@ x-api: &api
 services:
   postgres:
     image: postgres:17
+    # The health check asks on the network address (-h): on an empty volume the image first runs
+    # a temporary server that listens on its socket only, and that must not count as ready.
     environment:
       POSTGRES_USER: assistant
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-assistant}
@@ -38,7 +38,7 @@ services:
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U assistant -d assistant"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U assistant -d assistant"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -73,6 +73,9 @@ services:
 
   api:
     <<: *api
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
     ports:
       - "127.0.0.1:${API_PORT:-8000}:8000"
     volumes:

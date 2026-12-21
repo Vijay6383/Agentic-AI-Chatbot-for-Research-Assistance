@@ -141,6 +141,8 @@ def test_the_no_model_message_names_only_what_the_settings_allow():
         b'{"models": "qwen3:8b"}',
         b'{"models": {"name": "qwen3:8b"}}',
         b'{"models": [null, 5, "qwen3:8b", {"name": 3}, {"name": null}, {}]}',
+        b'{"models": [{"name": ["qwen3:8b"]}]}',
+        b'{"models": [{"name": {"a": 1}}, {"name": ["x"]}]}',
         b"null",
         b"[]",
         b'"qwen3:8b"',
@@ -180,3 +182,20 @@ def test_a_stopped_ollama_makes_the_check_fail_and_forgets_the_kept_model(
 def test_the_check_has_nothing_to_say_about_other_providers():
     assert llm_module.model_still_available(Settings(llm_provider="groq")) is True
     assert llm_module.model_still_available(Settings(llm_provider="scripted")) is True
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{"models": [',  # cut off early
+        b"this is not an HTTP reply\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+        b"",  # hangs up without a word
+    ],
+)
+def test_a_broken_http_reply_from_ollama_means_no_model_and_never_an_error(
+    fake_ollama: FakeOllama, raw: bytes
+):
+    fake_ollama.raw_http = raw
+    assert make_llm(fake_ollama.settings()) is None
+    assert llm_module.model_still_available(fake_ollama.settings()) is False

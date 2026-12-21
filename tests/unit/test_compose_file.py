@@ -3,6 +3,7 @@ here; the real start is checked by the smoke test (tests/smoke)."""
 
 import re
 import shlex
+import tomllib
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -67,7 +68,11 @@ def test_the_databases_have_health_checks_and_nothing_starts_before_they_are_hea
     for name in ("postgres", "qdrant", "api", "ui"):
         check = services[name]["healthcheck"]
         assert check["test"] and check["interval"] and check["retries"]
-    assert "pg_isready" in str(services["postgres"]["healthcheck"]["test"])
+    # Without -h the check asks the temporary server that the image runs on an empty volume,
+    # which listens on its socket only; migrate would then find the port closed.
+    assert "pg_isready -h 127.0.0.1 -U assistant -d assistant" in str(
+        services["postgres"]["healthcheck"]["test"]
+    )
     assert "/readyz" in str(services["qdrant"]["healthcheck"]["test"])
     for tool in ("curl", "wget"):  # the Qdrant image has neither
         assert tool not in str(services["qdrant"]["healthcheck"]["test"])
@@ -87,7 +92,8 @@ def test_the_migration_runs_first_from_the_same_image_as_the_api(
 ):
     assert services["migrate"]["command"] == ["python", "-m", "research_assistant.db.migrate"]
     assert services["migrate"]["image"] == services["api"]["image"]
-    assert services["migrate"]["build"] == services["api"]["build"]
+    # One place builds the image, so Compose never builds and exports one tag twice at once.
+    assert "build" in services["api"] and "build" not in services["migrate"]
     assert services["migrate"].get("restart", "no") == "no"
 
 
@@ -289,3 +295,25 @@ def test_the_files_that_the_package_build_reads_are_copied_into_the_api_image():
     text = "\n".join(instructions(dockerfile("api")))
     assert re.search(r"COPY .*README\.md.*LICENSE", text)
     assert re.search(r"COPY .*\bsrc\b", text)
+
+
+def test_the_screen_never_shows_a_stack_trace_and_sends_no_usage_report():
+    settings = tomllib.loads((ROOT / ".streamlit" / "config.toml").read_text(encoding="utf-8"))
+    assert settings["client"]["showErrorDetails"] == "none"
+    assert settings["browser"]["gatherUsageStats"] is False
+    assert settings["server"] == {"address": "127.0.0.1", "maxUploadSize": 50}
+
+
+@pytest.mark.parametrize("name", [".dockerignore", ".gitignore"])
+def test_the_secrets_file_of_the_screen_is_kept_out_of_images_and_of_git(name: str):
+    lines = (ROOT / name).read_text(encoding="utf-8").splitlines()
+    assert ".streamlit/secrets.toml" in [line.strip() for line in lines]
+
+
+def test_the_api_runs_from_a_folder_that_only_root_can_write_to():
+    lines = instructions(dockerfile("api"))
+    last_stage = [i for i, line in enumerate(lines) if line.startswith("FROM ")][-1]
+    workdirs = [line for line in lines[last_stage:] if line.startswith("WORKDIR ")]
+    # python -m puts the current folder on the import path, so it must not be writable by the app
+    assert workdirs == ["WORKDIR /app"]
+    assert not any("chown" in line and "/app" in line for line in lines)

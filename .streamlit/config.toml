@@ -1,3 +1,7 @@
+[client]
+# An error in the screen shows a short message, never a stack trace.
+showErrorDetails = "none"
+
 [browser]
 gatherUsageStats = false
 

@@ -11,6 +11,36 @@ TEXT = (Path(__file__).parents[2] / ".github" / "workflows" / "ci.yml").read_tex
 WORKFLOW: dict[str, Any] = yaml.safe_load(TEXT)
 
 
+CURRENT = {
+    "actions/checkout": "3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1",
+    "astral-sh/setup-uv": "36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2",
+    "actions/cache": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0",
+}
+
+
+def test_the_actions_are_the_current_majors():
+    for action, pin in CURRENT.items():
+        sha, version = pin.split("  # ")
+        assert f"{action}@{sha} # {version}" in TEXT
+    assert len(re.findall(r"uses:", TEXT)) == len(re.findall(r"@[0-9a-f]{40} # v(7|10|6)\.", TEXT))
+
+
+def test_checkout_keeps_no_credentials_because_no_job_pushes():
+    steps = [s for job in WORKFLOW["jobs"].values() for s in job["steps"]]
+    checkouts = [s for s in steps if s.get("uses", "").startswith("actions/checkout@")]
+    assert len(checkouts) == 3
+    assert all(s["with"] == {"persist-credentials": False} for s in checkouts)
+
+
+def test_the_postgres_service_is_checked_on_the_network_address():
+    options = WORKFLOW["jobs"]["integration"]["services"]["postgres"]["options"]
+    assert "pg_isready -h 127.0.0.1 -U assistant" in options
+
+
+def test_the_qdrant_wait_retries_every_kind_of_error():
+    assert "--retry-all-errors" in TEXT and "--retry-connrefused" not in TEXT
+
+
 def test_every_action_is_pinned_to_a_commit_with_its_version_in_a_comment():
     uses = re.findall(r"^\s*(?:-\s+)?uses:\s*(\S+)\s*(#.*)?$", TEXT, re.M)
     assert uses

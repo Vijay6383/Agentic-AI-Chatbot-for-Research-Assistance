@@ -137,6 +137,11 @@ class ApiClient:
                 timeout=httpx.Timeout(timeout, connect=min(timeout, 5.0)),
                 **options,
             )
+        except (httpx.InvalidURL, httpx.UnsupportedProtocol):
+            raise ApiError(
+                f"The API address {self._base_url!r} is not a valid web address. "
+                "Check API_URL (for example http://127.0.0.1:8000)."
+            ) from None
         except httpx.ConnectError:
             raise ApiError(DOWN.format(address=self._base_url)) from None
         except httpx.TimeoutException:

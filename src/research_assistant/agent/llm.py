@@ -1,6 +1,7 @@
 """The chat language model: Groq or a local Ollama, plus a scripted stand-in for tests."""
 
 import hashlib
+import http.client
 import json
 import logging
 import threading
@@ -141,12 +142,16 @@ def _ollama_has_model(base_url: str, model: str) -> bool:
     try:
         with urllib.request.urlopen(url, timeout=OLLAMA_CHECK_SECONDS) as response:
             listed = json.load(response)
-    except (OSError, ValueError, urllib.error.URLError):
+    except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException):
         return False
     entries = listed.get("models") if isinstance(listed, dict) else None
     if not isinstance(entries, list):
         return False
-    names = {entry.get("name") for entry in entries if isinstance(entry, dict)}
+    names = {
+        name
+        for entry in entries
+        if isinstance(entry, dict) and isinstance(name := entry.get("name"), str)
+    }
     return model in names or (":" not in model and f"{model}:latest" in names)
 
 

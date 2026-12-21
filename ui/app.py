@@ -1,10 +1,17 @@
 """The screen: add documents, see them, ask questions and read answers with their pages.
 
 Run it with ``streamlit run ui/app.py``. It talks only to the web API (``API_URL``).
+
+Text that comes from a document, a question or a model is always shown with ``st.text``, which
+does no Markdown at all: an image address in an answer can carry data out of the page as soon as
+it is displayed, and Markdown would also change the text a person reads to check a citation.
+
+Every place that comes and goes (a notice, a button, a hint) is an ``st.empty()`` made on every
+run. While a slow question is answered, Streamlit keeps the elements of the last run that the
+new run has not reached; a fixed place keeps them from moving and from showing twice.
 """
 
 import os
-import re
 
 import streamlit as st
 from api_client import Answer, ApiClient, ApiError, Citation, Document
@@ -15,113 +22,113 @@ WAIT_MESSAGE = (
     "because the model has to be loaded first."
 )
 
-_PUNCTUATION = re.compile(r"([!-/:-@\[-`{-~])")
-_AUTOLINK = re.compile(r"(?i)(?:https?|ftp)(?=:)|www(?=\.)|(?<=\w)(?=@)")
-
-
-def plain(text: str) -> str:
-    """Text that Markdown shows exactly as written.
-
-    Until answers are cleaned by the server (Task 13), nothing that comes from a document or
-    a model may become an image, a link or a heading: an image address can carry data out of
-    the page as soon as it is displayed. Every punctuation mark is escaped, so none can.
-    The page also turns a bare address into a link by itself, so an invisible zero-width space
-    is put inside each address, e-mail address and "www." where the page looks for it.
-    """
-    text = _AUTOLINK.sub(lambda match: match.group(0) + "\u200b", text)
-    return _PUNCTUATION.sub(r"\\\1", text).replace("\n", "  \n")
+Message = tuple[str, str, list[Citation]]  # role ("user", "assistant" or "error"), text, sources
 
 
 def pages(citation: Citation) -> str:
+    """ "page 2", "pages 1-2", or nothing for a file that has no pages (text, Markdown)."""
     start, end = citation.page_start, citation.page_end
     if start is None:
-        return "no page"
+        return ""
     if end is None or end == start:
-        return f"page {start}"
-    return f"pages {start}-{end}"
+        return f", page {start}"
+    return f", pages {start}-{end}"
 
 
 def show_error(message: str) -> None:
-    st.error(plain(message))
+    """A red-edged box with the message as plain text (``st.error`` would read Markdown)."""
+    with st.container(border=True):
+        st.text(f"Error: {message}")
 
 
 def show_citations(citations: list[Citation]) -> None:
     for citation in citations:
         source = citation.filename or "a document"
-        st.markdown(plain(f"[{citation.marker}] {source}, {pages(citation)}"))
+        st.text(f"[{citation.marker}] {source}{pages(citation)}")
         if citation.excerpt:
             with st.expander("Show the passage"):
-                st.markdown(plain(citation.excerpt))
+                st.text(citation.excerpt)
 
 
-def show_document(document: Document) -> None:
+def describe(document: Document) -> str:
     if document.status == "ready":
-        detail = "ready" if document.page_count is None else f"{document.page_count} pages, ready"
-    elif document.status == "failed":
-        detail = f"failed: {document.error or 'it could not be read'}"
-    else:
-        detail = document.status
-    st.markdown(plain(f"{document.filename}\n{detail}"))
-
-
-def add_document(client: ApiClient) -> None:
-    """The sidebar: choose a file and send it."""
-    uploaded = st.file_uploader(
-        "Add a document",
-        key=f"upload-{st.session_state.setdefault('uploads', 0)}",
-        help="A PDF with text in it, a Markdown file or a plain text file. Up to 50 MB.",
-    )
-    if uploaded is None or not st.button("Add to my documents"):
-        return
-    with st.spinner("Reading the file…"):
-        try:
-            document = client.upload(uploaded.name, uploaded.getvalue())
-        except ApiError as error:
-            show_error(str(error))
-            return
+        if document.page_count is None:
+            return "ready"
+        unit = "page" if document.page_count == 1 else "pages"
+        return f"{document.page_count} {unit}, ready"
     if document.status == "failed":
-        show_error(f"{document.filename} could not be used: {document.error}")
-    else:
-        st.session_state["uploads"] += 1  # an empty file chooser next time
-        st.session_state["notice"] = f"Added {document.filename}."
-        st.rerun()
+        return f"failed: {document.error or 'it could not be read'}"
+    return document.status
 
 
 def sidebar(client: ApiClient) -> list[Document] | None:
     """Everything in the sidebar. The documents, or None when they could not be listed."""
     with st.sidebar:
         st.header("Your documents")
-        add_document(client)
-        notice = st.session_state.pop("notice", None)
-        if notice:
-            st.success(plain(notice))
+        chooser_place = st.container()
+        button_place = st.empty()
+        problem_place = st.empty()
+        notice_place = st.empty()
+        list_place = st.container()
+
+    with chooser_place:
+        uploaded = st.file_uploader(
+            "Add a document",
+            key=f"upload-{st.session_state.setdefault('uploads', 0)}",
+            help="A PDF with text in it, a Markdown file or a plain text file. Up to 50 MB.",
+        )
+    if uploaded is not None and button_place.button("Add to my documents"):
+        with problem_place.container(), st.spinner("Reading the file…"):
+            problem = add_document(client, uploaded.name, uploaded.getvalue())
+        if problem is None:
+            st.rerun()
+        with problem_place.container():
+            show_error(problem)
+    notice = st.session_state.pop("notice", None)
+    if notice:
+        notice_place.text(notice)
+
+    with list_place:
         try:
             documents = client.documents()
         except ApiError as error:
             show_error(str(error))
             return None
         if not documents:
-            st.write("No documents yet.")
+            st.text("No documents yet.")
         for document in documents:
-            show_document(document)
+            st.text(f"{document.filename}\n{describe(document)}")
         return documents
 
 
-def show_history(messages: list[tuple[str, str, list[Citation]]]) -> None:
+def add_document(client: ApiClient, name: str, data: bytes) -> str | None:
+    """Send the file. Returns what went wrong, or None when it was added."""
+    try:
+        document = client.upload(name, data)
+    except ApiError as error:
+        return str(error)
+    if document.status == "failed":
+        return f"{document.filename} could not be used: {document.error or 'it could not be read'}"
+    st.session_state["uploads"] += 1  # an empty file chooser next time
+    st.session_state["notice"] = f"Added {document.filename}."
+    return None
+
+
+def show_history(messages: list[Message]) -> None:
     for role, text, citations in messages:
         with st.chat_message("user" if role == "user" else "assistant"):
             if role == "error":
                 show_error(text)
             else:
-                st.markdown(plain(text))
+                st.text(text)
                 show_citations(citations)
 
 
 def ask(client: ApiClient, question: str) -> None:
-    messages: list[tuple[str, str, list[Citation]]] = st.session_state["messages"]
+    messages: list[Message] = st.session_state["messages"]
     messages.append(("user", question, []))
     with st.chat_message("user"):
-        st.markdown(plain(question))
+        st.text(question)
     with st.chat_message("assistant"):
         try:
             with st.spinner(WAIT_MESSAGE):
@@ -131,7 +138,7 @@ def ask(client: ApiClient, question: str) -> None:
             messages.append(("error", str(error), []))  # still there after the next question
             return
         st.session_state["chat_id"] = answer.chat_id
-        st.markdown(plain(answer.text))
+        st.text(answer.text)
         show_citations(answer.citations)
     messages.append(("assistant", answer.text, answer.citations))
 
@@ -140,12 +147,13 @@ def main() -> None:
     st.set_page_config(page_title="Research Assistant", page_icon=None)
     st.title("Research Assistant")
     st.caption("Ask questions about your own documents. Each answer names the pages it uses.")
+    hint_place = st.empty()  # above the chat, so what is added below it never moves it
     st.session_state.setdefault("messages", [])
     client = ApiClient(API_URL)
     documents = sidebar(client)
-    show_history(st.session_state["messages"])
     if documents == []:
-        st.info("Add a document in the sidebar first, then ask about it.")
+        hint_place.info("Add a document in the sidebar first, then ask about it.")
+    show_history(st.session_state["messages"])
     question = st.chat_input("Ask about your documents")
     if question:
         ask(client, question)

@@ -7,15 +7,15 @@ yourself with ``APP_ENV=test`` and ``LLM_PROVIDER=scripted`` and name its addres
 
 import os
 import shutil
-import subprocess
-import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from subprocess import CompletedProcess
 
 import httpx
 import pytest
 from api_client import ApiClient
+from smoke_support import print_service_logs, run
 
 ROOT = Path(__file__).parents[2]
 PROJECT = "research-assistant-smoke"  # nothing outside this Compose project is touched
@@ -32,7 +32,7 @@ def _compose_requested(request: pytest.FixtureRequest) -> None:
         )
 
 
-def _compose(*arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+def compose(*arguments: str, check: bool = True) -> CompletedProcess[str]:
     environment = {
         **os.environ,
         "APP_ENV": "test",  # the scripted model: it always answers "... [1]."
@@ -40,12 +40,10 @@ def _compose(*arguments: str, check: bool = True) -> subprocess.CompletedProcess
         "API_PORT": str(API_PORT),
         "UI_PORT": str(UI_PORT),
     }
-    return subprocess.run(
+    return run(
         ["docker", "compose", "--project-name", PROJECT, *arguments],
         cwd=ROOT,
         env=environment,
-        capture_output=True,
-        text=True,
         check=check,
     )
 
@@ -76,24 +74,19 @@ def api_address(_compose_requested: None, request: pytest.FixtureRequest) -> Ite
         pytest.fail("--compose needs Docker, and `docker` was not found.", pytrace=False)
     address = f"http://127.0.0.1:{API_PORT}"
     try:
-        started = _compose("up", "--build", "--detach", check=False)
+        started = compose("up", "--build", "--detach", check=False)
         if started.returncode != 0:
             raise RuntimeError(f"docker compose up failed:\n{started.stdout}\n{started.stderr}")
         _wait_until_ready(address)
         yield address
     except BaseException:
-        _print_logs()  # the start itself failed
+        print_service_logs(request, compose)  # the start itself failed
         raise
     finally:
         if request.session.testsfailed:
-            _print_logs()
+            print_service_logs(request, compose)
         # Only this project: its containers, its network and its volumes.
-        _compose("down", "--volumes", "--remove-orphans", check=False)
-
-
-def _print_logs() -> None:
-    logs = _compose("logs", "--no-color", "--tail", "200", check=False)
-    print(f"--- logs of the services ---\n{logs.stdout}\n{logs.stderr}", file=sys.stderr)
+        compose("down", "--volumes", "--remove-orphans", check=False)
 
 
 @pytest.fixture(scope="session")
@@ -105,3 +98,9 @@ def screen_address(api_address: str) -> str | None:
 @pytest.fixture
 def api(api_address: str) -> ApiClient:
     return ApiClient(api_address)
+
+
+@pytest.fixture
+def compose_in_project() -> Callable[..., CompletedProcess[str]]:
+    """Run ``docker compose`` in the smoke project (for a test that looks inside a container)."""
+    return compose

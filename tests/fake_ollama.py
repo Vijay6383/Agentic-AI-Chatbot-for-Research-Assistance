@@ -13,6 +13,7 @@ class FakeOllama:
     def __init__(self) -> None:
         self.models: list[str] = ["qwen3:8b"]
         self.raw_body: bytes | None = None  # sent instead of the model list, when set
+        self.raw_http: bytes | None = None  # written to the socket as it is (no status line added)
         self.requests = 0
         self._stopped = False
         owner = self
@@ -20,6 +21,10 @@ class FakeOllama:
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 owner.requests += 1
+                if owner.raw_http is not None:
+                    self.wfile.write(owner.raw_http)
+                    self.close_connection = True
+                    return
                 body = owner.raw_body
                 if body is None:
                     body = json.dumps({"models": [{"name": n} for n in owner.models]}).encode()

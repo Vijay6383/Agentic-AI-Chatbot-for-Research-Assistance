@@ -34,6 +34,8 @@ class StubApi:
         self.documents: list[dict[str, Any]] = []
         self.requests: list[Request] = []
         self.answer_text = "The dropout rate was 0.1 [1]."
+        self.pages: tuple[int | None, int | None] = (2, 2)
+        self.passage = "We used a dropout rate of 0.1 during training."
         self.delay = 0.0  # seconds before every answer
         self.reject_early: Reply | None = None  # answer an upload before its body has been read
         self._routes: list[tuple[str, re.Pattern[str], Handler]] = []
@@ -139,11 +141,11 @@ class StubApi:
                     "kind": "document",
                     "document_id": self.documents[0]["id"],
                     "filename": self.documents[0]["filename"],
-                    "page_start": 2,
-                    "page_end": 2,
+                    "page_start": self.pages[0],
+                    "page_end": self.pages[1],
                     "section": None,
                     "label": None,
-                    "excerpt": "We used a dropout rate of 0.1 during training.",
+                    "excerpt": self.passage,
                 }
             ]
         return json_reply(

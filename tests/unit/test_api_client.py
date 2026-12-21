@@ -182,3 +182,11 @@ def test_an_api_that_hangs_up_without_answering_gives_a_plain_message():
         with pytest.raises(ApiError, match="connection to the API .* was lost"):
             ApiClient(address).documents()
         thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("address", ["http://", "ftp://example.com", "http://[::1", "not a url"])
+def test_a_mistyped_address_gives_a_plain_message_and_not_a_crash(address: str):
+    with pytest.raises(ApiError) as caught:
+        ApiClient(address).documents()
+    assert "address" in str(caught.value).lower() and "API_URL" in str(caught.value)
+    assert "Traceback" not in str(caught.value)

@@ -2,6 +2,7 @@
 .git
 .github
 .env
+.streamlit/secrets.toml
 .local
 venv
 .venv

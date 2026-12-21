@@ -38,10 +38,15 @@ and the API are published, and only on `127.0.0.1`.
 
 For the language model, either copy `.env.example` to `.env` and set `GROQ_API_KEY`, or use Ollama:
 
+- Ollama in Docker: put `DOCKER_OLLAMA_URL=http://ollama:11434` in `.env` (Compose reads that file on
+  every system), then run `docker compose --profile local-llm up --build`. This also starts an Ollama
+  container and pulls `qwen3:8b` into a Docker volume; the first start waits for that download.
 - Ollama already on this computer: run `ollama pull qwen3:8b`. The containers reach it at
-  `host.docker.internal:11434`.
-- Ollama in Docker: `DOCKER_OLLAMA_URL=http://ollama:11434 docker compose --profile local-llm up --build`
-  also starts an Ollama container and pulls the model.
+  `host.docker.internal:11434`, which works on Docker Desktop (Windows and macOS) as it is. On Linux,
+  Ollama listens on `127.0.0.1` only, and the containers come from the Docker network instead, so they
+  cannot reach it. Make Ollama listen on an address they can reach, for example `OLLAMA_HOST=0.0.0.0`.
+  Be aware of what that exposes: anyone who can reach this computer's port 11434 can then use your
+  Ollama, which has no sign-in. Use a firewall, or choose the Docker variant above.
 
 Status: the Docker setup is built and started by the `smoke` job of the checks on GitHub, which uploads a
 two-page PDF and asks a question with a scripted stand-in for the model. See the

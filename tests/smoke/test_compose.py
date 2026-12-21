@@ -3,7 +3,11 @@
 uv run pytest tests/smoke --compose
 """
 
+from collections.abc import Callable
+from subprocess import CompletedProcess
+
 import httpx
+import pytest
 from api_client import ApiClient
 
 
@@ -29,9 +33,16 @@ def test_a_question_about_page_two_is_answered_with_a_citation_on_page_two(
     assert "dropout rate of 0.1" in (citation.excerpt or "")
 
 
-def test_the_screen_is_up(
-    screen_address: str | None,
+def test_the_screen_is_up_and_can_reach_the_api(
+    screen_address: str | None, compose_in_project: Callable[..., CompletedProcess[str]]
 ):
     if screen_address is None:
-        return  # only the API was started
+        pytest.skip("Only the API was started (SMOKE_API_URL); there is no screen to look at.")
     assert httpx.get(f"{screen_address}/_stcore/health", timeout=10).text == "ok"
+    # From inside the screen's container, by the name the screen uses: the same address as API_URL.
+    probe = (
+        "import urllib.request; "
+        "print(urllib.request.urlopen('http://api:8000/health/ready', timeout=10).status)"
+    )
+    reached = compose_in_project("exec", "-T", "ui", "python", "-c", probe)
+    assert reached.stdout.strip() == "200", reached.stdout + reached.stderr
