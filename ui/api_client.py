@@ -42,6 +42,7 @@ class Document:
     page_count: int | None
     error: str | None
     size_bytes: int
+    progress: int = 0
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,7 @@ def _document(data: dict[str, Any]) -> Document:
         page_count=data.get("page_count"),
         error=data.get("error"),
         size_bytes=int(data["size_bytes"]),
+        progress=int(data.get("progress") or 0),
     )
 
 
@@ -118,11 +120,22 @@ class ApiClient:
         return self._read(body, _account)
 
     def upload(self, filename: str, data: bytes) -> Document:
-        """Add a file. The same file again gives back the document it made the first time."""
+        """Add a file. It is queued; poll ``documents`` until it is ready or failed. The same file
+        again gives back the document it made the first time."""
         body = self._send(
             "POST", "/documents", self._upload_timeout, files={"file": (filename, data)}
         )
         return self._read(body, _document)
+
+    def retry_document(self, document_id: str) -> Document:
+        """Process a failed document again."""
+        body = self._send("POST", f"/documents/{document_id}/retry", self._timeout)
+        return self._read(body, _document)
+
+    def delete_document(self, document_id: str) -> None:
+        """Hide a document now; the API removes its data in the background."""
+        body = self._send("DELETE", f"/documents/{document_id}", self._timeout)
+        self._read(body, lambda answer: answer["id"])
 
     def documents(self) -> list[Document]:
         body = self._send("GET", "/documents", self._timeout)

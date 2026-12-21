@@ -12,6 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from qdrant_client import QdrantClient, models
 from qdrant_client.http.exceptions import ResponseHandlingException
+from service_support import FrozenTime, drain_jobs
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 from test_thin_path import ask, upload
@@ -22,7 +23,7 @@ from research_assistant.api.app import create_app
 from research_assistant.api.deps import current_user
 from research_assistant.config import get_settings
 from research_assistant.db.migrate import _MIGRATION_LOCK_KEY, upgrade_database_locked
-from research_assistant.db.models import Chunk, Document, User
+from research_assistant.db.models import Chunk, Document, Job, User
 from research_assistant.db.session import get_engine
 from research_assistant.documents.service import DocumentService
 from research_assistant.documents.storage import FileStore
@@ -188,7 +189,10 @@ def test_search_modes_that_do_not_exist_yet_are_refused():
 
 
 def test_a_model_timeout_gives_a_plain_message_not_a_500(
-    client: TestClient, scripted_llm: ScriptedLLM, two_page_pdf_bytes: bytes
+    client: TestClient,
+    scripted_llm: ScriptedLLM,
+    two_page_pdf_bytes: bytes,
+    caplog: pytest.LogCaptureFixture,
 ):
     upload(client, "paper.pdf", two_page_pdf_bytes)
     scripted_llm.responses[:] = [httpx.ReadTimeout("timed out after 180 s")]
@@ -198,6 +202,8 @@ def test_a_model_timeout_gives_a_plain_message_not_a_500(
     assert response.status_code == 504
     assert "took too long" in only_message(response)
     assert "180" not in response.text
+    assert "did not answer in time (ReadTimeout)" in caplog.text  # logged, without its text
+    assert "180" not in caplog.text
 
 
 # ---- processing fails -----------------------------------------------------------------------
@@ -208,7 +214,7 @@ def test_a_processing_failure_leaves_no_chunks_or_vectors_and_a_retry_works(
     db: Session,
     files_dir: Path,
     qdrant: QdrantClient,
-    make_app: Callable[..., FastAPI],
+    frozen_time: FrozenTime,
     two_page_pdf_bytes: bytes,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -221,16 +227,19 @@ def test_a_processing_failure_leaves_no_chunks_or_vectors_and_a_retry_works(
         raise RuntimeError("Qdrant broke at /secret/place")
 
     monkeypatch.setattr(ChunkIndex, "add", add_then_fail)
-    doc = upload(client, "paper.pdf", two_page_pdf_bytes)  # still returned, not a 500
+    doc = upload(client, "paper.pdf", two_page_pdf_bytes, work=False)
+    while drain_jobs(client.app):  # type: ignore[arg-type]
+        frozen_time.advance(121)  # past the pause before the next attempt
+    doc = client.get(f"/documents/{doc['id']}").json()
     assert doc["status"] == "failed"
-    assert doc["error"] == "This file could not be processed. Try uploading it again."
+    assert doc["error"] == "Something went wrong while reading this file. You can try again."
     assert "secret" not in str(doc)
-    assert written == [doc["id"]]
+    assert written == [doc["id"]] * 3  # three attempts
 
     index = app_index(client)
     assert db.scalar(select(func.count()).select_from(Chunk)) == 0
     assert count_points(qdrant, index, doc["id"]) == 0
-    assert [p for p in files_dir.rglob("*") if p.is_file()] == []
+    assert [p.name for p in files_dir.rglob("*") if p.is_file()] == [doc["id"]]  # kept for retry
     assert db.scalar(select(func.count()).select_from(Document)) == 1
 
     monkeypatch.setattr(ChunkIndex, "add", real_add)
@@ -251,43 +260,41 @@ def test_a_damaged_pdf_fails_with_a_plain_message(client: TestClient):
     assert doc["status"] == "failed" and "could not be read" in doc["error"]
 
 
-def test_two_identical_uploads_at_the_same_time_give_one_document(
-    client: TestClient,
+def test_two_identical_uploads_at_the_same_time_give_one_document_and_one_job(
     db: Session,
     make_user: Callable[..., User],
-    embedder: Embedder,
     two_page_pdf_bytes: bytes,
+    files_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     user = make_user()
     settings = get_settings()
-    service = DocumentService(FileStore(settings.files_dir), app_index(client), embedder, settings)
+    service = DocumentService(FileStore(settings.files_dir), settings)
     results: list[Document] = []
-    both_looked = threading.Barrier(2, timeout=10)
-    real_find = DocumentService._find_existing
-    looked: set[int] = set()
+    both_started = threading.Barrier(2, timeout=10)
+    real_lock = DocumentService._lock_user
+    started: set[int] = set()
 
-    def find_after_both_looked(self: DocumentService, *args: Any) -> Document | None:
-        found = real_find(self, *args)
-        if found is None and threading.get_ident() not in looked:
-            looked.add(threading.get_ident())
-            both_looked.wait()  # both requests saw nothing, so both try to insert
-        return found
+    def lock_after_both_started(session: Session, user_id: UUID) -> None:
+        if threading.get_ident() not in started:
+            started.add(threading.get_ident())
+            both_started.wait()  # both requests are here before either takes its turn
+        real_lock(session, user_id)
 
-    def upload_it() -> None:
-        results.append(service.create(user.id, "paper.pdf", two_page_pdf_bytes))
-
-    DocumentService._find_existing = find_after_both_looked  # type: ignore[method-assign]
-    try:
-        threads = [threading.Thread(target=upload_it) for _ in range(2)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=60)
-    finally:
-        DocumentService._find_existing = real_find  # type: ignore[method-assign]
+    monkeypatch.setattr(DocumentService, "_lock_user", staticmethod(lock_after_both_started))
+    threads = [
+        threading.Thread(
+            target=lambda: results.append(service.create(user.id, "paper.pdf", two_page_pdf_bytes))
+        )
+        for _ in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
     assert len(results) == 2 and results[0].id == results[1].id
     assert db.scalar(select(func.count()).select_from(Document)) == 1
-    assert db.scalar(select(func.count()).select_from(Chunk)) > 0  # type: ignore[operator]
+    assert db.scalar(select(func.count()).select_from(Job)) == 1
 
 
 # ---- services down ---------------------------------------------------------------------------
@@ -347,6 +354,95 @@ def test_the_api_starts_while_qdrant_is_down_and_sets_up_the_index_when_it_is_ba
     finally:
         deps.reset()
     assert (real_get_qdrant, real_get_embedder) == (deps.get_qdrant, deps.get_embedder)
+
+
+class CountingEvent(threading.Event):
+    """An event that tells how many threads are waiting for it."""
+
+    waiting = 0
+    all_waiting = threading.Event()
+    expected = 0
+
+    def wait(self, timeout: float | None = None) -> bool:
+        type(self).waiting += 1
+        if type(self).waiting >= type(self).expected:
+            type(self).all_waiting.set()
+        return super().wait(timeout)
+
+
+def test_requests_do_not_queue_behind_each_other_while_the_index_cannot_be_set_up(
+    qdrant: QdrantClient,
+    embedder: Embedder,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    deps.reset()
+    entered, release = threading.Event(), threading.Event()
+    attempts: list[int] = []
+
+    def slow_failing_ensure(self: ChunkIndex) -> None:
+        attempts.append(1)
+        entered.set()
+        assert release.wait(30)
+        raise ResponseHandlingException(ConnectionError("password=hunter2"))
+
+    monkeypatch.setattr(ChunkIndex, "ensure", slow_failing_ensure)
+    monkeypatch.setattr(deps, "get_qdrant", lambda: qdrant)
+    monkeypatch.setattr(deps, "get_embedder", lambda: embedder)
+    CountingEvent.waiting, CountingEvent.expected = 0, 4
+    CountingEvent.all_waiting.clear()
+    monkeypatch.setattr(deps, "_Attempt", type("Attempt", (deps._Attempt,), {}))
+    original_init = deps._Attempt.__init__
+
+    def init_with_counting_event(self: Any) -> None:
+        original_init(self)
+        self.done = CountingEvent()
+
+    monkeypatch.setattr(deps._Attempt, "__init__", init_with_counting_event)
+    errors: list[BaseException] = []
+
+    def ask_for_the_index() -> None:
+        try:
+            deps.get_index()
+        except BaseException as error:
+            errors.append(error)
+
+    try:
+        leader = threading.Thread(target=ask_for_the_index)
+        leader.start()
+        assert entered.wait(30)
+        others = [threading.Thread(target=ask_for_the_index) for _ in range(4)]
+        for thread in others:
+            thread.start()
+        assert CountingEvent.all_waiting.wait(30)  # all four wait for the leader's attempt
+        release.set()
+        for thread in [leader, *others]:
+            thread.join(30)
+    finally:
+        release.set()
+        monkeypatch.undo()  # the real functions back, so reset() can clear their caches
+        deps.reset()
+    assert len(attempts) == 1  # one attempt, not five one after the other
+    assert sorted(type(e).__name__ for e in errors) == ["IndexUnavailable"] * 4 + [
+        "ResponseHandlingException"
+    ]
+    assert caplog.text.count("The search index cannot be set up") == 1  # said once
+    assert "hunter2" not in caplog.text  # the kind of error, not its text
+
+
+def test_a_request_that_shared_a_failed_attempt_is_answered_like_the_one_that_made_it():
+    app = create_app()
+
+    @app.get("/shared")
+    def shared() -> None:
+        raise deps.IndexUnavailable(ResponseHandlingException(ConnectionError("x")))
+
+    response = TestClient(app, raise_server_exceptions=False).get("/shared")
+    assert response.status_code == 503
+    assert (
+        only_message(response)
+        == "The search index (Qdrant) is not reachable. Start it and try again."
+    )
 
 
 def test_programs_that_start_together_take_turns_migrating(db: Session):

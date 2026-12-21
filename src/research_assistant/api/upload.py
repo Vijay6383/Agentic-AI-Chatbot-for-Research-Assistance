@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 from python_multipart.exceptions import MultipartParseError
 from python_multipart.multipart import MultipartParser, parse_options_header
 
-from research_assistant.errors import UserFacingError
+from research_assistant.errors import UserFacingError, file_too_big
 
 if TYPE_CHECKING:
     from python_multipart.multipart import MultipartCallbacks
@@ -60,7 +60,7 @@ class _Collector:
 
     def too_big(self) -> UserFacingError:
         """A new exception each time, so none is kept alive with its traceback."""
-        return UserFacingError(f"This file is larger than the {self._max_mb} MB limit.", 413)
+        return file_too_big(self._max_mb)
 
     def _part_data(self, data: bytes, start: int, end: int) -> None:
         if self._in_file:

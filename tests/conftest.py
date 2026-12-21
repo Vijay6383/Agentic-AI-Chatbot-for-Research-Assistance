@@ -15,6 +15,7 @@ from qdrant_client import QdrantClient
 from qdrant_client.http.exceptions import ResponseHandlingException
 from service_support import (
     TEST_QDRANT_PREFIX,
+    FrozenTime,
     delete_test_qdrant_objects,
     empty_all_tables,
 )
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
 
     from research_assistant.agent.llm import ScriptedLLM
     from research_assistant.db.models import User
+    from research_assistant.jobs.handlers import Services
     from research_assistant.search.embedder import Embedder
     from research_assistant.search.index import ChunkIndex
 
@@ -256,6 +258,24 @@ def index(qdrant: QdrantClient, embedder: "Embedder") -> Iterator["ChunkIndex"]:
     chunk_index.ensure()
     yield chunk_index
     delete_test_qdrant_objects(qdrant)
+
+
+@pytest.fixture
+def frozen_time(monkeypatch: pytest.MonkeyPatch) -> FrozenTime:
+    """The clock of the job queue, stopped. ``frozen_time.advance(30)`` moves it."""
+    from research_assistant.jobs import queue
+
+    clock = FrozenTime()
+    monkeypatch.setattr(queue, "now", clock)
+    return clock
+
+
+@pytest.fixture
+def services(index: "ChunkIndex", embedder: "Embedder", files_dir: Path) -> "Services":
+    """What the worker's handlers need, on the test index and the test files folder."""
+    from service_support import services_for
+
+    return services_for(index, embedder)
 
 
 @pytest.fixture

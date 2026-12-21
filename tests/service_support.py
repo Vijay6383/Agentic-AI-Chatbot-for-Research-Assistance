@@ -1,8 +1,16 @@
 """Helpers that tests share. They live here and not in conftest.py, because there are several
 files of that name and ``from conftest import`` gets whichever one was imported first."""
 
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
+
 from qdrant_client import QdrantClient, models
 from sqlalchemy import Engine, text
+
+if TYPE_CHECKING:
+    from fastapi import FastAPI
+
+    from research_assistant.jobs.handlers import Services
 
 # Every Qdrant collection and alias a test makes starts with this, so a test can never touch
 # the ones the program uses. Cleanup deletes only names that start with it.
@@ -45,3 +53,51 @@ def delete_test_qdrant_objects(client: QdrantClient) -> None:
         if collection.name.startswith(TEST_QDRANT_PREFIX):
             refuse_unless_test_name(collection.name)
             client.delete_collection(collection.name)
+
+
+class FrozenTime:
+    """A clock for the job queue that only moves when a test moves it: no test waits for a
+    retry pause or a lease to run out."""
+
+    def __init__(self) -> None:
+        self.moment = datetime.now(UTC)
+
+    def __call__(self) -> datetime:
+        return self.moment
+
+    def advance(self, seconds: float) -> None:
+        self.moment += timedelta(seconds=seconds)
+
+
+def drain_jobs(app: "FastAPI") -> int:
+    """Run the worker inside the test, with the index and the embedder of this app, until no job
+    is due. Returns how many jobs it ran."""
+    from research_assistant.api import deps
+    from research_assistant.config import get_settings
+    from research_assistant.documents.storage import FileStore
+    from research_assistant.jobs.handlers import Services
+    from research_assistant.jobs.worker import work_until_idle
+
+    settings = get_settings()
+    services = Services(
+        store=FileStore(settings.files_dir),
+        index=deps.provide(app, deps.get_index),
+        embedder=deps.provide(app, deps.get_embedder),
+        settings=settings,
+    )
+    return work_until_idle(services)
+
+
+def services_for(index: object, embedder: object) -> "Services":
+    """What a job needs, from the test index and the test files folder."""
+    from research_assistant.config import get_settings
+    from research_assistant.documents.storage import FileStore
+    from research_assistant.jobs.handlers import Services
+
+    settings = get_settings()
+    return Services(
+        store=FileStore(settings.files_dir),
+        index=index,  # type: ignore[arg-type]
+        embedder=embedder,  # type: ignore[arg-type]
+        settings=settings,
+    )

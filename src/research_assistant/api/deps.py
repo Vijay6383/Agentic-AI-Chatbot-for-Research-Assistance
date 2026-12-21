@@ -19,7 +19,7 @@ from research_assistant.db.models import User
 from research_assistant.db.session import session_scope
 from research_assistant.documents.service import DocumentService
 from research_assistant.documents.storage import FileStore
-from research_assistant.errors import unauthorized
+from research_assistant.errors import safe_reason, unauthorized
 from research_assistant.search.embedder import Embedder
 from research_assistant.search.index import ChunkIndex
 from research_assistant.search.qdrant import make_qdrant_client
@@ -39,22 +39,81 @@ def get_embedder() -> Embedder:
     return Embedder(settings.embed_model, settings.models_dir)
 
 
-_index_lock = threading.Lock()
+class IndexUnavailable(Exception):
+    """Setting the index up failed in the attempt this request waited for. Each waiting request
+    raises its own error, with the attempt's error as ``cause``: one exception object raised in
+    several threads at once would have its traceback overwritten by each."""
+
+    def __init__(self, cause: BaseException) -> None:
+        super().__init__(type(cause).__name__)
+        self.cause = cause
+
+
+class _Attempt:
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.error: BaseException | None = None
+
+
+_index_guard = threading.Lock()
 _index: ChunkIndex | None = None
-_index_ready = False
+_attempt: _Attempt | None = None
+_reported: str | None = None  # what the log last said about the index being unavailable
+
+
+def _report(error: BaseException | None) -> None:
+    """Say in the log, once, why the index cannot be set up, and when it can again."""
+    global _reported
+    reason = None if error is None else safe_reason(error)
+    if reason == _reported:
+        return
+    _reported = reason
+    if reason is None:
+        logger.warning("The search index is available again")
+    else:
+        logger.warning("The search index cannot be set up: %s", reason)
 
 
 def get_index() -> ChunkIndex:
     """The chunk index. It is set up on first use, so the API can start while Qdrant is down
-    and still work once Qdrant is back. Raises while Qdrant cannot be reached."""
-    global _index, _index_ready
-    with _index_lock:
-        if _index is None:
-            _index = ChunkIndex(get_qdrant(), get_embedder(), get_settings().chunker)
-        if not _index_ready:
-            _index.ensure()
-            _index_ready = True
-        return _index
+    and still work once Qdrant is back. Raises while Qdrant cannot be reached.
+
+    Requests that arrive while an attempt runs wait for that attempt and share its result: with
+    Qdrant failing slowly, they do not queue up to try one after the other.
+    """
+    global _index, _attempt
+    with _index_guard:
+        if _index is not None:
+            return _index
+        attempt = _attempt
+        leader = attempt is None
+        if attempt is None:
+            attempt = _attempt = _Attempt()
+    if leader:
+        try:
+            made = ChunkIndex(get_qdrant(), get_embedder(), get_settings().chunker)
+            made.ensure()
+            with _index_guard:
+                _index = made
+            _report(None)
+        except BaseException as error:
+            attempt.error = error
+            _report(error)
+        finally:
+            with _index_guard:
+                _attempt = None
+            attempt.done.set()
+    else:
+        attempt.done.wait()
+    if attempt.error is not None:
+        if leader:
+            raise attempt.error
+        raise IndexUnavailable(attempt.error) from attempt.error
+    with _index_guard:
+        current = _index
+    if current is None:  # reset() ran between the attempt and here
+        raise IndexUnavailable(RuntimeError("the index was reset"))
+    return current
 
 
 def get_llm() -> BaseChatModel | None:
@@ -70,12 +129,9 @@ def get_search_service(index: Annotated[ChunkIndex, Depends(get_index)]) -> Sear
     return SearchService(index)
 
 
-def get_document_service(
-    index: Annotated[ChunkIndex, Depends(get_index)],
-    store: Annotated[FileStore, Depends(get_file_store)],
-    embedder: Annotated[Embedder, Depends(get_embedder)],
-) -> DocumentService:
-    return DocumentService(store, index, embedder, get_settings())
+def get_document_service(store: Annotated[FileStore, Depends(get_file_store)]) -> DocumentService:
+    """Needs neither the index nor the embedder: the worker does the processing."""
+    return DocumentService(store, get_settings())
 
 
 _bearer = HTTPBearer(auto_error=False)
@@ -115,8 +171,8 @@ def provide(app: FastAPI, dependency: Any) -> Any:
 
 def reset() -> None:
     """Forget everything made so far. For tests."""
-    global _index, _index_ready
+    global _index, _reported
     get_qdrant.cache_clear()
     get_embedder.cache_clear()
-    with _index_lock:
-        _index, _index_ready = None, False
+    with _index_guard:
+        _index, _reported = None, None

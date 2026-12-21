@@ -1,7 +1,7 @@
 """The shapes of what the API sends and receives."""
 
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, StringConstraints
@@ -80,6 +80,13 @@ class DocumentOut(BaseModel):
     error: str | None
     page_count: int | None
     created_at: datetime
+
+
+class DeletingOut(BaseModel):
+    """The answer to a delete request: the document is hidden, and its removal is queued."""
+
+    id: UUID
+    status: Literal["deleting"] = "deleting"
 
 
 class CitationOut(BaseModel):

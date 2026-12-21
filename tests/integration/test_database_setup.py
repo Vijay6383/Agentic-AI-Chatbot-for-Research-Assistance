@@ -71,12 +71,9 @@ def test_a_database_that_is_down_at_start_is_set_up_when_it_is_back(
         headers = sign_up(client)  # the first thing that works sets the database up
         assert client.get("/documents", headers=headers).status_code == 200
         db.refresh(first)
-        assert first.status == "failed"
-
-        second = add_processing(db, user, "second.txt")  # processing now, by this process
-        assert client.get("/documents", headers=headers).status_code == 200
-        db.refresh(second)
-        assert second.status == "processing"  # the setup ran once, not again
+        # The API does not touch documents at start: another API (or the worker) may be
+        # processing them. A job whose worker died is recovered by the job queue.
+        assert first.status == "processing"
 
 
 def test_a_migration_that_really_fails_stops_the_start_with_the_real_error(
@@ -303,3 +300,21 @@ def test_the_health_check_logs_why_the_database_went_away_once_and_when_it_is_ba
         switch.down = True  # and goes away again: that is worth saying again
         client.get("/health/ready")
         assert len([r for r in caplog.records if "refused" in r.getMessage()]) == 1
+
+
+def test_a_database_that_is_down_from_the_start_is_reported_once_and_again_when_it_is_back(
+    make_app: Callable[..., FastAPI],
+    switch: Switch,
+    scripted_llm: Any,
+    caplog: pytest.LogCaptureFixture,
+):
+    caplog.set_level(logging.INFO)
+    with TestClient(make_app(scripted_llm), raise_server_exceptions=False) as client:
+        for _ in range(4):  # the container asks every few seconds
+            assert client.get("/health/ready").status_code == 503
+        assert client.get("/documents").status_code == 503
+        assert caplog.text.count("The database is not reachable") == 1
+        switch.down = False
+        assert client.get("/health/ready").status_code == 200
+        assert client.get("/health/ready").status_code == 200
+    assert caplog.text.count("The database is back") == 1

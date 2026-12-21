@@ -6,6 +6,7 @@ from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
+from service_support import drain_jobs
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -15,10 +16,17 @@ from research_assistant.config import get_settings
 from research_assistant.db.models import Chunk, Document, Message
 
 
-def upload(client: TestClient, filename: str, data: bytes, expect: int = 200) -> dict[str, Any]:
+def upload(
+    client: TestClient, filename: str, data: bytes, expect: int = 202, *, work: bool = True
+) -> dict[str, Any]:
+    """Add a file. The worker then runs inside the test until no job is due (``work=False``
+    leaves the file queued), and the document is read again, so the caller sees its end state."""
     response = client.post("/documents", files={"file": (filename, data)})
     assert response.status_code == expect, response.text
     body: dict[str, Any] = response.json()
+    if expect == 202 and work:
+        drain_jobs(client.app)  # type: ignore[arg-type]
+        body = client.get(f"/documents/{body['id']}").json()
     return body
 
 
@@ -37,7 +45,7 @@ def test_upload_then_ask_returns_cited_answer(
     client: TestClient, scripted_llm: ScriptedLLM, two_page_pdf_bytes: bytes
 ):
     doc = upload(client, "paper.pdf", two_page_pdf_bytes)
-    assert doc["status"] == "ready" and doc["page_count"] == 2
+    assert doc["status"] == "ready" and doc["page_count"] == 2 and doc["progress"] == 100
     body = ask(client, "What dropout rate was used?")
     assert body["content"] == "The dropout rate was 0.1 [1]."
     assert body["label"] == "documents"

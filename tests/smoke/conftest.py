@@ -1,7 +1,8 @@
 """Starts the whole app with Docker Compose, once, for the smoke tests.
 
 Without ``--compose`` every test here is skipped. For a check without Docker, start the API
-yourself with ``APP_ENV=test`` and ``LLM_PROVIDER=scripted`` and name its address in
+yourself with ``APP_ENV=test`` and ``LLM_PROVIDER=scripted`` (and the worker, ``python -m
+research_assistant.jobs.worker``, which processes the documents) and name its address in
 ``SMOKE_API_URL``: the tests then run against that address and Docker is not used.
 """
 

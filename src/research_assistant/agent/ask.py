@@ -112,6 +112,7 @@ def _model_error(error: Exception) -> UserFacingError:
     while cause is not None and id(cause) not in seen:
         seen.add(id(cause))
         if isinstance(cause, TimeoutError) or "Timeout" in type(cause).__name__:
+            logger.warning("The language model did not answer in time (%s)", type(cause).__name__)
             return UserFacingError(TIMEOUT_MESSAGE, status=504)
         cause = cause.__cause__ or cause.__context__
     logger.error("The language model call failed", exc_info=error)

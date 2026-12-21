@@ -16,6 +16,7 @@ new run has not reached; a fixed place keeps them from moving and from showing t
 """
 
 import os
+from collections.abc import Callable
 from typing import NoReturn
 
 import streamlit as st
@@ -97,7 +98,15 @@ def show_citations(citations: list[Citation]) -> None:
                 st.text(citation.excerpt)
 
 
+REFRESH_SECONDS = 2  # how often the list of documents is read again while one is not finished
+UNFINISHED = ("queued", "processing")
+
+
 def describe(document: Document) -> str:
+    if document.status == "queued":
+        return "Waiting to be processed"
+    if document.status == "processing":
+        return f"Processing: {document.progress}%"
     if document.status == "ready":
         if document.page_count is None:
             return "ready"
@@ -126,7 +135,7 @@ def sidebar(client: ApiClient) -> list[Document] | None:
             help="A PDF with text in it, a Markdown file or a plain text file. Up to 50 MB.",
         )
     if uploaded is not None and button_place.button("Add to my documents", key="add-button"):
-        with problem_place.container(), st.spinner("Reading the file…"):
+        with problem_place.container(), st.spinner("Sending the file…"):
             problem = add_document(client, uploaded.name, uploaded.getvalue())
         if problem is None:
             st.rerun()
@@ -149,11 +158,70 @@ def sidebar(client: ApiClient) -> list[Document] | None:
                 end_session(SIGNED_OUT_NOTICE)
             show_error(str(error))
             return None
-        if not documents:
-            st.text("No documents yet.")
-        for document in documents:
-            st.text(f"{document.filename}\n{describe(document)}")
+        waiting = any(document.status in UNFINISHED for document in documents)
+        # Only the list is read again while a document is not finished, so a question that is
+        # being answered is not cut off. The timer is set when the list is made.
+        refreshing = st.fragment(run_every=REFRESH_SECONDS if waiting else None)(show_documents)
+        refreshing(client, waiting)
         return documents
+
+
+def show_documents(client: ApiClient, was_waiting: bool) -> None:
+    """The list of documents with what can be done to each. It reads the list itself, because
+    Streamlit runs this function alone, again and again, while a document is not finished."""
+    try:
+        documents = client.documents()
+    except ApiError as error:
+        if error.status == UNAUTHORIZED:
+            end_session(SIGNED_OUT_NOTICE)
+        show_error(str(error))
+        return
+    if not documents:
+        st.text("No documents yet.")
+    for document in documents:
+        show_document(client, document)
+    if was_waiting and not any(d.status in UNFINISHED for d in documents):
+        st.rerun()  # all finished: a whole run, which also ends the timer
+
+
+def show_document(client: ApiClient, document: Document) -> None:
+    """One document: its state and its buttons. Every place that comes and goes is a fixed slot."""
+    with st.container():
+        st.text(f"{document.filename}\n{describe(document)}")
+        problem_place, retry_place, delete_place, confirm_place, cancel_place = (
+            st.empty() for _ in range(5)
+        )
+    asking = st.session_state.get("confirm_delete") == document.id
+    if document.status == "failed" and retry_place.button("Try again", key=f"retry-{document.id}"):
+        if run_action(problem_place, lambda: client.retry_document(document.id)):
+            st.rerun()  # a whole run: the document is "queued" again and must start refreshing
+    if asking:
+        problem_place.text(f"Delete {document.filename}? This cannot be undone.")
+        if confirm_place.button("Yes, delete it", key=f"confirm-{document.id}"):
+            st.session_state.pop("confirm_delete", None)
+            if run_action(problem_place, lambda: client.delete_document(document.id)):
+                st.session_state["notice"] = f"Deleting {document.filename}."
+                st.rerun()
+        if cancel_place.button("Cancel", key=f"cancel-{document.id}"):
+            st.session_state.pop("confirm_delete", None)
+            st.rerun(scope="fragment")
+    elif delete_place.button("Delete", key=f"delete-{document.id}"):
+        st.session_state["confirm_delete"] = document.id
+        st.rerun(scope="fragment")
+
+
+def run_action(problem_place: DeltaGenerator, action: Callable[[], object]) -> bool:
+    """Do what a button asked. On failure show why in the document's own place. Returns whether
+    it worked."""
+    try:
+        action()
+    except ApiError as error:
+        if error.status == UNAUTHORIZED:
+            end_session(SIGNED_OUT_NOTICE)
+        with problem_place.container():
+            show_error(str(error))
+        return False
+    return True
 
 
 def add_document(client: ApiClient, name: str, data: bytes) -> str | None:

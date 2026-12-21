@@ -33,7 +33,16 @@ def environment(service: dict[str, Any]) -> dict[str, str]:
 
 
 def test_the_services_are_the_expected_ones(services: dict[str, dict[str, Any]]):
-    assert set(services) == {"postgres", "qdrant", "migrate", "api", "ui", "ollama", "ollama-pull"}
+    assert set(services) == {
+        "postgres",
+        "qdrant",
+        "migrate",
+        "api",
+        "worker",
+        "ui",
+        "ollama",
+        "ollama-pull",
+    }
 
 
 def test_only_the_screen_and_the_api_publish_a_port_and_only_on_this_computer(
@@ -328,3 +337,20 @@ def test_the_working_folder_is_made_by_root_before_the_user_is_switched(name: st
     workdir = next(i for i, line in enumerate(stage) if line.startswith("WORKDIR /app"))
     user = next(i for i, line in enumerate(stage) if line.startswith("USER "))
     assert workdir < user
+
+
+def test_the_worker_runs_from_the_image_of_the_api_and_comes_back_after_a_crash(
+    services: dict[str, dict[str, Any]],
+):
+    worker, api = services["worker"], services["api"]
+    assert worker["command"] == ["python", "-m", "research_assistant.jobs.worker"]
+    assert worker["image"] == api["image"] and "build" not in worker  # one image, one builder
+    assert worker["restart"] == "unless-stopped"
+    assert "ports" not in worker and "expose" not in worker
+    assert worker["depends_on"] == api["depends_on"]  # waits for the databases and the migration
+    env = environment(worker)
+    assert env["HF_HUB_OFFLINE"] == "1" and env["FILES_DIR"] == environment(api)["FILES_DIR"]
+    assert worker["volumes"] == api["volumes"]  # the same files volume as the API
+    assert worker["env_file"] == api["env_file"]
+    # SIGTERM gives the job back at once; the time Docker allows is not shorter than that needs.
+    assert int(str(worker["stop_grace_period"]).removesuffix("s")) >= 10

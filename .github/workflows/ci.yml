@@ -92,6 +92,6 @@ jobs:
           version: "0.14.0"
           enable-cache: true
       - run: uv sync --locked --extra ui
-      # Builds both images, starts everything with Docker Compose, uploads a two-page PDF and
-      # asks a question with the scripted model. On a failure it prints the logs of the services.
+      # Builds both images, starts everything with Docker Compose (the worker too), uploads a
+      # two-page PDF, waits until the worker has made it ready and asks a question with the scripted model. On a failure it prints the logs of the services.
       - run: uv run pytest tests/smoke --compose -v

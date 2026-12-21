@@ -10,19 +10,19 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from qdrant_client.http.exceptions import ResponseHandlingException
+from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 from sqlalchemy.exc import OperationalError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from research_assistant.agent.llm import warm_up_in_background
 from research_assistant.api.database import DatabaseSetup, database_ready, is_connection_failure
-from research_assistant.api.deps import get_index, get_llm, provide
+from research_assistant.api.deps import IndexUnavailable, get_index, get_llm, provide
 from research_assistant.api.routes import auth, chats, documents, health
 from research_assistant.api.schemas import ErrorOut
 from research_assistant.auth.passwords import dummy_hash
 from research_assistant.auth.tokens import SecretTooShort, signing_secret
 from research_assistant.config import get_settings, settings_or_exit
-from research_assistant.errors import UserFacingError
+from research_assistant.errors import UserFacingError, safe_reason
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +46,7 @@ def _start(app: FastAPI) -> None:
         logger.warning(
             "The search index is not available yet (%s). The API starts anyway and sets "
             "the index up when Qdrant is reachable.",
-            type(error).__name__,
+            safe_reason(error),
         )
     if get_settings().resolved_provider() == "ollama":
         model = provide(app, get_llm)  # a local model needs a minute to load the first time
@@ -106,6 +106,15 @@ def create_app() -> FastAPI:
     async def unexpected(_: Request, error: Exception) -> JSONResponse:
         logger.error("Unexpected error", exc_info=error)
         return _error("Something went wrong on our side. Try again in a moment.", 500)
+
+    @app.exception_handler(IndexUnavailable)
+    async def index_unavailable(request: Request, error: IndexUnavailable) -> JSONResponse:
+        """This request waited for an attempt to set the index up, and the attempt failed."""
+        if isinstance(error.cause, ResponseHandlingException | UnexpectedResponse):
+            return await qdrant_down(request, ResponseHandlingException(error.cause))
+        return await unexpected(
+            request, error.cause if isinstance(error.cause, Exception) else error
+        )
 
     needs_database = [Depends(database_ready)]
     app.include_router(auth.router, dependencies=needs_database)

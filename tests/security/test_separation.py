@@ -10,6 +10,7 @@ import pytest
 from fastapi import APIRouter, FastAPI
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
+from service_support import drain_jobs
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
@@ -94,6 +95,7 @@ def alices(client: TestClient, alice_headers: dict[str, str]) -> dict[str, str]:
         "/documents", files={"file": ("notes.txt", NOTE)}, headers=alice_headers
     ).json()
     chat = client.post("/chats", headers=alice_headers).json()
+    drain_jobs(client.app)  # type: ignore[arg-type]  # the worker, inside the test: now it is ready
     return {"document_id": document["id"], "chat_id": chat["id"]}
 
 
@@ -236,7 +238,7 @@ def test_an_identical_file_is_a_separate_document_for_each_user(
     client: TestClient, alices: dict[str, str], bob_headers: dict[str, str]
 ):
     bobs = client.post("/documents", files={"file": ("notes.txt", NOTE)}, headers=bob_headers)
-    assert bobs.status_code == 200 and bobs.json()["id"] != alices["document_id"]
+    assert bobs.status_code == 202 and bobs.json()["id"] != alices["document_id"]
 
 
 # ---- what a question may name ----------------------------------------------------------------
@@ -254,6 +256,7 @@ def test_a_question_that_names_another_users_documents_never_searches_them(
     own = client.post(
         "/documents", files={"file": ("mine.txt", b"Bob keeps cats.\n")}, headers=bob_headers
     )
+    drain_jobs(client.app)  # type: ignore[arg-type]
     asked_for: list[Any] = []
     real = ChunkIndex.meaning
 

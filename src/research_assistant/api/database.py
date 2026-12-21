@@ -1,4 +1,4 @@
-"""Setting the database up: migrate it, then fail documents that an earlier run left half done.
+"""Setting the database up: migrate it.
 
 Like the search index, this runs at start if the database can be reached, and otherwise on
 first use. It runs once per process, before any route uses the database. Requests that arrive
@@ -14,7 +14,6 @@ from sqlalchemy.exc import OperationalError
 
 from research_assistant.config import get_settings
 from research_assistant.db.migrate import upgrade_database_locked
-from research_assistant.documents.service import fail_interrupted_documents
 from research_assistant.errors import UserFacingError
 
 logger = logging.getLogger(__name__)
@@ -66,7 +65,7 @@ class DatabaseSetup:
         self._guard = threading.Lock()
         self._attempt: _Attempt | None = None
         self._ready = False
-        self.reported_down = False  # the health check has said that the database is gone
+        self.reported_down = False  # the log has said that the database is gone
 
     @property
     def ready(self) -> bool:
@@ -101,19 +100,26 @@ class DatabaseSetup:
                 raise attempt.error
             raise SetupFailed(attempt.error) from attempt.error
 
+    def report_down(self, error: BaseException) -> None:
+        """Log that the database cannot be reached, once: not again while it stays away."""
+        if not self.reported_down:
+            self.reported_down = True
+            logger.warning("The database is not reachable: %s", connection_failure_reason(error))
+
+    def report_up(self) -> None:
+        if self.reported_down:
+            self.reported_down = False
+            logger.warning("The database is back")  # same level as "gone": both show
+
     def _run(self) -> None:
         try:
             upgrade_database_locked()
         except OperationalError as error:
             if is_connection_failure(error):
-                logger.warning(
-                    "The database refused the connection: %s", connection_failure_reason(error)
-                )
+                self.report_down(error)
             raise
-        # Safe here: this runs before this process starts any document, so every
-        # "processing" row belongs to an earlier run.
-        fail_interrupted_documents()
         self._ready = True
+        self.report_up()
 
 
 def database_ready(request: Request) -> None:

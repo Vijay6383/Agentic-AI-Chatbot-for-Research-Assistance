@@ -8,6 +8,9 @@ features are not in this version and come back with the agent (see "What is comi
 ## What works now
 
 - Upload a text PDF, a Markdown file or a plain text file (up to 50 MB) through a Streamlit screen.
+  A background worker reads and indexes it: the screen shows "Waiting to be processed", then the
+  progress, then "ready". A file that failed has a "Try again" button; deleting asks first. A job is
+  tried three times (after 30 s and 120 s) before the document is marked failed.
 - Ask a question. The program searches your documents by meaning, gives the best passages to a
   language model and shows its answer with the file and page of each source it cites. If the documents
   do not contain the answer, it says so.
@@ -41,7 +44,7 @@ docker compose up --build
 ```
 
 Open <http://127.0.0.1:8501>. The first build downloads the packages and the search models, which can
-take a few minutes. This starts the screen (8501), the API (8000), Postgres and Qdrant; only the screen
+take a few minutes. This starts the screen (8501), the API (8000), the worker (it processes the files; `docker compose logs worker`; started again after a crash), Postgres and Qdrant; only the screen
 and the API are published, and only on `127.0.0.1`.
 
 For the language model, either copy `.env.example` to `.env` and set `GROQ_API_KEY`, or use Ollama:
@@ -73,10 +76,11 @@ uv sync --all-extras          # with UV_PROJECT_ENVIRONMENT=venv in the environm
 
 Postgres 17 and Qdrant 1.20 must be running at the addresses in `.env.example`. On Windows,
 `scripts/dev_services.ps1 start` starts both from programs unpacked in `.local/` (see the script for
-what to download). Then, in two terminals:
+what to download). Then, in three terminals:
 
 ```
 uv run python -m research_assistant.api.app      # the API on http://127.0.0.1:8000
+uv run python -m research_assistant.jobs.worker  # processes the files; without it they stay "queued"
 uv run streamlit run ui/app.py                   # the screen on http://127.0.0.1:8501
 ```
 
@@ -94,7 +98,7 @@ uv run pytest tests/smoke --compose       # builds and starts everything with Do
 
 ## What is coming
 
-A background worker; reading Word files and tables with Docling;
+Reading Word files and tables with Docling;
 search that mixes keywords and meaning with reranking, and a published benchmark of it; an agent that
 brings back web search and Python with plots; streamed answers and a saved chat list; summaries of whole
 documents; a sandbox for the Python tool; a finished screen.

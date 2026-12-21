@@ -9,6 +9,9 @@ from subprocess import CompletedProcess
 import httpx
 import pytest
 from api_client import ApiClient
+from smoke_support import wait_until
+
+READY_TIMEOUT_SECONDS = 300  # a cold worker loads the embedding model first
 
 
 def test_the_app_starts_and_every_service_that_matters_is_ready(api_address: str):
@@ -21,8 +24,17 @@ def test_the_app_starts_and_every_service_that_matters_is_ready(api_address: str
 def test_a_question_about_page_two_is_answered_with_a_citation_on_page_two(
     api: ApiClient, two_page_pdf_bytes: bytes
 ):
-    document = api.upload("paper.pdf", two_page_pdf_bytes)
-    assert document.status == "ready" and document.page_count == 2
+    uploaded = api.upload("paper.pdf", two_page_pdf_bytes)
+    assert uploaded.status in ("queued", "processing")  # the worker does the rest
+    # The worker is a separate service: wait for it. On a failure the service logs are printed.
+    document = wait_until(
+        lambda: next(d for d in api.documents() if d.id == uploaded.id),
+        lambda d: d.status in ("ready", "failed"),
+        "the worker making the document ready",
+        timeout=READY_TIMEOUT_SECONDS,
+    )
+    assert document.status == "ready", document.error
+    assert document.page_count == 2
 
     answer = api.ask("What dropout rate was used?")
 

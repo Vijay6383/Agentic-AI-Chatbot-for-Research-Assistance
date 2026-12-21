@@ -1,6 +1,7 @@
 # Starts the whole app: docker compose up --build
 # Works with no .env file at all. Open http://127.0.0.1:8501 when it is up.
-# Only the screen (8501) and the API (8000) are published, and only on this computer.
+# Only the screen (8501) and the API (8000) are published, and only on this computer. The worker
+# (docker compose logs worker) processes the files; without it documents stay "queued".
 name: research-assistant
 
 x-api: &api
@@ -100,6 +101,25 @@ services:
       timeout: 10s
       retries: 30
       start_period: 30s
+
+  # Processes uploaded files (reading, embedding, indexing) and removes deleted ones. Same image as
+  # the API with another command, so it does not publish a port and builds nothing itself. It
+  # writes to the same files volume, as the same user. Task 9 gives it an image of its own.
+  worker:
+    <<: *api
+    command: ["python", "-m", "research_assistant.jobs.worker"]
+    volumes:
+      - files:/data/files
+    # It gives its job back on SIGTERM at once, so the default 10 s are enough.
+    stop_grace_period: 10s
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   ui:
     image: research-assistant-ui:local

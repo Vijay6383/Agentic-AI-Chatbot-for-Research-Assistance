@@ -400,3 +400,68 @@ def test_the_sign_in_form_has_a_fixed_place_that_the_signed_in_screen_empties(ap
     assert signed_out[:3] == signed_in[:3] == ["title", "caption", "empty"]
     assert signed_out[3] == "flex_container"  # the form, in the place that ...
     assert signed_in[3] == "empty"  # ... the signed-in screen makes and leaves empty
+
+
+# ---- documents that are processed in the background -------------------------------------------
+
+
+def test_a_document_that_is_waiting_or_being_processed_says_so(api: StubApi):
+    api.documents += [
+        {**DOCUMENT, "id": "1", "filename": "new.pdf", "status": "queued", "progress": 0},
+        {**DOCUMENT, "id": "2", "filename": "busy.pdf", "status": "processing", "progress": 40},
+    ]
+    shown = texts(open_screen())
+    assert "new.pdf\nWaiting to be processed" in shown
+    assert "busy.pdf\nProcessing: 40%" in shown
+
+
+def test_the_list_refreshes_by_itself_only_while_a_document_is_not_finished(
+    api: StubApi, monkeypatch: pytest.MonkeyPatch
+):
+    every: list[Any] = []
+    real = st.fragment
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        every.append(kwargs.get("run_every"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(st, "fragment", spy)
+    api.documents.append({**DOCUMENT, "status": "processing", "progress": 10})
+    open_screen()
+    api.documents[:] = [DOCUMENT]
+    open_screen()
+    assert every == [2, None]  # a timer while it waits; none once everything is finished
+
+
+def test_a_failed_document_has_a_try_again_button_that_queues_it_again(api: StubApi):
+    api.documents.append({**DOCUMENT, "status": "failed", "error": "Something went wrong."})
+    app = open_screen()
+    assert "paper.pdf\nfailed: Something went wrong." in texts(app)
+    app.button(key="retry-1").click().run()
+    assert [r.path for r in api.requests if r.method == "POST"] == ["/documents/1/retry"]
+    assert "paper.pdf\nWaiting to be processed" in texts(app)
+    assert not [b for b in app.sidebar.button if b.key == "retry-1"]
+
+
+def test_deleting_asks_first_and_names_the_file(api: StubApi):
+    api.documents.append({**DOCUMENT, "filename": "my *paper*.pdf"})
+    app = open_screen()
+    app.button(key="delete-1").click().run()
+    assert "Delete my *paper*.pdf? This cannot be undone." in texts(app)
+    assert [r for r in api.requests if r.method == "DELETE"] == []  # nothing is deleted yet
+    app.button(key="cancel-1").click().run()
+    assert [r for r in api.requests if r.method == "DELETE"] == []
+    assert not [b for b in app.sidebar.button if b.key == "confirm-1"]
+    app.button(key="delete-1").click().run()
+    app.button(key="confirm-1").click().run()
+    assert [r.path for r in api.requests if r.method == "DELETE"] == ["/documents/1"]
+    assert "No documents yet." in texts(app) and "Deleting my *paper*.pdf." in texts(app)
+
+
+def test_a_document_that_cannot_be_deleted_shows_why_at_its_own_place(api: StubApi):
+    api.documents.append(DOCUMENT)
+    api.route("DELETE", r"/documents/[^/]+", lambda r: json_reply(500, {"message": "Not *now*."}))
+    app = open_screen()
+    app.button(key="delete-1").click().run()
+    app.button(key="confirm-1").click().run()
+    assert "Error: Not *now*." in texts(app) and "paper.pdf\n2 pages, ready" in texts(app)

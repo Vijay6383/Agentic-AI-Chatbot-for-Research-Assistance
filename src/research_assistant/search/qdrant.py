@@ -15,5 +15,9 @@ def make_qdrant_client(url: str, timeout: int = 10) -> QdrantClient:
         url=url,
         timeout=timeout,
         check_compatibility=False,
-        limits=httpx.Limits(max_connections=None, max_keepalive_connections=None),
+        # Qdrant closes a connection that was idle for 5 s, and httpx would keep it for 5 s too: a
+        # request right then can fail with "Server disconnected". Keeping them 2 s avoids that.
+        limits=httpx.Limits(
+            max_connections=None, max_keepalive_connections=None, keepalive_expiry=2.0
+        ),
     )

@@ -32,6 +32,7 @@ def json_reply(status: int, payload: Any) -> Reply:
 class StubApi:
     def __init__(self) -> None:
         self.documents: list[dict[str, Any]] = []
+        self.upload_status = "ready"  # what a new upload looks like ("queued" with no worker)
         self.requests: list[Request] = []
         self.answer_text = "The dropout rate was 0.1 [1]."
         self.pages: tuple[int | None, int | None] = (2, 2)
@@ -95,7 +96,7 @@ class StubApi:
                 except OSError:
                     pass  # the client is gone
 
-            do_GET = do_POST = _handle
+            do_GET = do_POST = do_DELETE = _handle
 
             def log_message(self, *args: object) -> None:
                 pass
@@ -109,6 +110,8 @@ class StubApi:
         self.route("POST", "/auth/register", self._register)
         self.route("POST", "/auth/login", self._login)
         self.route("POST", "/documents", self._upload)
+        self.route("POST", r"/documents/[^/]+/retry", self._retry)
+        self.route("DELETE", r"/documents/[^/]+", self._delete)
         self.route("POST", "/chats", self._new_chat)
         self.route("POST", r"/chats/[^/]+/messages", self._answer)
 
@@ -167,14 +170,30 @@ class StubApi:
             "filename": match.group(1).decode() if match else "?",
             "media_type": "application/pdf",
             "size_bytes": len(request.body),
-            "status": "ready",
-            "progress": 100,
+            "status": self.upload_status,
+            "progress": 100 if self.upload_status == "ready" else 0,
             "error": None,
-            "page_count": 2,
+            "page_count": 2 if self.upload_status == "ready" else None,
             "created_at": "2026-12-20T10:00:00Z",
         }
         self.documents.append(document)
         return json_reply(200, document)
+
+    def _retry(self, request: Request) -> Reply:
+        if self.signed_out:
+            return self.ended()
+        for document in self.documents:
+            if document["id"] == request.path.split("/")[2]:
+                document.update(status="queued", progress=0, error=None)
+                return json_reply(202, document)
+        return json_reply(404, {"message": "Document not found."})
+
+    def _delete(self, request: Request) -> Reply:
+        if self.signed_out:
+            return self.ended()
+        wanted = request.path.split("/")[2]
+        self.documents[:] = [d for d in self.documents if d["id"] != wanted]
+        return json_reply(202, {"id": wanted, "status": "deleting"})
 
     def _answer(self, request: Request) -> Reply:
         if self.signed_out:

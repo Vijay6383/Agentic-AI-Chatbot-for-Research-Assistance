@@ -175,3 +175,12 @@ def test_cleaning_refuses_a_database_that_is_not_a_test_database():
 
 def test_tests_run_against_a_test_database():
     assert get_settings().database_url.rsplit("/", 1)[1].endswith("_test")
+
+
+def test_the_document_ids_of_jobs_and_citations_are_indexed(db):
+    names = {
+        table: {i["name"] for i in inspect(get_engine()).get_indexes(table)}
+        for table in ("jobs", "citations")
+    }
+    assert "ix_jobs_document_id" in names["jobs"]
+    assert "ix_citations_document_id" in names["citations"]

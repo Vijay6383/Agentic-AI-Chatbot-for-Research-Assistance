@@ -79,3 +79,23 @@ def wait_for_http(url: str, what: str, *, timeout: float, interval: float = 2.0)
         if time.monotonic() >= deadline:
             raise TimeoutError(f"{what} did not answer at {url} within {timeout:g} s: {last}")
         time.sleep(interval)
+
+
+def wait_until[T](
+    look: Callable[[], T],
+    done: Callable[[T], bool],
+    what: str,
+    *,
+    timeout: float,
+    interval: float = 1.0,
+) -> T:
+    """Look again and again until ``done(look())``, or fail after ``timeout`` seconds saying what
+    was last seen. Used to wait for the worker, which processes a document after the upload."""
+    deadline = time.monotonic() + timeout
+    while True:
+        seen = look()
+        if done(seen):
+            return seen
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"{what} did not happen within {timeout:g} s. Last seen: {seen!r}")
+        time.sleep(interval)

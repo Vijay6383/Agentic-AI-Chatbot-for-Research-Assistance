@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "smoke"))
-from smoke_support import wait_for_http  # noqa: E402
+from smoke_support import wait_for_http, wait_until  # noqa: E402
 
 
 def free_port() -> int:
@@ -79,3 +79,18 @@ def test_a_service_that_never_answers_ends_with_a_clear_message_after_the_deadli
     message = str(caught.value)
     assert "the screen" in message and f"127.0.0.1:{port}/_stcore/health" in message
     assert "1 s" in message
+
+
+def test_wait_until_returns_what_it_saw_when_it_is_done():
+    states = iter(["queued", "processing", "ready", "never looked at"])
+    assert (
+        wait_until(lambda: next(states), lambda s: s == "ready", "ready", timeout=5, interval=0)
+        == "ready"
+    )
+
+
+def test_wait_until_fails_with_the_last_thing_it_saw():
+    with pytest.raises(TimeoutError, match="'processing'"):
+        wait_until(
+            lambda: "processing", lambda s: s == "ready", "ready", timeout=0.1, interval=0.01
+        )

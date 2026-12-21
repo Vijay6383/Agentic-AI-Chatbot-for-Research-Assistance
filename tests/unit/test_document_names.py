@@ -24,3 +24,16 @@ def test_a_taken_name_gets_the_next_free_number():
     assert distinct_name("report.txt", {"report.txt"}) == "report (2).txt"
     assert distinct_name("report.txt", {"report.txt", "report (2).txt"}) == "report (3).txt"
     assert distinct_name("notes", {"notes"}) == "notes (2)"
+
+
+def test_a_number_added_to_a_name_never_makes_it_longer_than_the_limit():
+    from research_assistant.documents.service import MAX_FILENAME_LENGTH, distinct_name
+
+    longest = "a" * (MAX_FILENAME_LENGTH - 4) + ".txt"
+    assert len(longest) == MAX_FILENAME_LENGTH
+    taken = {longest}
+    for _ in range(12):
+        name = distinct_name(longest, taken)
+        assert len(name) <= MAX_FILENAME_LENGTH and name.endswith(").txt") and name not in taken
+        taken.add(name)
+    assert len(taken) == 13  # all different

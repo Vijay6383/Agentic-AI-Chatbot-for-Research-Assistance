@@ -1,32 +1,33 @@
-"""Documents that fail or are interrupted can be uploaded again; searches stay exact."""
+"""Documents that fail can be tried again; searches stay exact."""
 
 import threading
-import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 from qdrant_client import QdrantClient
-from sqlalchemy import func, select
+from service_support import FrozenTime, drain_jobs
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 from test_api_edges import app_index, count_points
 from test_thin_path import upload
 
 from research_assistant.config import get_settings
-from research_assistant.db.models import Chunk, Document, User
+from research_assistant.db.models import Chunk, Document, Job, User
 from research_assistant.documents.service import DocumentService
 from research_assistant.documents.storage import FileStore
 from research_assistant.errors import UserFacingError
-from research_assistant.search.embedder import Embedder
+from research_assistant.jobs.handlers import GENERIC_FAILURE
 from research_assistant.search.index import ChunkIndex, chunk_id
 from research_assistant.search.service import SearchService
 
 
-def make_service(client: TestClient, embedder: Embedder) -> DocumentService:
+def make_service() -> DocumentService:
     settings = get_settings()
-    return DocumentService(FileStore(settings.files_dir), app_index(client), embedder, settings)
+    return DocumentService(FileStore(settings.files_dir), settings)
 
 
 def fail_adding(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -39,139 +40,84 @@ def fail_adding(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ChunkIndex, "add", add_then_fail)
 
 
-# ---- point 1: a failed row is always marked, and leftovers are failed at start ------------------
+def fail_for_good(client: TestClient, clock: FrozenTime) -> None:
+    """Work off the queue, moving the clock past each retry pause, until nothing is left."""
+    while drain_jobs(client.app):  # type: ignore[arg-type]
+        clock.advance(121)
 
 
-def test_every_cleanup_step_is_tried_and_the_row_is_still_marked_failed(
-    client: TestClient,
-    db: Session,
-    monkeypatch: pytest.MonkeyPatch,
-    two_page_pdf_bytes: bytes,
-    caplog: pytest.LogCaptureFixture,
-):
-    fail_adding(monkeypatch)
-
-    def refuse(*args: object, **kwargs: object) -> None:
-        raise PermissionError("file is locked")
-
-    def gone(*args: object, **kwargs: object) -> None:
-        raise RuntimeError("qdrant gone")
-
-    monkeypatch.setattr(FileStore, "delete", refuse)
-    monkeypatch.setattr(ChunkIndex, "remove_document", gone)
-    monkeypatch.setattr(DocumentService, "_delete_chunks", lambda *a: gone())
-    doc = upload(client, "paper.pdf", two_page_pdf_bytes)
-    assert doc["status"] == "failed" and doc["error"]
-    assert "locked" not in str(doc)
-    assert "file is locked" in caplog.text  # the failure of each step is logged
+# ---- a failed document is retried: same row, no leftovers, one run ----------------------------
 
 
-def test_leftover_processing_rows_are_failed_when_the_api_starts(
-    make_app: Callable[..., Any], db: Session, make_user: Callable[..., User], scripted_llm: Any
-):
-    user = make_user()
-    stuck = Document(
-        user_id=user.id, filename="a.pdf", content_hash="h", media_type="application/pdf",
-        size_bytes=1, status="processing",
-    )  # fmt: skip
-    ready = Document(
-        user_id=user.id, filename="b.pdf", content_hash="h2", media_type="application/pdf",
-        size_bytes=1, status="ready",
-    )  # fmt: skip
-    db.add_all([stuck, ready])
-    db.commit()
-    with TestClient(make_app(scripted_llm)):
-        pass
-    db.refresh(stuck)
-    db.refresh(ready)
-    assert stuck.status == "failed" and "upload the file again" in (stuck.error or "").lower()
-    assert ready.status == "ready"
-
-
-# ---- point 2: a retry keeps the row, clears the old data, and runs once ----------------------
-
-
-def test_a_retry_keeps_the_document_and_removes_what_the_failure_left(
+def test_a_retry_keeps_the_document_and_the_file_and_leaves_nothing_in_the_index(
     client: TestClient,
     db: Session,
     qdrant: QdrantClient,
-    embedder: Embedder,
+    files_dir: Path,
+    frozen_time: FrozenTime,
     monkeypatch: pytest.MonkeyPatch,
     two_page_pdf_bytes: bytes,
 ):
     index = app_index(client)
-    real_add, real_remove = ChunkIndex.add, ChunkIndex.remove_document
+    real_add = ChunkIndex.add
     fail_adding(monkeypatch)
-    monkeypatch.setattr(ChunkIndex, "remove_document", lambda *a, **k: 1 / 0)  # cannot clean up
-    first = upload(client, "paper.pdf", two_page_pdf_bytes)
-    assert first["status"] == "failed"
-    assert count_points(qdrant, index, first["id"]) > 0  # the vectors are still there
-
-    second = upload(client, "paper.pdf", two_page_pdf_bytes)  # old vectors cannot be removed
-    assert second["id"] == first["id"] and second["status"] == "failed"
-    assert "old" in second["error"] and "removed" in second["error"]
-    assert count_points(qdrant, index, first["id"]) > 0
+    first = upload(client, "paper.pdf", two_page_pdf_bytes, work=False)
+    fail_for_good(client, frozen_time)
+    failed = client.get(f"/documents/{first['id']}").json()
+    assert failed["status"] == "failed" and failed["error"] == GENERIC_FAILURE
+    assert count_points(qdrant, index, first["id"]) == 0  # the vectors it wrote were removed
+    assert db.scalar(select(func.count()).select_from(Chunk)) == 0
+    assert [p.name for p in files_dir.iterdir()] == [first["id"]]  # the file stays for a retry
 
     monkeypatch.setattr(ChunkIndex, "add", real_add)
-    monkeypatch.setattr(ChunkIndex, "remove_document", real_remove)
-    third = upload(client, "paper.pdf", two_page_pdf_bytes)
-    assert third["id"] == first["id"] and third["status"] == "ready" and third["error"] is None
+    retried = client.post(f"/documents/{first['id']}/retry")
+    assert retried.status_code == 202 and retried.json()["status"] == "queued"
+    drain_jobs(client.app)  # type: ignore[arg-type]
+    third = client.get(f"/documents/{first['id']}").json()
+    assert third["status"] == "ready" and third["error"] is None
     rows = db.scalar(select(func.count()).select_from(Chunk))
     assert count_points(qdrant, index, first["id"]) == rows
     assert db.scalar(select(func.count()).select_from(Document)) == 1
 
 
-def test_two_retries_of_the_same_failed_file_at_once_process_it_once(
+def test_two_retries_of_the_same_failed_document_at_once_queue_one_job(
     client: TestClient,
     db: Session,
-    embedder: Embedder,
     make_user: Callable[..., User],
+    frozen_time: FrozenTime,
     monkeypatch: pytest.MonkeyPatch,
     two_page_pdf_bytes: bytes,
 ):
     user = make_user()
-    service = make_service(client, embedder)
-    real_add = ChunkIndex.add
-    fail_adding(monkeypatch)
-    failed = service.create(user.id, "paper.pdf", two_page_pdf_bytes)
-    assert failed.status == "failed"
-    monkeypatch.setattr(ChunkIndex, "add", real_add)
+    service = make_service()
+    document = service.create(user.id, "paper.pdf", two_page_pdf_bytes)
+    db.execute(update(Document).values(status="failed", error="x"))
+    db.commit()
+    jobs_before = db.scalar(select(func.count()).select_from(Job))
 
-    # Make both calls read the row as "failed" before either claims it.
-    both_read = threading.Barrier(2, timeout=10)
-    real_find = DocumentService._find_existing
+    # Make both calls start before either has taken the row.
+    both_started = threading.Barrier(2, timeout=10)
+    real_owned = DocumentService._owned
     waited: set[int] = set()
 
-    def find_then_wait(self: DocumentService, *args: Any) -> Document | None:
-        found = real_find(self, *args)
-        if found is not None and threading.get_ident() not in waited:
+    def owned_after_both_started(*args: Any) -> Document:
+        if threading.get_ident() not in waited:
             waited.add(threading.get_ident())
-            both_read.wait()
-        return found
+            both_started.wait()
+        return real_owned(*args)
 
-    monkeypatch.setattr(DocumentService, "_find_existing", find_then_wait)
-    runs: list[int] = []
-    real_process = DocumentService._process
-
-    def slow_process(self: DocumentService, *args: Any, **kwargs: Any) -> None:
-        runs.append(1)
-        time.sleep(0.5)
-        real_process(self, *args, **kwargs)
-
-    monkeypatch.setattr(DocumentService, "_process", slow_process)
+    monkeypatch.setattr(DocumentService, "_owned", staticmethod(owned_after_both_started))
     results: list[Document] = []
     threads = [
-        threading.Thread(
-            target=lambda: results.append(service.create(user.id, "paper.pdf", two_page_pdf_bytes))
-        )
+        threading.Thread(target=lambda: results.append(service.retry(user.id, document.id)))
         for _ in range(2)
     ]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join(timeout=60)
-    assert len(runs) == 1
-    assert [r.id for r in results] == [failed.id, failed.id]
+    assert [r.id for r in results] == [document.id, document.id]
+    assert db.scalar(select(func.count()).select_from(Job)) == (jobs_before or 0) + 1
 
 
 class OrphansFirst:
@@ -218,10 +164,8 @@ def test_search_asks_for_more_than_it_needs_and_cuts_after_the_check(
 # ---- point 7 ---------------------------------------------------------------------------------
 
 
-def test_every_not_found_is_a_new_exception_object(
-    client: TestClient, embedder: Embedder, make_user: Callable[..., User]
-):
-    service = make_service(client, embedder)
+def test_every_not_found_is_a_new_exception_object(make_user: Callable[..., User]):
+    service = make_service()
     user = make_user()
     errors = []
     for _ in range(2):
