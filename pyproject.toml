@@ -50,6 +50,8 @@ dev = [
     "ruff>=0.8",
     "mypy>=1.13",
     "matplotlib>=3.11.2",
+    "pyyaml>=6",
+    "markdown-it-py>=3",
 ]
 
 [build-system]
@@ -71,10 +73,11 @@ explicit = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+pythonpath = ["ui"]  # the screen's own modules, as `streamlit run ui/app.py` sees them
 
 [tool.ruff]
 line-length = 100
-extend-exclude = ["app.py", "venv", ".local", "*.md"]
+extend-exclude = ["venv", ".local", "*.md"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]

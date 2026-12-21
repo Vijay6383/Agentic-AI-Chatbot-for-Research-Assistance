@@ -1,0 +1,4 @@
+# Files that Docker reads must keep Unix line endings, also when checked out on Windows.
+compose.yaml text eol=lf
+docker/* text eol=lf
+.dockerignore text eol=lf

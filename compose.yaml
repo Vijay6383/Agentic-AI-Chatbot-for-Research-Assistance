@@ -1,0 +1,151 @@
+# Starts the whole app: docker compose up --build
+# Works with no .env file at all. Open http://127.0.0.1:8501 when it is up.
+# Only the screen (8501) and the API (8000) are published, and only on this computer.
+name: research-assistant
+
+x-api: &api
+  image: research-assistant-api:local
+  build:
+    context: .
+    dockerfile: docker/api.Dockerfile
+  # Settings from a .env file are used when the file exists (a GROQ_API_KEY, for example).
+  # What is under "environment" wins, so addresses written for running without Docker
+  # cannot break the containers.
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    # The password is the local development value; Postgres is not reachable from outside.
+    DATABASE_URL: postgresql+psycopg://assistant:${POSTGRES_PASSWORD:-assistant}@postgres:5432/assistant
+    QDRANT_URL: http://qdrant:6333
+    FILES_DIR: /data/files
+    MODELS_DIR: /models
+    HF_HUB_OFFLINE: "1"
+    APP_ENV: ${APP_ENV:-local}
+    LLM_PROVIDER: ${LLM_PROVIDER:-auto}
+    GROQ_API_KEY: ${GROQ_API_KEY:-}
+    OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:8b}
+    # An Ollama on this computer. With --profile local-llm, set DOCKER_OLLAMA_URL=http://ollama:11434
+    OLLAMA_BASE_URL: ${DOCKER_OLLAMA_URL:-http://host.docker.internal:11434}
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: assistant
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-assistant}
+      POSTGRES_DB: assistant
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U assistant -d assistant"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  qdrant:
+    image: qdrant/qdrant:v1.20.4
+    environment:
+      QDRANT__TELEMETRY_DISABLED: "true"
+    volumes:
+      - qdrant-data:/qdrant/storage
+    healthcheck:
+      # The image has no curl and no wget. bash can open a connection by itself, and asks /readyz.
+      test:
+        - CMD
+        - bash
+        - -c
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/6333
+          && printf 'GET /readyz HTTP/1.0\r\n\r\n' >&3
+          && head -n 1 <&3 | grep -q ' 200 '
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  migrate:
+    <<: *api
+    command: ["python", "-m", "research_assistant.db.migrate"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    <<: *api
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    volumes:
+      - files:/data/files
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      # Ready when Postgres and Qdrant work; a missing language model does not count.
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=5)
+      interval: 5s
+      timeout: 10s
+      retries: 30
+      start_period: 30s
+
+  ui:
+    image: research-assistant-ui:local
+    build:
+      context: .
+      dockerfile: docker/ui.Dockerfile
+    environment:
+      API_URL: http://api:8000
+    ports:
+      - "127.0.0.1:${UI_PORT:-8501}:8501"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=5)
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 10s
+
+  # docker compose --profile local-llm up --build  (with DOCKER_OLLAMA_URL=http://ollama:11434)
+  ollama:
+    image: ollama/ollama:0.40.25
+    profiles: ["local-llm"]
+    volumes:
+      - ollama-data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
+  ollama-pull:
+    image: ollama/ollama:0.40.25
+    profiles: ["local-llm"]
+    entrypoint: ["ollama", "pull", "${OLLAMA_MODEL:-qwen3:8b}"]
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: "no"
+
+volumes:
+  postgres-data:
+  qdrant-data:
+  files:
+  ollama-data:

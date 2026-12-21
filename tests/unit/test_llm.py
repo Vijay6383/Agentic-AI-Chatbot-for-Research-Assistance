@@ -1,9 +1,8 @@
-import json
-import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
+from fake_ollama import FakeOllama
 from langchain_core.messages import HumanMessage
 from langchain_groq import ChatGroq
 from langchain_ollama import ChatOllama
@@ -20,40 +19,11 @@ def _forget_working_models() -> None:
     llm_module._groq_models.clear()
 
 
-class FakeOllama:
-    """A stand-in for Ollama's model list, on a local port."""
-
-    def __init__(self) -> None:
-        self.models: list[str] = ["qwen3:8b"]
-        self.requests = 0
-        owner = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:
-                owner.requests += 1
-                body = json.dumps({"models": [{"name": n} for n in owner.models]}).encode()
-                self.send_response(200 if self.path == "/api/tags" else 404)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, *args: object) -> None:
-                pass
-
-        self.server = HTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.server.server_port}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-
-    def settings(self, **extra: object) -> Settings:
-        return Settings(llm_provider="ollama", ollama_base_url=self.url, **extra)  # type: ignore[arg-type]
-
-
 @pytest.fixture
 def fake_ollama() -> Iterator[FakeOllama]:
     fake = FakeOllama()
     yield fake
-    fake.server.shutdown()
-    fake.server.server_close()
+    fake.stop()
 
 
 def test_scripted_model_gives_its_answers_in_order_and_keeps_every_prompt():
@@ -162,3 +132,51 @@ def test_the_no_model_message_names_only_what_the_settings_allow():
     ollama = no_model_message(Settings(llm_provider="ollama", ollama_model="mistral:7b"))
     assert "ollama pull mistral:7b" in ollama and "GROQ_API_KEY" not in ollama
     assert "qwen3" not in ollama
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"models": null}',
+        b'{"models": "qwen3:8b"}',
+        b'{"models": {"name": "qwen3:8b"}}',
+        b'{"models": [null, 5, "qwen3:8b", {"name": 3}, {"name": null}, {}]}',
+        b"null",
+        b"[]",
+        b'"qwen3:8b"',
+        b"7",
+        b"not json at all",
+        b"",
+    ],
+)
+def test_an_odd_reply_from_ollama_means_no_model_and_never_an_error(
+    fake_ollama: FakeOllama, body: bytes
+):
+    fake_ollama.raw_body = body
+    assert make_llm(fake_ollama.settings()) is None
+
+
+def test_the_check_for_a_model_asks_ollama_every_time(fake_ollama: FakeOllama):
+    settings = fake_ollama.settings()
+    assert make_llm(settings) is not None  # kept from now on
+    assert llm_module.model_still_available(settings) is True
+    assert fake_ollama.requests == 2
+    fake_ollama.models = []  # the model is removed
+    assert llm_module.model_still_available(settings) is False
+    fake_ollama.models = ["qwen3:8b"]
+    assert llm_module.model_still_available(settings) is True
+
+
+def test_a_stopped_ollama_makes_the_check_fail_and_forgets_the_kept_model(
+    fake_ollama: FakeOllama,
+):
+    settings = fake_ollama.settings()
+    assert make_llm(settings) is not None
+    fake_ollama.stop()
+    assert llm_module.model_still_available(settings) is False
+    assert make_llm(settings) is None  # not the kept model: Ollama is asked again
+
+
+def test_the_check_has_nothing_to_say_about_other_providers():
+    assert llm_module.model_still_available(Settings(llm_provider="groq")) is True
+    assert llm_module.model_still_available(Settings(llm_provider="scripted")) is True

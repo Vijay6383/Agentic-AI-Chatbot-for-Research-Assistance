@@ -39,3 +39,7 @@ def upgrade_database_locked() -> None:
             connection.execute(
                 text("SELECT pg_advisory_unlock(:key)"), {"key": _MIGRATION_LOCK_KEY}
             )
+
+
+if __name__ == "__main__":  # the migrate step of Docker Compose
+    upgrade_database_locked()

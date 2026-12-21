@@ -2,10 +2,12 @@ import logging
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
+from langchain_core.language_models import BaseChatModel
 from qdrant_client import QdrantClient
 from sqlalchemy import text
 
 from research_assistant.agent.ask import no_model_message
+from research_assistant.agent.llm import model_still_available
 from research_assistant.api.database import UNUSABLE_MESSAGE, DatabaseSetup, is_connection_failure
 from research_assistant.api.deps import ChatModel, Qdrant
 from research_assistant.api.schemas import CheckOut, ReadyOut
@@ -29,6 +31,14 @@ def _postgres(setup: DatabaseSetup) -> CheckOut:
     return CheckOut(ok=True)
 
 
+def _model(llm: BaseChatModel | None) -> CheckOut:
+    settings = get_settings()
+    # Ollama is asked every time: a model made earlier stays in memory after Ollama has stopped.
+    if llm is not None and model_still_available(settings):
+        return CheckOut(ok=True)
+    return CheckOut(ok=False, detail=no_model_message(settings))
+
+
 def _qdrant(client: QdrantClient) -> CheckOut:
     try:
         client.get_collections()
@@ -45,9 +55,7 @@ def ready(request: Request, client: Qdrant, llm: ChatModel) -> JSONResponse:
     checks = {
         "postgres": _postgres(request.app.state.database),
         "qdrant": _qdrant(client),
-        "model": CheckOut(ok=True)
-        if llm is not None
-        else CheckOut(ok=False, detail=no_model_message(get_settings())),
+        "model": _model(llm),
     }
     result = ReadyOut(
         ready=checks["postgres"].ok and checks["qdrant"].ok,

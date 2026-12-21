@@ -31,6 +31,15 @@ if TYPE_CHECKING:
     from research_assistant.search.index import ChunkIndex
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--compose",
+        action="store_true",
+        default=False,
+        help="run the smoke tests (tests/smoke), which start the whole app with Docker Compose",
+    )
+
+
 # Read before any fixture clears the environment: CI sets these for integration tests.
 _SERVICE_VARIABLES = {
     name: os.environ[name] for name in ("DATABASE_URL", "QDRANT_URL") if name in os.environ

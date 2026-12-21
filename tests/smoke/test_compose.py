@@ -1,0 +1,37 @@
+"""Start the whole app, upload a two-page PDF, ask a question, and get a cited answer.
+
+uv run pytest tests/smoke --compose
+"""
+
+import httpx
+from api_client import ApiClient
+
+
+def test_the_app_starts_and_every_service_that_matters_is_ready(api_address: str):
+    health = httpx.get(f"{api_address}/health/ready", timeout=10).json()
+    assert health["ready"] is True
+    assert health["checks"]["postgres"]["ok"] and health["checks"]["qdrant"]["ok"]
+    assert health["checks"]["model"]["ok"]  # the scripted model
+
+
+def test_a_question_about_page_two_is_answered_with_a_citation_on_page_two(
+    api: ApiClient, two_page_pdf_bytes: bytes
+):
+    document = api.upload("paper.pdf", two_page_pdf_bytes)
+    assert document.status == "ready" and document.page_count == 2
+
+    answer = api.ask("What dropout rate was used?")
+
+    assert answer.text == "The documents answer this question [1]."  # the scripted model
+    [citation] = answer.citations
+    assert citation.filename == "paper.pdf"
+    assert (citation.page_start, citation.page_end) == (2, 2)
+    assert "dropout rate of 0.1" in (citation.excerpt or "")
+
+
+def test_the_screen_is_up(
+    screen_address: str | None,
+):
+    if screen_address is None:
+        return  # only the API was started
+    assert httpx.get(f"{screen_address}/_stcore/health", timeout=10).text == "ok"

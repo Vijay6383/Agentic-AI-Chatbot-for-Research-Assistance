@@ -1,0 +1,17 @@
+# Nothing here goes into an image: secrets, local state, caches and what no image needs.
+.git
+.github
+.env
+.local
+venv
+.venv
+data
+.superpowers
+docs
+scripts
+tests
+.pytest_cache
+.mypy_cache
+.ruff_cache
+**/__pycache__
+**/*.pyc

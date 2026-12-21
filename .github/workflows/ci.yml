@@ -1,5 +1,7 @@
 name: ci
 
+# Every commit is checked once: on every push, and on a pull request only when it comes from
+# a fork (a pull request from this repository has already been checked by its push).
 on:
   push:
   pull_request:
@@ -12,20 +14,22 @@ env:
 
 jobs:
   checks:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
         with:
           version: "0.14.0"
           enable-cache: true
       - run: uv sync --locked --extra api --extra ui
       - run: uv run ruff check .
       - run: uv run ruff format --check .
-      - run: uv run mypy src
+      - run: uv run mypy src ui
       - run: uv run pytest tests/unit -v
 
   integration:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
     runs-on: ubuntu-latest
     needs: checks
     services:
@@ -51,10 +55,37 @@ jobs:
       DATABASE_URL: postgresql+psycopg://assistant:assistant@127.0.0.1:5433/assistant
       QDRANT_URL: http://127.0.0.1:6333
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
         with:
           version: "0.14.0"
           enable-cache: true
-      - run: uv sync --locked --all-extras
+      # Docling and PyTorch (the worker extra) are not installed: no test needs them yet.
+      - run: uv sync --locked --extra api --extra ui
+      - name: Keep the models between runs
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/research-assistant/models
+          key: models-${{ hashFiles('docker/download_models.py', 'src/research_assistant/config.py') }}
+      - name: Download the models (nothing happens when the cache has them)
+        run: uv run python docker/download_models.py
+      # The Qdrant image has no health check that a service container could use.
+      - name: Wait for Qdrant
+        run: curl --silent --show-error --fail --retry 30 --retry-delay 2 --retry-connrefused http://127.0.0.1:6333/readyz
       - run: uv run pytest tests/integration -v
+
+  smoke:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-latest
+    needs: checks
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          version: "0.14.0"
+          enable-cache: true
+      - run: uv sync --locked --extra ui
+      # Builds both images, starts everything with Docker Compose, uploads a two-page PDF and
+      # asks a question with the scripted model. On a failure it prints the logs of the services.
+      - run: uv run pytest tests/smoke --compose -v

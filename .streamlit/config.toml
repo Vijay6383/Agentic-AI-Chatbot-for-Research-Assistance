@@ -1,0 +1,8 @@
+[browser]
+gatherUsageStats = false
+
+[server]
+# The container says --server.address=0.0.0.0; everywhere else the screen stays on this computer.
+address = "127.0.0.1"
+# Megabytes. The API has the same limit and says so itself when a file is over it.
+maxUploadSize = 50

@@ -133,15 +133,35 @@ def _make_ollama(settings: Settings) -> BaseChatModel | None:
 
 
 def _ollama_has_model(base_url: str, model: str) -> bool:
-    """Whether Ollama answers (within two seconds) and has the model."""
+    """Whether Ollama answers (within two seconds) and has the model.
+
+    Any reply that is not a list of models, such as ``{"models": null}``, means no model.
+    """
     url = base_url.rstrip("/") + "/api/tags"
     try:
         with urllib.request.urlopen(url, timeout=OLLAMA_CHECK_SECONDS) as response:
             listed = json.load(response)
-        names = {entry.get("name") for entry in listed.get("models", [])}
-    except (OSError, ValueError, AttributeError, urllib.error.URLError):
+    except (OSError, ValueError, urllib.error.URLError):
         return False
+    entries = listed.get("models") if isinstance(listed, dict) else None
+    if not isinstance(entries, list):
+        return False
+    names = {entry.get("name") for entry in entries if isinstance(entry, dict)}
     return model in names or (":" not in model and f"{model}:latest" in names)
+
+
+def model_still_available(settings: Settings) -> bool:
+    """Ask the provider now, for the health check. With Ollama, a model that was working but
+    is gone (Ollama stopped, or the model removed) is forgotten, so the next question asks again.
+    Groq and the scripted model have nothing to ask: they are as available as they were made."""
+    if settings.resolved_provider() != "ollama":
+        return True
+    key = (settings.ollama_base_url, settings.ollama_model)
+    available = _ollama_has_model(*key)
+    if not available:
+        with _ollama_lock:
+            _working_ollama.pop(key, None)
+    return available
 
 
 def warm_up_in_background(model: BaseChatModel) -> threading.Thread:
