@@ -11,7 +11,8 @@
   For testing the script itself, these environment variables can be set:
   DEV_SERVICES_STATE (folder for data, logs and the process record, default .local),
   DEV_SERVICES_PG_PORT, DEV_SERVICES_QDRANT_PORT (Qdrant also uses that port + 1 for
-  gRPC) and DEV_SERVICES_PG_CTL (path of the pg_ctl program).
+  gRPC), DEV_SERVICES_PG_CTL (path of the pg_ctl program), DEV_SERVICES_QDRANT_EXE (path of
+  the Qdrant program) and DEV_SERVICES_START_DELAY (seconds to wait before a program starts).
 #>
 param(
     [Parameter(Mandatory = $true, Position = 0)]
@@ -25,8 +26,9 @@ $Root = Split-Path -Parent $PSScriptRoot
 $Local = Join-Path $Root '.local'
 $PgBin = Join-Path $Local 'postgres\pgsql\bin'
 $QdrantExe = Join-Path $Local 'qdrant\qdrant.exe'
+if ($env:DEV_SERVICES_QDRANT_EXE) { $QdrantExe = $env:DEV_SERVICES_QDRANT_EXE }
 $State = $Local
-if ($env:DEV_SERVICES_STATE) { $State = $env:DEV_SERVICES_STATE }
+if ($env:DEV_SERVICES_STATE) { $State = [System.IO.Path]::GetFullPath($env:DEV_SERVICES_STATE) }
 $DataDir = Join-Path $State 'data'
 $PgData = Join-Path $DataDir 'postgres'
 $QdrantData = Join-Path $DataDir 'qdrant'
@@ -238,29 +240,44 @@ function New-DatabaseIfMissing {
 # that carries this script's output. A caller reading that pipe (a shell pipeline, captured
 # output) would then wait for as long as the program runs. A process made through WMI
 # inherits nothing, so the output goes to log files through cmd.exe instead.
-function Start-Detached([string]$Exe, [string]$Arguments, [hashtable]$Environment, [string]$OutLog, [string]$ErrLog) {
+function Start-Detached([string]$Exe, [string]$Arguments, [hashtable]$Environment, [string]$OutLog, [string]$ErrLog, [string]$Name, [int]$Seconds = 60) {
     $sets = ($Environment.GetEnumerator() | ForEach-Object { "set `"$($_.Key)=$($_.Value)`" && " }) -join ''
+    if ($env:DEV_SERVICES_START_DELAY) { $sets = "ping -n $([int]$env:DEV_SERVICES_START_DELAY + 1) 127.0.0.1 > nul && " + $sets } # for testing
     $inner = "$sets`"$Exe`" $Arguments > `"$OutLog`" 2> `"$ErrLog`""
     $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
         CommandLine      = "cmd.exe /d /s /c `"$inner`""
         CurrentDirectory = $State
     }
-    if ($created.ReturnValue -ne 0) { Stop-WithError "could not start $Exe (WMI error $($created.ReturnValue))" }
+    if ($created.ReturnValue -ne 0) { Stop-WithError "could not start $Name (WMI error $($created.ReturnValue))" }
     $shell = Get-Process -Id $created.ProcessId
     $null = $shell.Handle # keep the handle so the exit code can be read later
-    # cmd.exe waits for the program; the program itself is what has to be recorded and stopped.
-    $name = [System.IO.Path]::GetFileName($Exe)
-    $deadline = (Get-Date).AddSeconds(5)
-    do {
-        $child = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($shell.Id) AND Name='$name'" | Select-Object -First 1
+    $hint = "$ErrLog and $OutLog"
+    # cmd.exe waits for the program; the program itself is what has to be recorded and stopped,
+    # so keep looking for it for as long as cmd.exe runs. cmd.exe is never returned.
+    $file = [System.IO.Path]::GetFileName($Exe)
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $deadline) {
+        $child = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($shell.Id) AND Name='$file'" | Select-Object -First 1
         if ($null -ne $child) {
-            $program = Get-Process -Id $child.ProcessId
-            $null = $program.Handle
-            return $program
+            try {
+                $program = Get-Process -Id $child.ProcessId -ErrorAction Stop
+                $null = $program.Handle
+                return $program
+            }
+            catch { } # it ended between the two calls; handled below with the exit code
         }
+        if ($shell.HasExited) { break }
         Start-Sleep -Milliseconds 100
-    } while ((Get-Date) -lt $deadline -and -not $shell.HasExited)
-    return $shell # the program ended at once; its exit code is the one cmd.exe reports
+    }
+    if (-not $shell.HasExited) {
+        # Never found: end what was started, including any child, then say so.
+        Get-CimInstance Win32_Process -Filter "ParentProcessId=$($shell.Id)" | ForEach-Object {
+            Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+        }
+        Stop-Process -Id $shell.Id -Force -ErrorAction SilentlyContinue
+        Stop-WithError "$Name did not start within $Seconds seconds. See $hint"
+    }
+    Stop-WithError "$Name stopped right after starting (exit code $($shell.ExitCode)). See $hint"
 }
 
 function Start-Services {
@@ -285,7 +302,7 @@ function Start-Services {
     if ($null -eq $pg) {
         Initialize-Postgres
         $pgProc = Start-Detached (Join-Path $PgBin 'postgres.exe') "-D `"$PgData`" -p $PgPort -c listen_addresses=127.0.0.1" @{} `
-            (Join-Path $LogDir 'postgres.out.log') (Join-Path $LogDir 'postgres.log')
+            (Join-Path $LogDir 'postgres.out.log') (Join-Path $LogDir 'postgres.log') 'Postgres'
         Save-Recorded 'postgres' $pgProc
     }
     $qdProc = $qd
@@ -300,7 +317,7 @@ function Start-Services {
             QDRANT__STORAGE__STORAGE_PATH    = $QdrantFull
             QDRANT__STORAGE__SNAPSHOTS_PATH  = ($QdrantFull + '\snapshots')
             QDRANT__TELEMETRY_DISABLED       = 'true'
-        } (Join-Path $LogDir 'qdrant.log') (Join-Path $LogDir 'qdrant.err.log')
+        } (Join-Path $LogDir 'qdrant.log') (Join-Path $LogDir 'qdrant.err.log') 'Qdrant'
         Save-Recorded 'qdrant' $qdProc
     }
 
