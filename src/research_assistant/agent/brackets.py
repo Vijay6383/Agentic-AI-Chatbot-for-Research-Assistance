@@ -14,18 +14,41 @@ SQUARE_GROUP = rf"\[\s*(?P<square>{GROUP_BODY})\s*\](?!\()"
 # The form some models write instead: 【1】 or 【1†L5-L9】.
 WIDE_GROUP = rf"【\s*(?P<wide>{GROUP_BODY})\s*(?:†[^】]*)?】"
 
-_NAME_BEFORE = re.compile(r"[A-Za-z0-9_]+$")
+_NAME_BEFORE = re.compile(r"\w+\Z")
+_PREVIOUS_BRACKET = re.compile(r"\[[^\[\]]*\]\Z")
+_TOKEN_BEFORE = re.compile(r"\S+\Z")
+# Before a single letter, these show that it is the end of an ordinary word (doesn't, GPT-J, 25 °C).
+_NOT_A_NAME_START = "'\u2019\u02bc-\u2010\u2011\u2013\u2014\u00b0"
 _SPLIT = re.compile(r"\s*([,;\u2013-])\s*")
 
 
-def after_a_name_in_code(text: str, position: int) -> bool:
-    """Whether the bracket at ``position`` is an index, as in ``x[1]`` or ``my_list[1]``:
-    it follows a one-letter name or a name with an underscore directly."""
-    found = _NAME_BEFORE.search(text, 0, position)
+def is_index(text: str, position: int) -> bool:
+    """Whether the bracket at ``position`` is an index, as in ``x[1]``, ``my_list[1]`` or
+    ``x[1][2]``, and not a reference or a citation.
+
+    The name must stand directly before the bracket, with nothing in between (not even a
+    newline). It is a one-letter name that does not end a longer word, or a name with an
+    underscore that is not part of a DOI or a web address. A bracket directly after an index
+    is an index too.
+    """
+    before = text[:position]
+    if before.endswith("]"):
+        previous = _PREVIOUS_BRACKET.search(before)
+        return previous is not None and is_index(text, previous.start())
+    found = _NAME_BEFORE.search(before)
     if found is None:
         return False
     name = found.group()
-    return "_" in name or (len(name) == 1 and name.isalpha())
+    if "_" in name:
+        token = _TOKEN_BEFORE.search(before)
+        return token is not None and "/" not in token.group()
+    if len(name) == 1 and name.isalpha():
+        start = found.start()
+        if start == 0:
+            return True
+        previous_character = before[start - 1]
+        return not (previous_character.isalnum() or previous_character in _NOT_A_NAME_START)
+    return False
 
 
 @dataclass(frozen=True)

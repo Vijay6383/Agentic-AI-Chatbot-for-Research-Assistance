@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from research_assistant.agent.brackets import (
     SQUARE_GROUP,
     WIDE_GROUP,
-    after_a_name_in_code,
+    is_index,
     parse_group,
 )
 
@@ -43,7 +43,7 @@ def check_citations(text: str, valid: set[int]) -> CheckedAnswer:
         if group is None or max(group.numbers) > MAX_SOURCE_NUMBER:
             return match.group()
         if match["square"] and not match["space"]:
-            if after_a_name_in_code(match.string, match.end("space")):
+            if is_index(match.string, match.end("space")):
                 return match.group()
         kept: list[int] = []
         for number in group.numbers:

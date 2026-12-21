@@ -110,3 +110,29 @@ def test_adjacent_markers_all_count():
 def test_code_with_any_number_of_backticks_is_left_alone():
     text = "Run ``x[7]`` and ```y[8]``` and ````\nz[9] [8]\n```` then [1]."
     assert check_citations(text, {1}) == CheckedAnswer(text, [1])
+
+
+# ---- what counts as "an index after a name" ----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The baseline doesn't[1].",
+        "The score is the model's[1].",
+        "The score is the model\u2019s[1].",
+        "It is heated to 25 \u00b0C[1].",
+        "A schön[1] example.",
+        "Compared with GPT-J[1] here.",
+        "See 10.1007/978-3-319-10602-1_48[1] here.",
+        "A line ending in C\n[1] Smith, J. Vitamin C",
+        "See 10.1007/978-3-319-10602-1_48\n[1] Smith, J.",
+    ],
+)
+def test_a_bracket_after_ordinary_text_is_still_a_citation(text: str):
+    assert check_citations(text, {1}) == CheckedAnswer(text, [1])
+
+
+def test_a_bracket_after_an_index_that_was_left_alone_is_left_alone_too():
+    for text in ["x[1][2] holds both.", "my_list[1][2] too.", "x[i][1][2] too."]:
+        assert check_citations(text, {1, 2}) == CheckedAnswer(text, [])

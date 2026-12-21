@@ -1,3 +1,5 @@
+import pytest
+
 from uuid import uuid4
 
 from research_assistant.agent.prompts import SYSTEM_PROMPT, build_prompt, protect_references
@@ -55,3 +57,28 @@ def test_the_documents_own_reference_numbers_cannot_look_like_sources():
     assert "notes (ref. 1).pdf" in user
     assert "\u27e8" not in user and "\u27e9" not in user
     assert "\u27e8" not in SYSTEM_PROMPT and "(ref. 2)" in SYSTEM_PROMPT
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("The baseline doesn't[1].", "The baseline doesn't(ref. 1)."),
+        (
+            "the model's[1] and the model\u2019s[2]",
+            "the model's(ref. 1) and the model\u2019s(ref. 2)",
+        ),
+        ("heated to 25 \u00b0C[3]", "heated to 25 \u00b0C(ref. 3)"),
+        ("schön[1] and GPT-J[2]", "schön(ref. 1) and GPT-J(ref. 2)"),
+        (
+            "DOI 10.1007/978-3-319-10602-1_48\n[2] Smith",
+            "DOI 10.1007/978-3-319-10602-1_48\n(ref. 2) Smith",
+        ),
+        ("Vitamin C\n[3] Jones", "Vitamin C\n(ref. 3) Jones"),
+    ],
+)
+def test_a_bracket_after_ordinary_text_is_a_reference(text: str, expected: str):
+    assert protect_references(text) == expected
+
+
+def test_a_bracket_after_an_index_is_left_alone_too():
+    assert protect_references("x[1][2] and my_list[3][4]") == "x[1][2] and my_list[3][4]"

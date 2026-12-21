@@ -7,7 +7,7 @@ from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from research_assistant.agent.brackets import (
     SQUARE_GROUP,
     WIDE_GROUP,
-    after_a_name_in_code,
+    is_index,
     parse_group,
 )
 from research_assistant.search.service import SearchHit
@@ -42,7 +42,7 @@ def protect_references(text: str) -> str:
         group = parse_group(match["square"] or match["wide"])
         if group is None:
             return match.group()
-        if match["square"] and after_a_name_in_code(match.string, match.start()):
+        if match["square"] and is_index(match.string, match.start()):
             return match.group()
         return f"(ref. {group.text})"
 
