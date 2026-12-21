@@ -1,11 +1,12 @@
 import logging
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from qdrant_client import QdrantClient
 from sqlalchemy import text
 
 from research_assistant.agent.ask import no_model_message
+from research_assistant.api.database import DatabaseSetup, database_unreachable
 from research_assistant.api.deps import ChatModel, Qdrant
 from research_assistant.api.schemas import CheckOut, ReadyOut
 from research_assistant.config import get_settings
@@ -15,13 +16,16 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/health", tags=["health"])
 
 
-def _postgres() -> CheckOut:
+def _postgres(setup: DatabaseSetup) -> CheckOut:
     try:
+        setup.ensure()
         with session_scope() as session:
             session.execute(text("SELECT 1"))
     except Exception:
-        logger.warning("Health check: Postgres is not reachable", exc_info=True)
-        return CheckOut(ok=False, detail="Postgres is not reachable.")
+        logger.warning("Health check: the database is not ready", exc_info=True)
+        if database_unreachable():
+            return CheckOut(ok=False, detail="Postgres is not reachable.")
+        return CheckOut(ok=False, detail="The database could not be set up. See the log.")
     return CheckOut(ok=True)
 
 
@@ -35,11 +39,11 @@ def _qdrant(client: QdrantClient) -> CheckOut:
 
 
 @router.get("/ready", response_model=ReadyOut)
-def ready(client: Qdrant, llm: ChatModel) -> JSONResponse:
+def ready(request: Request, client: Qdrant, llm: ChatModel) -> JSONResponse:
     """Each dependency on its own. Ready means Postgres and Qdrant work; a missing model is
     reported but does not make the service unready, because uploads still work."""
     checks = {
-        "postgres": _postgres(),
+        "postgres": _postgres(request.app.state.database),
         "qdrant": _qdrant(client),
         "model": CheckOut(ok=True)
         if llm is not None

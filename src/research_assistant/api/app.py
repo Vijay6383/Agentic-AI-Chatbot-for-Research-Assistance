@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import uvicorn
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -15,12 +15,11 @@ from sqlalchemy.exc import OperationalError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from research_assistant.agent.llm import warm_up_in_background
+from research_assistant.api.database import DatabaseSetup, database_ready, database_unreachable
 from research_assistant.api.deps import get_index, get_llm, provide
 from research_assistant.api.routes import chats, documents, health
 from research_assistant.api.schemas import ErrorOut
 from research_assistant.config import get_settings
-from research_assistant.db.migrate import upgrade_database_locked
-from research_assistant.documents.service import fail_interrupted_documents
 from research_assistant.errors import UserFacingError
 
 logger = logging.getLogger(__name__)
@@ -32,13 +31,13 @@ PORT = 8000
 
 def _start(app: FastAPI) -> None:
     try:
-        upgrade_database_locked()
-        interrupted = fail_interrupted_documents()
-        if interrupted:
-            logger.warning("%d documents were interrupted by the last stop; marked failed", interrupted)
-    except Exception as error:  # a database that is down must not stop the API from starting
+        app.state.database.ensure()
+    except Exception as error:
+        if not database_unreachable():  # a migration that really fails stops the start
+            logger.exception("Setting up the database failed")
+            raise
         logger.warning(
-            "The database is not available at start (%s); requests fail until it is back.",
+            "The database cannot be reached at start (%s). It is set up on first use.",
             type(error).__name__,
         )
     try:
@@ -67,6 +66,7 @@ def _error(message: str, status: int, headers: dict[str, str] | None = None) -> 
 
 def create_app() -> FastAPI:
     app = FastAPI(title="Research Assistant", lifespan=_lifespan)
+    app.state.database = DatabaseSetup()
 
     @app.exception_handler(UserFacingError)
     async def user_facing(_: Request, error: UserFacingError) -> JSONResponse:
@@ -100,8 +100,9 @@ def create_app() -> FastAPI:
         logger.error("Unexpected error", exc_info=error)
         return _error("Something went wrong on our side. Try again in a moment.", 500)
 
-    app.include_router(documents.router)
-    app.include_router(chats.router)
+    needs_database = [Depends(database_ready)]
+    app.include_router(documents.router, dependencies=needs_database)
+    app.include_router(chats.router, dependencies=needs_database)
     app.include_router(health.router)
     return app
 

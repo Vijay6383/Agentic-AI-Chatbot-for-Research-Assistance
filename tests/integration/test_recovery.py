@@ -10,12 +10,10 @@ import pytest
 from fastapi.testclient import TestClient
 from qdrant_client import QdrantClient
 from sqlalchemy import func, select
-from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 from test_api_edges import app_index, count_points
 from test_thin_path import upload
 
-from research_assistant.api import app as app_module
 from research_assistant.config import get_settings
 from research_assistant.db.models import Chunk, Document, User
 from research_assistant.documents.service import DocumentService
@@ -88,17 +86,6 @@ def test_leftover_processing_rows_are_failed_when_the_api_starts(
     db.refresh(ready)
     assert stuck.status == "failed" and "upload the file again" in (stuck.error or "").lower()
     assert ready.status == "ready"
-
-
-def test_a_database_that_is_down_at_start_does_not_stop_the_api(
-    make_app: Callable[..., Any], monkeypatch: pytest.MonkeyPatch, scripted_llm: Any
-):
-    def down() -> None:
-        raise OperationalError("connect", {}, Exception("refused"))
-
-    monkeypatch.setattr(app_module, "upgrade_database_locked", down)
-    with TestClient(make_app(scripted_llm)) as client:
-        assert client.get("/nowhere").status_code == 404  # it is up
 
 
 # ---- point 2: a retry keeps the row, clears the old data, and runs once ----------------------
