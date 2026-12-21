@@ -137,6 +137,19 @@ def test_two_retries_of_the_same_failed_file_at_once_process_it_once(
     assert failed.status == "failed"
     monkeypatch.setattr(ChunkIndex, "add", real_add)
 
+    # Make both calls read the row as "failed" before either claims it.
+    both_read = threading.Barrier(2, timeout=10)
+    real_find = DocumentService._find_existing
+    waited: set[int] = set()
+
+    def find_then_wait(self: DocumentService, *args: Any) -> Document | None:
+        found = real_find(self, *args)
+        if found is not None and threading.get_ident() not in waited:
+            waited.add(threading.get_ident())
+            both_read.wait()
+        return found
+
+    monkeypatch.setattr(DocumentService, "_find_existing", find_then_wait)
     runs: list[int] = []
     real_process = DocumentService._process
 

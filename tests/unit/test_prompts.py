@@ -1,6 +1,6 @@
-import pytest
-
 from uuid import uuid4
+
+import pytest
 
 from research_assistant.agent.prompts import SYSTEM_PROMPT, build_prompt, protect_references
 from research_assistant.search.service import SearchHit, StageRanks

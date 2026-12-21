@@ -66,3 +66,33 @@ def test_ensure_does_not_retry_errors_that_are_not_5xx(qdrant, embedder, quick_r
     with pytest.raises(UnexpectedResponse):
         ChunkIndex(client, embedder, "retry3").ensure()  # type: ignore[arg-type]
     assert client.calls == 1
+
+
+class PayloadIndexNotReady:
+    """The real client, except that the first ``failures`` payload index calls fail."""
+
+    def __init__(self, real: QdrantClient, failures: int) -> None:
+        self._real = real
+        self._failures = failures
+        self.calls = 0
+
+    def create_payload_index(self, *args: Any, **kwargs: Any) -> Any:
+        self.calls += 1
+        if self.calls <= self._failures:
+            raise UnexpectedResponse(503, "Unavailable", b"not ready", Headers())
+        return self._real.create_payload_index(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
+def test_creating_a_payload_index_is_tried_again_too(qdrant, embedder, quick_retries):
+    client = PayloadIndexNotReady(qdrant, failures=2)
+    index = ChunkIndex(client, embedder, "retry4")  # type: ignore[arg-type]
+    index.ensure()
+    assert client.calls == 2 + 3  # two failures, then three indexes made
+    assert set(qdrant.get_collection(index.collection).payload_schema) == {
+        "user_id",
+        "document_id",
+        "keyword_text",
+    }
