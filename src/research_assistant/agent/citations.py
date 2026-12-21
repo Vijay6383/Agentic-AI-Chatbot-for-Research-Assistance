@@ -3,15 +3,23 @@
 import re
 from dataclasses import dataclass
 
-# One or more numbers in square brackets: [1], [1, 2], [1;2]. The gpt-oss models sometimes
-# write 【1】 or 【1†L5-L9】 instead; those are accepted too and become [1].
-_NUMBERS = r"\d{1,6}(?:\s*[,;]\s*\d{1,6})*"
-_MARKER = re.compile(
-    rf"(?P<space>[ \t]*)"
-    rf"(?:\[\s*(?P<plain>{_NUMBERS})\s*\]|【\s*(?P<wide>{_NUMBERS})\s*(?:†[^】]*)?】)"
+from research_assistant.agent.brackets import (
+    SQUARE_GROUP,
+    WIDE_GROUP,
+    after_a_name_in_code,
+    parse_group,
 )
-# Fenced code blocks (also one that is never closed) and inline code. Text inside is not touched.
-_CODE = re.compile(r"```.*?(?:```|\Z)|`[^`\n]*`", re.DOTALL)
+
+# The largest source number that can be a citation; a bigger number is something else.
+MAX_SOURCE_NUMBER = 99
+_MARKER = re.compile(rf"(?P<space>[ \t]*)(?:{SQUARE_GROUP}|{WIDE_GROUP})")
+# Fenced code (three or more backticks, also never closed) and inline code with any number of
+# backticks: the closing run must be as long as the opening one. Text inside is not touched.
+_CODE = re.compile(
+    r"(?P<fence>`{3,}).*?(?:(?P=fence)(?!`)|\Z)"
+    r"|(?P<tick>`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)(?P=tick)(?!`)",
+    re.DOTALL,
+)
 
 
 @dataclass(frozen=True)
@@ -23,15 +31,22 @@ class CheckedAnswer:
 def check_citations(text: str, valid: set[int]) -> CheckedAnswer:
     """Keep the source numbers in ``valid`` and remove the others.
 
-    ``[1, 2]`` becomes ``[1][2]``; a marker with no valid number is removed with the space in
-    front of it. Code spans and code blocks are left exactly as they are.
+    ``[1, 2]`` becomes ``[1][2]`` and ``[1-3]`` becomes ``[1][2][3]``; a marker with no valid
+    number is removed with the space in front of it. Left exactly as they are: code, a group
+    with 0 or a number above 99 (``[0, 1]``, ``[2017]``), the text of a Markdown link and an
+    index after a short or underscored name (``x[1]``, ``my_list[1]``).
     """
     used: list[int] = []
 
     def fix(match: re.Match[str]) -> str:
-        numbers = re.findall(r"\d+", match["plain"] or match["wide"])
+        group = parse_group(match["square"] or match["wide"])
+        if group is None or max(group.numbers) > MAX_SOURCE_NUMBER:
+            return match.group()
+        if match["square"] and not match["space"]:
+            if after_a_name_in_code(match.string, match.end("space")):
+                return match.group()
         kept: list[int] = []
-        for number in map(int, numbers):
+        for number in group.numbers:
             if number in valid and number not in kept:
                 kept.append(number)
         if not kept:

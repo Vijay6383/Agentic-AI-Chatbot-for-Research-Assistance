@@ -1,7 +1,8 @@
 """The Qdrant index of chunks: search by meaning (vectors) and by keyword (BM25)."""
 
 import logging
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from typing import Any
 from uuid import UUID, uuid5
@@ -19,6 +20,23 @@ logger = logging.getLogger(__name__)
 _CHUNK_NAMESPACE = UUID("6f0e3c1a-52d4-4b7e-9a31-8c2d5e7f1b64")
 _BATCH_SIZE = 64
 _KEYWORD_VECTOR = "keyword_text"
+# A collection that another program just created may not be ready yet, and Qdrant answers 5xx
+# ("0 of 0 read operations failed"). Setting up the index tries again for this long.
+RETRY_SECONDS = 5.0
+RETRY_PAUSE = 0.2
+
+
+def _retry_while_not_ready[T](call: Callable[[], T]) -> T:
+    """Call again after a short pause while Qdrant answers with a 5xx; after ``RETRY_SECONDS``
+    the last error is raised. Any other error is raised at once."""
+    deadline = time.monotonic() + RETRY_SECONDS
+    while True:
+        try:
+            return call()
+        except UnexpectedResponse as error:
+            if (error.status_code or 0) < 500 or time.monotonic() >= deadline:
+                raise
+            time.sleep(RETRY_PAUSE)
 
 
 def chunk_id(document_id: UUID, chunker: str, ordinal: int) -> UUID:
@@ -95,7 +113,7 @@ class ChunkIndex:
         """
         if not self._client.collection_exists(self.collection):
             self._create_collection()
-        info = self._client.get_collection(self.collection)
+        info = _retry_while_not_ready(lambda: self._client.get_collection(self.collection))
         self._check_vectors(info.config.params.vectors)
         for field, wanted in self._payload_indexes().items():
             existing = info.payload_schema.get(field)
@@ -126,7 +144,11 @@ class ChunkIndex:
         self, field: str, schema: models.KeywordIndexParams | models.TextIndexParams
     ) -> None:
         try:
-            self._client.create_payload_index(self.collection, field, field_schema=schema)
+            _retry_while_not_ready(
+                lambda: self._client.create_payload_index(
+                    self.collection, field, field_schema=schema
+                )
+            )
         except UnexpectedResponse as error:
             if error.status_code != 409:
                 raise

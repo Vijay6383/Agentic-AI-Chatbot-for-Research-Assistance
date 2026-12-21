@@ -1,3 +1,5 @@
+import pytest
+
 from research_assistant.agent.citations import CheckedAnswer, check_citations
 
 
@@ -53,3 +55,58 @@ def test_a_removed_marker_keeps_the_line_break_before_it():
     assert (
         check_citations("First line.\n[9] Second line.", {1}).text == "First line.\n Second line."
     )
+
+
+# ---- text that only looks like a citation ----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The value lies in [0, 1].",
+        "Pixel values are in [0, 255].",
+        "x[1] is the second item and x[0] the first.",
+        "my_list[1] holds the count.",
+        "Vaswani et al. [2017] say so.",
+        "See [7](https://a.example/x) for more.",
+        "Use ``a[7] `b` [8]`` here.",
+        "A range [1-100] is not a citation.",
+        "Backwards [3-1] is not either.",
+    ],
+)
+def test_text_that_is_not_a_citation_is_left_exactly_as_it_is(text: str):
+    assert check_citations(text, {1, 2, 3}) == CheckedAnswer(text, [])
+
+
+def test_the_other_citations_in_a_sentence_still_work_next_to_left_alone_text():
+    text = "Vaswani et al. [2017] say so [1], and x[1] is an item."
+    assert check_citations(text, {1}) == CheckedAnswer(text, [1])
+
+
+@pytest.mark.parametrize("dash", ["-", "\u2013"])
+def test_ranges_become_separate_markers_keeping_valid_numbers_only(dash: str):
+    assert check_citations(f"Rates vary [1{dash}3].", {1, 2, 3}) == CheckedAnswer(
+        "Rates vary [1][2][3].", [1, 2, 3]
+    )
+    assert check_citations(f"Partly [2{dash}4].", {1, 2, 3}) == CheckedAnswer(
+        "Partly [2][3].", [2, 3]
+    )
+    assert check_citations(f"Bogus [7{dash}9].", {1}) == CheckedAnswer("Bogus.", [])
+
+
+@pytest.mark.parametrize(
+    "text", ["It used[1] here.", "A rate of 0.1[1] here.", "Both (see)[1] here."]
+)
+def test_a_marker_without_a_space_after_a_normal_word_digit_or_bracket_still_counts(text: str):
+    assert check_citations(text, {1}).used == [1]
+
+
+def test_adjacent_markers_all_count():
+    assert check_citations("Yes[1][2] and no[9].", {1, 2}) == CheckedAnswer(
+        "Yes[1][2] and no.", [1, 2]
+    )
+
+
+def test_code_with_any_number_of_backticks_is_left_alone():
+    text = "Run ``x[7]`` and ```y[8]``` and ````\nz[9] [8]\n```` then [1]."
+    assert check_citations(text, {1}) == CheckedAnswer(text, [1])

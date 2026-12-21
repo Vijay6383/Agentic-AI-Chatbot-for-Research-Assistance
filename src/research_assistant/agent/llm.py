@@ -1,5 +1,6 @@
 """The chat language model: Groq or a local Ollama, plus a scripted stand-in for tests."""
 
+import hashlib
 import json
 import logging
 import threading
@@ -73,6 +74,10 @@ class ScriptedLLM(BaseChatModel):
 
 _working_ollama: dict[tuple[str, str], BaseChatModel] = {}
 _ollama_lock = threading.Lock()
+# One Groq client per model and key. The key itself is not stored as a dictionary key (or shown
+# anywhere); only a hash of it is.
+_groq_models: dict[tuple[str, str], BaseChatModel] = {}
+_groq_lock = threading.Lock()
 
 
 def make_llm(settings: Settings) -> BaseChatModel | None:
@@ -92,15 +97,20 @@ def make_llm(settings: Settings) -> BaseChatModel | None:
 def _make_groq(settings: Settings) -> BaseChatModel | None:
     if settings.groq_api_key is None:
         return None
-    options: dict[str, Any] = {}
-    if "gpt-oss" in settings.groq_model:  # other models may refuse the setting
-        options["reasoning_effort"] = "low"
-    return ChatGroq(
-        model=settings.groq_model,
-        api_key=settings.groq_api_key,
-        timeout=GROQ_TIMEOUT_SECONDS,
-        **options,
-    )
+    key = settings.groq_api_key.get_secret_value()
+    cache_key = (settings.groq_model, hashlib.sha256(key.encode()).hexdigest())
+    with _groq_lock:
+        if cache_key not in _groq_models:
+            options: dict[str, Any] = {}
+            if "gpt-oss" in settings.groq_model:  # other models may refuse the setting
+                options["reasoning_effort"] = "low"
+            _groq_models[cache_key] = ChatGroq(
+                model=settings.groq_model,
+                api_key=settings.groq_api_key,
+                timeout=GROQ_TIMEOUT_SECONDS,
+                **options,
+            )
+        return _groq_models[cache_key]
 
 
 def _make_ollama(settings: Settings) -> BaseChatModel | None:

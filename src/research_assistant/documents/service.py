@@ -8,11 +8,12 @@ import hashlib
 import logging
 import posixpath
 import unicodedata
+from collections.abc import Callable
 from uuid import UUID, uuid4
 
 import pypdfium2
 from qdrant_client.http.exceptions import ResponseHandlingException
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -41,7 +42,33 @@ _MEDIA_TYPES = {
 # The class below has a method called "list", so inside it the name no longer means the type.
 Chunks = list[ChunkData]
 Documents = list[Document]
-_NOT_FOUND = UserFacingError("Document not found.", status=404)
+INTERRUPTED_MESSAGE = (
+    "Processing was interrupted when the app stopped. Upload the file again to try again."
+)
+OLD_DATA_MESSAGE = (
+    "The old search data of this file could not be removed, so it was not processed again. "
+    "Make sure Qdrant is running and upload the file again."
+)
+
+
+def _not_found() -> UserFacingError:
+    # A new exception each time: a shared one would keep every traceback (and its frames) alive.
+    return UserFacingError("Document not found.", status=404)
+
+
+def fail_interrupted_documents() -> int:
+    """Mark documents that were being processed when the app stopped as failed.
+
+    Safe only while processing runs inside the one API process, as it does today, so any
+    "processing" row at start is a leftover. Task 8 replaces this with job recovery.
+    """
+    with session_scope() as session:
+        result = session.execute(
+            update(Document)
+            .where(Document.status == DocumentStatus.PROCESSING)
+            .values(status=DocumentStatus.FAILED, progress=0, error=INTERRUPTED_MESSAGE)
+        )
+        return int(result.rowcount or 0)  # type: ignore[attr-defined]
 
 
 def display_name(raw: str) -> str:
@@ -100,9 +127,9 @@ class DocumentService:
                 "Word files can't be read yet. Save the file as a PDF or as text and upload that."
             )
         digest = hashlib.sha256(data).hexdigest()
-        document, is_new = self._register(user_id, filename, file_type, digest, len(data))
+        document, is_new, retry = self._register(user_id, filename, file_type, digest, len(data))
         if is_new:
-            self._process(document, data)
+            self._process(document, data, clear_first=retry)
             return self.get(user_id, document.id)
         return document
 
@@ -115,23 +142,30 @@ class DocumentService:
         with session_scope() as session:
             document = session.get(Document, document_id)
             if document is None or document.user_id != user_id:
-                raise _NOT_FOUND
+                raise _not_found()
             return document
 
     def _register(
         self, user_id: UUID, filename: str, file_type: str, digest: str, size: int
-    ) -> tuple[Document, bool]:
-        """Add the row for a new file, or find the one that already holds this content.
+    ) -> tuple[Document, bool, bool]:
+        """The row for this file, whether this call must process it, and whether that is a retry.
 
-        A document that failed is replaced, so uploading the file again tries again.
+        A new file gets a new row. A file that failed before keeps its row and its ID: this
+        call takes it back to "processing" in one statement, so of two retries at once only
+        one gets to process it.
         """
         with session_scope() as session:
             existing = self._find_existing(session, user_id, digest)
             if existing is not None and existing.status != DocumentStatus.FAILED:
-                return existing, False
+                return existing, False, False
             if existing is not None:
-                session.delete(existing)
-                session.flush()
+                claimed = session.execute(
+                    update(Document)
+                    .where(Document.id == existing.id, Document.status == DocumentStatus.FAILED)
+                    .values(status=DocumentStatus.PROCESSING, progress=0, error=None)
+                ).rowcount  # type: ignore[attr-defined]
+                session.refresh(existing)
+                return existing, bool(claimed), bool(claimed)
             owned = session.scalar(
                 select(func.count()).select_from(Document).where(Document.user_id == user_id)
             )
@@ -162,16 +196,18 @@ class DocumentService:
                 winner = self._find_existing(session, user_id, digest)
                 if winner is None:
                     raise
-                return winner, False
-            return document, True
+                return winner, False, False
+            return document, True, False
 
     def _find_existing(self, session: Session, user_id: UUID, digest: str) -> Document | None:
         query = select(Document).where(Document.user_id == user_id, Document.content_hash == digest)
         return session.scalars(query).first()
 
-    def _process(self, document: Document, data: bytes) -> None:
+    def _process(self, document: Document, data: bytes, *, clear_first: bool = False) -> None:
         """Read, chunk, embed and index. No database transaction is open while this is slow."""
         try:
+            if clear_first:
+                self._clear_old_data(document.id)
             path = self._store.save(document.id, data)
             parsed = read_plain(path, title=document.filename)
             chunks = chunk_fixed(parsed, self._embedder.count_tokens)
@@ -226,21 +262,46 @@ class DocumentService:
             document.error = None
             document.status = DocumentStatus.READY
 
-    def _undo(self, document_id: UUID, error: Exception) -> None:
-        """Remove everything a failed run wrote, and mark the document failed."""
-        message = _failure_message(error)
+    def _clear_old_data(self, document_id: UUID) -> None:
+        """Before a retry: remove the vectors, chunks and file of the failed run. All must work."""
         try:
             self._index.remove_document(document_id)
+            self._delete_chunks(document_id)
+            self._store.delete(document_id)
         except Exception:
-            logger.exception("Could not remove the vectors of failed document %s", document_id)
-        self._store.delete(document_id)
+            logger.exception("Could not remove the old data of document %s", document_id)
+            raise UserFacingError(OLD_DATA_MESSAGE) from None
+
+    def _delete_chunks(self, document_id: UUID) -> None:
         with session_scope() as session:
             session.execute(delete(Chunk).where(Chunk.document_id == document_id))
+
+    def _mark_failed(self, document_id: UUID, message: str) -> None:
+        with session_scope() as session:
             document = session.get(Document, document_id)
             if document is not None:
                 document.status = DocumentStatus.FAILED
                 document.progress = 0
                 document.error = message
+
+    def _undo(self, document_id: UUID, error: Exception) -> None:
+        """Remove what a failed run wrote and mark the document failed.
+
+        Every step is tried on its own, so one that fails (Qdrant down, a locked file) does not
+        keep the row from being marked. What cannot be removed is logged.
+        """
+        steps: list[tuple[str, Callable[[], object]]] = [
+            ("remove the vectors", lambda: self._index.remove_document(document_id)),
+            ("delete the stored file", lambda: self._store.delete(document_id)),
+            ("delete the chunks", lambda: self._delete_chunks(document_id)),
+            ("mark the document failed", lambda: self._mark_failed(document_id, message)),
+        ]
+        message = _failure_message(error)
+        for name, step in steps:
+            try:
+                step()
+            except Exception:
+                logger.exception("Could not %s of failed document %s", name, document_id)
 
 
 def _failure_message(error: Exception) -> str:

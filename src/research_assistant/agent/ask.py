@@ -12,17 +12,29 @@ from langchain_core.language_models import BaseChatModel
 
 from research_assistant.agent.citations import check_citations
 from research_assistant.agent.prompts import NOT_COVERED, build_prompt
+from research_assistant.config import Settings, get_settings
 from research_assistant.db.models import AnswerLabel
 from research_assistant.errors import UserFacingError
 from research_assistant.search.service import SearchHit, SearchService
 
 logger = logging.getLogger(__name__)
 
-NO_MODEL_MESSAGE = (
-    "No language model is set up, so questions can't be answered yet. Either put a "
-    "GROQ_API_KEY in the .env file, or install Ollama, run `ollama pull qwen3:8b` and keep "
-    "Ollama running. Then ask again."
-)
+
+def no_model_message(settings: Settings) -> str:
+    """What to do when no model works, naming only what ``LLM_PROVIDER`` allows."""
+    intro = "No language model is set up, so questions can't be answered yet. "
+    groq = "Put a GROQ_API_KEY in the .env file and restart the app."
+    ollama = (
+        f"Start Ollama and run `ollama pull {settings.ollama_model}` "
+        f"(Ollama must answer at {settings.ollama_base_url}); no restart is needed."
+    )
+    if settings.llm_provider == "groq":
+        return intro + "LLM_PROVIDER is 'groq'. " + groq
+    if settings.llm_provider == "ollama":
+        return intro + "LLM_PROVIDER is 'ollama'. " + ollama
+    return intro + f"Either: {groq} Or: {ollama}"
+
+
 TIMEOUT_MESSAGE = (
     "The language model took too long to answer. It may still be loading; "
     "wait a minute and ask again."
@@ -53,7 +65,7 @@ def answer_question(
     llm: BaseChatModel | None,
 ) -> Answer:
     if llm is None:
-        raise UserFacingError(NO_MODEL_MESSAGE, status=503)
+        raise UserFacingError(no_model_message(get_settings()), status=503)
     started = time.perf_counter()
     result = search.search(user_id, question, document_ids=document_ids, mode="meaning")
     timings = dict(result.timings_ms)

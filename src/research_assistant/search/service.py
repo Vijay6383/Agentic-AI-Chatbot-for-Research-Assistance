@@ -11,6 +11,7 @@ from research_assistant.db.models import Chunk, Document, DocumentStatus
 from research_assistant.db.session import session_scope
 from research_assistant.search.index import ChunkIndex
 
+OVERFETCH = 3
 SearchMode = Literal["keyword", "meaning", "hybrid", "hybrid_rerank"]
 
 
@@ -67,9 +68,11 @@ class SearchService:
         if mode != "meaning":
             raise NotImplementedError(f"Search mode {mode!r} is not available yet")
         started = time.perf_counter()
-        ids = self._index.meaning(user_id, query, limit, document_ids)
+        # Ask for more than needed: vectors that Postgres does not confirm are dropped below,
+        # and must not take the place of real results.
+        ids = self._index.meaning(user_id, query, limit * OVERFETCH, document_ids)
         searched = time.perf_counter()
-        hits = self._load(user_id, ids)
+        hits = self._load(user_id, ids)[:limit]
         loaded = time.perf_counter()
         return SearchResult(
             hits=hits,

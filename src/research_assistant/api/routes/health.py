@@ -5,9 +5,10 @@ from fastapi.responses import JSONResponse
 from qdrant_client import QdrantClient
 from sqlalchemy import text
 
-from research_assistant.agent.ask import NO_MODEL_MESSAGE
+from research_assistant.agent.ask import no_model_message
 from research_assistant.api.deps import ChatModel, Qdrant
 from research_assistant.api.schemas import CheckOut, ReadyOut
+from research_assistant.config import get_settings
 from research_assistant.db.session import session_scope
 
 logger = logging.getLogger(__name__)
@@ -42,7 +43,7 @@ def ready(client: Qdrant, llm: ChatModel) -> JSONResponse:
         "qdrant": _qdrant(client),
         "model": CheckOut(ok=True)
         if llm is not None
-        else CheckOut(ok=False, detail=NO_MODEL_MESSAGE),
+        else CheckOut(ok=False, detail=no_model_message(get_settings())),
     }
     result = ReadyOut(
         ready=checks["postgres"].ok and checks["qdrant"].ok,

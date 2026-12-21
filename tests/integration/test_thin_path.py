@@ -192,7 +192,7 @@ def test_the_model_reads_the_documents_own_numbers_changed_but_the_excerpt_keeps
     upload(client, "refs.txt", text.encode())
     body = ask(client, "What dropout rate was used?")
     prompt = str(scripted_llm.calls[0][1].content)
-    assert "(Srivastava et al. ⟨2⟩)" in prompt and "[2]" not in prompt
+    assert "(Srivastava et al. (ref. 2))" in prompt and "[2]" not in prompt
     assert body["citations"][0]["excerpt"] == text
 
 

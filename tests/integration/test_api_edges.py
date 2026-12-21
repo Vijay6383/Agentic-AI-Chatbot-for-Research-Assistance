@@ -235,7 +235,7 @@ def test_a_processing_failure_leaves_no_chunks_or_vectors_and_a_retry_works(
 
     monkeypatch.setattr(ChunkIndex, "add", real_add)
     again = upload(client, "paper.pdf", two_page_pdf_bytes)  # the same file tries again
-    assert again["status"] == "ready" and again["id"] != doc["id"]
+    assert again["status"] == "ready" and again["id"] == doc["id"]  # the same row
     assert db.scalar(select(func.count()).select_from(Document)) == 1
 
 

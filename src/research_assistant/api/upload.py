@@ -22,12 +22,11 @@ class _Collector:
 
     def __init__(self, max_bytes: int, max_mb: int) -> None:
         self._max_bytes = max_bytes
-        self.too_big = UserFacingError(f"This file is larger than the {max_mb} MB limit.", 413)
+        self._max_mb = max_mb
         self._field = bytearray()
         self._value = bytearray()
         self._headers: dict[str, str] = {}
         self._in_file = False
-        self._received = 0
         self.filename: str | None = None
         self.data = bytearray()
 
@@ -59,14 +58,15 @@ class _Collector:
             self._in_file = True
             self.filename = filename.decode("utf-8", errors="replace")
 
+    def too_big(self) -> UserFacingError:
+        """A new exception each time, so none is kept alive with its traceback."""
+        return UserFacingError(f"This file is larger than the {self._max_mb} MB limit.", 413)
+
     def _part_data(self, data: bytes, start: int, end: int) -> None:
-        self._received += end - start
-        if self._received > self._max_bytes + _OVERHEAD_BYTES:
-            raise self.too_big
         if self._in_file:
             self.data.extend(data[start:end])
             if len(self.data) > self._max_bytes:
-                raise self.too_big
+                raise self.too_big()
 
 
 async def read_upload(
@@ -83,7 +83,7 @@ async def read_upload(
     max_bytes = max_mb * _MEGABYTE
     collector = _Collector(max_bytes, max_mb)
     if declared_length is not None and declared_length > max_bytes + _OVERHEAD_BYTES:
-        raise collector.too_big
+        raise collector.too_big()
     mime, options = parse_options_header(content_type)
     if mime != b"multipart/form-data" or b"boundary" not in options:
         raise UserFacingError(
@@ -92,7 +92,12 @@ async def read_upload(
         )
     parser = MultipartParser(options[b"boundary"], collector.callbacks())
     try:
+        received = 0
         async for piece in body:
+            # Every byte counts, the form's own parts and anything after its end too.
+            received += len(piece)
+            if received > max_bytes + _OVERHEAD_BYTES:
+                raise collector.too_big()
             parser.write(piece)
         parser.finalize()
     except MultipartParseError:

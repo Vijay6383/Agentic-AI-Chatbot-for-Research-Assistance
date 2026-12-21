@@ -20,6 +20,7 @@ from research_assistant.api.routes import chats, documents, health
 from research_assistant.api.schemas import ErrorOut
 from research_assistant.config import get_settings
 from research_assistant.db.migrate import upgrade_database_locked
+from research_assistant.documents.service import fail_interrupted_documents
 from research_assistant.errors import UserFacingError
 
 logger = logging.getLogger(__name__)
@@ -30,7 +31,16 @@ PORT = 8000
 
 
 def _start(app: FastAPI) -> None:
-    upgrade_database_locked()
+    try:
+        upgrade_database_locked()
+        interrupted = fail_interrupted_documents()
+        if interrupted:
+            logger.warning("%d documents were interrupted by the last stop; marked failed", interrupted)
+    except Exception as error:  # a database that is down must not stop the API from starting
+        logger.warning(
+            "The database is not available at start (%s); requests fail until it is back.",
+            type(error).__name__,
+        )
     try:
         provide(app, get_index)
     except Exception as error:  # Qdrant down: the index is set up when it is used

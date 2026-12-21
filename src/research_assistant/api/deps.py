@@ -20,6 +20,7 @@ from research_assistant.documents.service import DocumentService
 from research_assistant.documents.storage import FileStore
 from research_assistant.search.embedder import Embedder
 from research_assistant.search.index import ChunkIndex
+from research_assistant.search.qdrant import make_qdrant_client
 from research_assistant.search.service import SearchService
 
 logger = logging.getLogger(__name__)
@@ -29,7 +30,7 @@ LOCAL_USER_EMAIL = "local@localhost"
 
 @lru_cache
 def get_qdrant() -> QdrantClient:
-    return QdrantClient(url=get_settings().qdrant_url, timeout=10, check_compatibility=False)
+    return make_qdrant_client(get_settings().qdrant_url)
 
 
 @lru_cache

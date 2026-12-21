@@ -229,7 +229,9 @@ def delete_test_qdrant_objects(client: QdrantClient) -> None:
 def qdrant() -> Iterator[QdrantClient]:
     """A client for Qdrant. Skip (or fail in CI) when it is not running."""
     url = _SERVICE_VARIABLES.get("QDRANT_URL") or Settings().qdrant_url
-    client = QdrantClient(url=url, timeout=10, check_compatibility=False)
+    from research_assistant.search.qdrant import make_qdrant_client
+
+    client = make_qdrant_client(url)
     try:
         client.get_collections()
     except (ResponseHandlingException, OSError) as error:

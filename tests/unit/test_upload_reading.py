@@ -82,3 +82,27 @@ def test_a_body_that_is_not_a_form_is_refused():
 def test_a_cut_off_form_is_refused_in_plain_words():
     with pytest.raises(UserFacingError):
         read(Body(form("a.txt", b"hello")[:-40]), CONTENT_TYPE, max_mb=1)
+
+
+def empty_part(number: int) -> bytes:
+    return (
+        f'--{BOUNDARY}\r\nContent-Disposition: form-data; name="f{number}"\r\n\r\n\r\n'
+    ).encode()
+
+
+@pytest.mark.parametrize("declared", [None, 1000])  # no Content-Length, or one that is too small
+def test_bytes_after_the_final_boundary_are_counted(declared: int | None):
+    body = Body(form("a.txt", b"hi") + b"y" * 60 * 1024 * 1024)
+    with pytest.raises(UserFacingError) as error:
+        read(body, CONTENT_TYPE, max_mb=1, declared_length=declared)
+    assert error.value.status == 413
+    assert body.taken <= (1024 * 1024 + 64 * 1024) // PIECE + 3
+
+
+@pytest.mark.parametrize("declared", [None, 1000])
+def test_endless_empty_parts_are_cut_off_at_the_limit(declared: int | None):
+    body = Body(b"".join(empty_part(n) for n in range(150_000)))  # about 20 MB
+    with pytest.raises(UserFacingError) as error:
+        read(body, CONTENT_TYPE, max_mb=1, declared_length=declared)
+    assert error.value.status == 413
+    assert body.taken <= (1024 * 1024 + 64 * 1024) // PIECE + 3

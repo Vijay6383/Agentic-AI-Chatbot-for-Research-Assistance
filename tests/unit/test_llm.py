@@ -9,6 +9,7 @@ from langchain_groq import ChatGroq
 from langchain_ollama import ChatOllama
 
 from research_assistant.agent import llm as llm_module
+from research_assistant.agent.ask import no_model_message
 from research_assistant.agent.llm import DEFAULT_SCRIPTED_ANSWER, ScriptedLLM, make_llm
 from research_assistant.config import Settings
 
@@ -16,6 +17,7 @@ from research_assistant.config import Settings
 @pytest.fixture(autouse=True)
 def _forget_working_models() -> None:
     llm_module._working_ollama.clear()
+    llm_module._groq_models.clear()
 
 
 class FakeOllama:
@@ -135,3 +137,28 @@ def test_warming_up_asks_the_model_once_and_survives_a_failure():
     llm_module.warm_up_in_background(quiet).join(timeout=5)
     assert len(quiet.calls) == 1
     llm_module.warm_up_in_background(ScriptedLLM([RuntimeError("down")])).join(timeout=5)
+
+
+def test_one_groq_client_is_kept_per_model_and_key_and_the_key_is_never_shown():
+    settings = Settings(llm_provider="groq", groq_api_key="k-secret-1")  # type: ignore[arg-type]
+    first = make_llm(settings)
+    assert make_llm(settings) is first
+    other_key = Settings(llm_provider="groq", groq_api_key="k-secret-2")  # type: ignore[arg-type]
+    assert make_llm(other_key) is not first
+    other_model = Settings(
+        llm_provider="groq",
+        groq_api_key="k-secret-1",
+        groq_model="llama-3.3-70b-versatile",  # type: ignore[arg-type]
+    )
+    assert make_llm(other_model) is not first
+    assert "k-secret" not in repr(llm_module._groq_models)
+
+
+def test_the_no_model_message_names_only_what_the_settings_allow():
+    auto = no_model_message(Settings(llm_provider="auto", ollama_model="qwen3:8b"))
+    assert "GROQ_API_KEY" in auto and "ollama pull qwen3:8b" in auto and "restart" in auto
+    groq = no_model_message(Settings(llm_provider="groq"))
+    assert "GROQ_API_KEY" in groq and "restart" in groq and "Ollama" not in groq
+    ollama = no_model_message(Settings(llm_provider="ollama", ollama_model="mistral:7b"))
+    assert "ollama pull mistral:7b" in ollama and "GROQ_API_KEY" not in ollama
+    assert "qwen3" not in ollama

@@ -4,6 +4,12 @@ import re
 
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 
+from research_assistant.agent.brackets import (
+    SQUARE_GROUP,
+    WIDE_GROUP,
+    after_a_name_in_code,
+    parse_group,
+)
 from research_assistant.search.service import SearchHit
 
 SYSTEM_PROMPT = """\
@@ -16,23 +22,31 @@ Rules:
 - Use only the sources. Do not add facts from memory.
 - After each statement that comes from a source, cite it with its number in square brackets, \
 for example [1]. Cite only numbers that appear in the list of sources.
-- Numbers inside a source that are written like ⟨2⟩ are the document's own references. They are \
-not sources: never cite them and never copy them into your answer. If the source lists the \
-reference, name the work instead.
+- Text like (ref. 2) inside a source is the document's own reference to its bibliography. It is \
+not one of the numbered sources: never cite it as [2]. If the source lists the reference, name \
+the work; otherwise leave the reference out.
 - If the sources do not answer the question, say so plainly and cite nothing.
 - Be concise."""
 
 NOT_COVERED = "Your documents don't cover this question."
 
-# A number in brackets, alone or in a group: [2], [1, 3], [4-6]. Written in the text
-# the model reads, it could be taken for a citation of that source.
-_BRACKETED_NUMBERS = re.compile(r"\[(\s*\d+(?:\s*[,;\u2013-]\s*\d+)*\s*)\]")
+_REFERENCE = re.compile(f"{SQUARE_GROUP}|{WIDE_GROUP}")
 
 
 def protect_references(text: str) -> str:
-    """Write the document's own bracketed numbers as ⟨2⟩, and 【2】 as ⟨2⟩, for the model only."""
-    text = _BRACKETED_NUMBERS.sub(r"⟨\1⟩", text)
-    return text.replace("【", "⟨").replace("】", "⟩")
+    """Write the document's own bracketed numbers as (ref. 2), (ref. 1, 3) or (ref. 4-6), for
+    the model only. Left as they are: groups with 0 or above 999, years, indexes such as
+    ``x[1]`` and the text of Markdown links."""
+
+    def rewrite(match: re.Match[str]) -> str:
+        group = parse_group(match["square"] or match["wide"])
+        if group is None:
+            return match.group()
+        if match["square"] and after_a_name_in_code(match.string, match.start()):
+            return match.group()
+        return f"(ref. {group.text})"
+
+    return _REFERENCE.sub(rewrite, text)
 
 
 def source_label(hit: SearchHit) -> str:
