@@ -420,3 +420,13 @@ def test_overlap_is_also_bounded_in_characters() -> None:
     for before, after in zip(chunks, chunks[1:], strict=False):
         shared = set(before.display_text.split()) & set(after.display_text.split())
         assert sum(len(word) for word in shared) <= 50 * MAX_CHARACTERS_PER_TOKEN
+
+
+def test_a_text_file_that_mentions_the_pdf_header_is_read_as_text(tmp_path: Path):
+    path = tmp_path / "notes.txt"
+    path.write_text("A PDF file starts with %PDF- and a version.\n\nSecond paragraph.")
+    parsed = read_plain(path, "notes")
+    assert [block.text for block in parsed.blocks] == [
+        "A PDF file starts with %PDF- and a version.",
+        "Second paragraph.",
+    ]

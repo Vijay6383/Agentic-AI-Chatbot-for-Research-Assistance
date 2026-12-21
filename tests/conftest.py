@@ -21,6 +21,11 @@ from sqlalchemy.orm import Session
 from research_assistant.config import Settings, get_settings
 
 if TYPE_CHECKING:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from langchain_core.language_models import BaseChatModel
+
+    from research_assistant.agent.llm import ScriptedLLM
     from research_assistant.db.models import User
     from research_assistant.search.embedder import Embedder
     from research_assistant.search.index import ChunkIndex
@@ -271,3 +276,131 @@ def alice() -> UUID:
 @pytest.fixture
 def bob() -> UUID:
     return uuid4()
+
+
+# ---- the web API --------------------------------------------------------------------------
+
+# Page 1 is short; page 2 is longer, with the dropout sentence about 130 tokens in. With the
+# fixed chunker that makes the second chunk start on page 2, and it holds the sentence.
+_PAGE_ONE = [
+    "Notes on training a small image classifier",
+    "This report describes how a small classifier for photographs of garden birds was trained.",
+    "The photographs were collected by volunteers over three summers in several parks.",
+    "Each photograph was labelled by two people, and disagreements were settled by a third.",
+    "The classifier has four convolutional layers followed by two dense layers.",
+    "Training used a single consumer graphics card and finished in under two hours.",
+    "The sections below list the settings that were used and the results that were measured.",
+    "Readers who only want the numbers can skip to the last table of the report.",
+    "The volunteers also recorded the weather, which is not used by the classifier.",
+    "Most photographs show a bird in the open, but some show a bird half hidden in leaves.",
+    "Photographs that no two people could label with confidence were left out of the set.",
+    "In the end the set held a little over eleven thousand photographs of forty species.",
+    "The set was split into training, validation and test parts, by park and not by photograph.",
+    "Splitting by park keeps nearly identical photographs of one bird out of different parts.",
+    "The test part was kept sealed until the very last step of the work described here.",
+    "All numbers in this report come from that single use of the test part.",
+]
+_PAGE_TWO = [
+    "Training settings and results",
+    "The images were resized to one hundred and twenty eight pixels on the shorter side.",
+    "The batch size was thirty two, and the learning rate started at one thousandth.",
+    "The learning rate was halved whenever the validation loss did not improve for two epochs.",
+    "The photographs were flipped left to right at random, and their brightness varied a little.",
+    "No other changes were made to the photographs, because bird poses are already varied.",
+    "The weights of every layer started from small random values drawn from a normal distribution.",
+    "The optimiser kept a running average of the gradients, with the usual decay of nine tenths.",
+    "Each epoch took about two minutes, and the whole run took fifty epochs at most.",
+    "We used a dropout rate of 0.1 during training to reduce overfitting in the dense layers.",
+    "Early stopping ended the run after the validation loss stayed flat for six epochs.",
+    "The final model reached an accuracy of ninety one percent on the held out photographs.",
+    "Most mistakes were between two kinds of sparrow that look alike from a distance.",
+    "Blurred photographs and photographs taken at dusk were also misjudged more often.",
+    "A second run with a different random seed gave an accuracy within one percent of the first.",
+    "The model file is small enough to run on a laptop without a graphics card.",
+    "Averaging the predictions of three runs raised the accuracy by about one percentage point.",
+    "The volunteers suggested adding photographs of young birds, which look different.",
+    "Future work includes collecting more photographs from the winter months.",
+    "The code and the labels are kept in the same archive as this report.",
+    "The authors thank the volunteers who walked the parks and took the photographs.",
+    "Several volunteers asked whether the model could name a bird from its song instead.",
+    "That is a different problem, and it would need recordings rather than photographs.",
+    "A small number of recordings exist, but they were not part of the work reported here.",
+]
+
+
+@pytest.fixture
+def two_page_pdf_bytes() -> bytes:
+    from pdf_builder import build_pdf
+
+    return build_pdf([_PAGE_ONE, _PAGE_TWO], font_size=10)
+
+
+@pytest.fixture
+def files_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Where the API keeps uploaded files in a test."""
+    folder = tmp_path / "files"
+    monkeypatch.setenv("FILES_DIR", str(folder))
+    get_settings.cache_clear()
+    return folder
+
+
+@pytest.fixture
+def scripted_llm() -> "ScriptedLLM":
+    from research_assistant.agent.llm import ScriptedLLM
+
+    return ScriptedLLM(["The dropout rate was 0.1 [1]."])
+
+
+@pytest.fixture
+def make_app(
+    db: Session,
+    files_dir: Path,
+    qdrant: QdrantClient,
+    embedder: "Embedder",
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator["Callable[[BaseChatModel | None], FastAPI]"]:
+    """Build the API on the test database and test Qdrant collections, with the given model."""
+    from research_assistant.api.app import create_app
+    from research_assistant.api.deps import get_embedder, get_index, get_llm, get_qdrant
+    from research_assistant.search.index import ChunkIndex
+
+    monkeypatch.setenv("LLM_PROVIDER", "scripted")  # no warm-up call, no look at Ollama
+    get_settings.cache_clear()
+    delete_test_qdrant_objects(qdrant)
+    index = ChunkIndex(qdrant, embedder, get_settings().chunker)
+    index.ensure()
+
+    def make(llm: "BaseChatModel | None") -> "FastAPI":
+        app = create_app()
+        app.dependency_overrides.update(
+            {
+                get_qdrant: lambda: qdrant,
+                get_embedder: lambda: embedder,
+                get_index: lambda: index,
+                get_llm: lambda: llm,
+            }
+        )
+        return app
+
+    yield make
+    delete_test_qdrant_objects(qdrant)
+
+
+@pytest.fixture
+def client(
+    make_app: "Callable[[BaseChatModel | None], FastAPI]", scripted_llm: "ScriptedLLM"
+) -> Iterator["TestClient"]:
+    from fastapi.testclient import TestClient
+
+    with TestClient(make_app(scripted_llm), raise_server_exceptions=False) as test_client:
+        yield test_client
+
+
+@pytest.fixture
+def client_without_llm(
+    make_app: "Callable[[BaseChatModel | None], FastAPI]",
+) -> Iterator["TestClient"]:
+    from fastapi.testclient import TestClient
+
+    with TestClient(make_app(None), raise_server_exceptions=False) as test_client:
+        yield test_client

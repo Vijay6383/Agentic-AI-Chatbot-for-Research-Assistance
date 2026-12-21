@@ -1,0 +1,120 @@
+"""Search over one user's documents. The index finds chunk IDs; Postgres supplies the text."""
+
+import time
+from dataclasses import dataclass
+from typing import Literal
+from uuid import UUID
+
+from sqlalchemy import select
+
+from research_assistant.db.models import Chunk, Document, DocumentStatus
+from research_assistant.db.session import session_scope
+from research_assistant.search.index import ChunkIndex
+
+SearchMode = Literal["keyword", "meaning", "hybrid", "hybrid_rerank"]
+
+
+@dataclass(frozen=True)
+class StageRanks:
+    """Where the chunk stood after each stage (1 is best); None when the stage did not run."""
+
+    meaning: int | None
+    keyword: int | None
+    fused: int | None
+    final: int
+
+
+@dataclass(frozen=True)
+class SearchHit:
+    chunk_id: UUID
+    document_id: UUID
+    filename: str
+    text: str
+    kind: str
+    page_start: int | None
+    page_end: int | None
+    section: str | None
+    label: str | None
+    table_index: int | None
+    ranks: StageRanks
+    score: float | None
+
+
+@dataclass(frozen=True)
+class SearchResult:
+    hits: list[SearchHit]
+    timings_ms: dict[str, int]
+
+
+class SearchService:
+    def __init__(self, index: ChunkIndex) -> None:
+        self._index = index
+
+    def search(
+        self,
+        user_id: UUID,
+        query: str,
+        *,
+        document_ids: list[UUID] | None = None,
+        mode: SearchMode = "hybrid_rerank",
+        limit: int = 6,
+    ) -> SearchResult:
+        """The best chunks for ``query``, best first, from this user's ready documents only.
+
+        Only ``mode="meaning"`` exists so far (Task 11 adds the others). Text always comes
+        from Postgres; an ID the index returns that Postgres does not confirm is dropped.
+        """
+        if mode != "meaning":
+            raise NotImplementedError(f"Search mode {mode!r} is not available yet")
+        started = time.perf_counter()
+        ids = self._index.meaning(user_id, query, limit, document_ids)
+        searched = time.perf_counter()
+        hits = self._load(user_id, ids)
+        loaded = time.perf_counter()
+        return SearchResult(
+            hits=hits,
+            timings_ms={
+                "meaning": round((searched - started) * 1000),
+                "load": round((loaded - searched) * 1000),
+            },
+        )
+
+    def _load(self, user_id: UUID, ids: list[UUID]) -> list[SearchHit]:
+        if not ids:
+            return []
+        query = (
+            select(Chunk, Document.filename)
+            .join(Document, Document.id == Chunk.document_id)
+            .where(
+                Chunk.id.in_(ids),
+                Chunk.user_id == user_id,
+                Document.user_id == user_id,
+                Document.status == DocumentStatus.READY,
+            )
+        )
+        with session_scope() as session:
+            found = {chunk.id: (chunk, filename) for chunk, filename in session.execute(query)}
+        hits: list[SearchHit] = []
+        for position, chunk_id in enumerate(ids, start=1):  # the order of the index
+            if chunk_id not in found:
+                continue
+            chunk, filename = found[chunk_id]
+            hits.append(
+                SearchHit(
+                    chunk_id=chunk.id,
+                    document_id=chunk.document_id,
+                    filename=filename,
+                    text=chunk.display_text,
+                    kind=chunk.kind,
+                    page_start=chunk.page_start,
+                    page_end=chunk.page_end,
+                    section=chunk.section,
+                    label=chunk.label,
+                    table_index=chunk.table_index,
+                    ranks=StageRanks(
+                        meaning=position, keyword=None, fused=None, final=len(hits) + 1
+                    ),
+                    score=None,
+                )
+            )
+        return hits

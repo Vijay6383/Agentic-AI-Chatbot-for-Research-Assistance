@@ -27,6 +27,21 @@ _TRANSLATION = {ord(c): None for c in _HYPHEN_MARKERS} | {
 }
 
 
+_BYTE_ORDER_MARK = b"\xef\xbb\xbf"
+# How much of the start of a file is looked at to recognise a PDF.
+PDF_SNIFF_BYTES = 1024
+
+
+def looks_like_pdf(start: bytes) -> bool:
+    """Whether a file with these first bytes is a PDF: ``%PDF-`` at the very start, after an
+    optional byte order mark and white space. A text file that merely mentions ``%PDF-`` is not.
+    """
+    start = start[:PDF_SNIFF_BYTES]
+    if start.startswith(_BYTE_ORDER_MARK):
+        start = start[len(_BYTE_ORDER_MARK) :]
+    return start.lstrip().startswith(b"%PDF-")
+
+
 def clean_text(text: str) -> str:
     """Make text safe for Postgres text and JSONB columns.
 

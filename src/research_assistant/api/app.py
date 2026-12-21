@@ -1,0 +1,104 @@
+"""The web API."""
+
+import http
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+import uvicorn
+from fastapi import FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from qdrant_client.http.exceptions import ResponseHandlingException
+from sqlalchemy.exc import OperationalError
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from research_assistant.agent.llm import warm_up_in_background
+from research_assistant.api.deps import get_index, get_llm, provide
+from research_assistant.api.routes import chats, documents, health
+from research_assistant.api.schemas import ErrorOut
+from research_assistant.config import get_settings
+from research_assistant.db.migrate import upgrade_database_locked
+from research_assistant.errors import UserFacingError
+
+logger = logging.getLogger(__name__)
+
+# Until sign-in exists (Task 7) anyone who can reach the API is the one local user.
+HOST = "127.0.0.1"
+PORT = 8000
+
+
+def _start(app: FastAPI) -> None:
+    upgrade_database_locked()
+    try:
+        provide(app, get_index)
+    except Exception as error:  # Qdrant down: the index is set up when it is used
+        logger.warning(
+            "The search index is not available yet (%s). The API starts anyway and sets "
+            "the index up when Qdrant is reachable.",
+            type(error).__name__,
+        )
+    if get_settings().resolved_provider() == "ollama":
+        model = provide(app, get_llm)  # a local model needs a minute to load the first time
+        if model is not None:
+            warm_up_in_background(model)
+
+
+@asynccontextmanager
+async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
+    await run_in_threadpool(_start, app)
+    yield
+
+
+def _error(message: str, status: int, headers: dict[str, str] | None = None) -> JSONResponse:
+    return JSONResponse(ErrorOut(message=message).model_dump(), status, headers)
+
+
+def create_app() -> FastAPI:
+    app = FastAPI(title="Research Assistant", lifespan=_lifespan)
+
+    @app.exception_handler(UserFacingError)
+    async def user_facing(_: Request, error: UserFacingError) -> JSONResponse:
+        headers = None if error.retry_after is None else {"Retry-After": str(error.retry_after)}
+        return _error(error.message, error.status, headers)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(_: Request, error: RequestValidationError) -> JSONResponse:
+        problems = [
+            f"{'.'.join(str(part) for part in item['loc'][1:]) or item['loc'][0]}: {item['msg']}"
+            for item in error.errors()
+        ]
+        return _error("The request is not valid. " + "; ".join(problems) + ".", 422)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(_: Request, error: StarletteHTTPException) -> JSONResponse:
+        return _error(http.HTTPStatus(error.status_code).phrase + ".", error.status_code)
+
+    @app.exception_handler(ResponseHandlingException)
+    async def qdrant_down(_: Request, error: ResponseHandlingException) -> JSONResponse:
+        logger.error("Qdrant did not answer", exc_info=error)
+        return _error("The search index (Qdrant) is not reachable. Start it and try again.", 503)
+
+    @app.exception_handler(OperationalError)
+    async def database_down(_: Request, error: OperationalError) -> JSONResponse:
+        logger.error("The database did not answer", exc_info=error)
+        return _error("The database is not reachable. Start Postgres and try again.", 503)
+
+    @app.exception_handler(Exception)
+    async def unexpected(_: Request, error: Exception) -> JSONResponse:
+        logger.error("Unexpected error", exc_info=error)
+        return _error("Something went wrong on our side. Try again in a moment.", 500)
+
+    app.include_router(documents.router)
+    app.include_router(chats.router)
+    app.include_router(health.router)
+    return app
+
+
+def main() -> None:
+    uvicorn.run(create_app(), host=HOST, port=PORT)
+
+
+if __name__ == "__main__":
+    main()

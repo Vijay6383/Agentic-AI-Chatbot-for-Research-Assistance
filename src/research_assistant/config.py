@@ -5,7 +5,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal, Self
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -40,7 +40,8 @@ class Settings(BaseSettings):
 
     embed_model: str = "BAAI/bge-small-en-v1.5"
     rerank_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
-    chunker: Literal["structural-v1", "fixed-v1"] = "structural-v1"
+    # "fixed-v1" until the structural chunker exists (Task 10), which changes this back.
+    chunker: Literal["structural-v1", "fixed-v1"] = "fixed-v1"
     sandbox_socket: Path | None = None
 
     max_file_mb: int = 50
@@ -50,6 +51,14 @@ class Settings(BaseSettings):
 
     demo_accounts: bool = True
     app_env: Literal["local", "test"] = "local"
+
+    @field_validator("files_dir")
+    @classmethod
+    def _files_dir_from_project_root(cls, value: Path) -> Path:
+        """A relative folder means "inside the project", whatever the current folder is."""
+        value = value.expanduser()
+        root = project_root()
+        return value if value.is_absolute() or root is None else root / value
 
     @model_validator(mode="after")
     def _scripted_only_in_tests(self) -> Self:
@@ -64,17 +73,24 @@ class Settings(BaseSettings):
         return self.llm_provider
 
 
-def find_env_file(start: Path = Path(__file__)) -> Path | None:
-    """The ``.env`` of the project that contains ``start``, or None.
+def project_root(start: Path = Path(__file__)) -> Path | None:
+    """The nearest folder above ``start`` with a ``pyproject.toml``, or None.
 
-    The project root is the nearest folder above ``start`` with a ``pyproject.toml``.
-    An installed copy has no such folder around it, so it reads only real environment
-    variables.
+    An installed copy has no such folder around it.
     """
     for folder in start.resolve().parents:
         if (folder / "pyproject.toml").is_file():
-            return folder / ".env"
+            return folder
     return None
+
+
+def find_env_file(start: Path = Path(__file__)) -> Path | None:
+    """The ``.env`` of the project that contains ``start``, or None.
+
+    An installed copy has no project around it, so it reads only real environment variables.
+    """
+    root = project_root(start)
+    return None if root is None else root / ".env"
 
 
 @lru_cache

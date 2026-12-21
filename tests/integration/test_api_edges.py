@@ -1,0 +1,391 @@
+"""The API's failure paths: errors, other users, failed processing, races, services down."""
+
+import threading
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from qdrant_client import QdrantClient, models
+from qdrant_client.http.exceptions import ResponseHandlingException
+from sqlalchemy import func, select, text
+from sqlalchemy.orm import Session
+from test_thin_path import ask, upload
+
+from research_assistant.agent.llm import ScriptedLLM
+from research_assistant.api import deps
+from research_assistant.api.app import create_app
+from research_assistant.api.deps import current_user
+from research_assistant.config import get_settings
+from research_assistant.db.migrate import _MIGRATION_LOCK_KEY, upgrade_database_locked
+from research_assistant.db.models import Chunk, Document, User
+from research_assistant.db.session import get_engine
+from research_assistant.documents.service import DocumentService
+from research_assistant.documents.storage import FileStore
+from research_assistant.errors import UserFacingError
+from research_assistant.search.embedder import Embedder
+from research_assistant.search.index import ChunkIndex
+from research_assistant.search.service import SearchService
+
+
+def count_points(qdrant: QdrantClient, index: ChunkIndex, document_id: str) -> int:
+    only_this = models.Filter(
+        must=[models.FieldCondition(key="document_id", match=models.MatchValue(value=document_id))]
+    )
+    return qdrant.count(index.collection, count_filter=only_this, exact=True).count
+
+
+def app_index(client: TestClient) -> ChunkIndex:
+    """The index the API under test uses."""
+    app: FastAPI = client.app  # type: ignore[assignment]
+    index: ChunkIndex = app.dependency_overrides[deps.get_index]()
+    return index
+
+
+def only_message(response: httpx.Response) -> str:
+    body = response.json()
+    assert list(body) == ["message"] and isinstance(body["message"], str) and body["message"]
+    return str(body["message"])
+
+
+# ---- errors have one shape ------------------------------------------------------------------
+
+
+def test_every_kind_of_error_has_the_same_shape(client: TestClient, client_without_llm: TestClient):
+    chat_id = client.post("/chats").json()["id"]
+    responses = {
+        404: client.get(f"/documents/{uuid4()}"),
+        405: client.delete("/documents"),
+        "no such address": client.get("/nowhere"),
+        "bad id": client.get("/documents/not-a-uuid"),
+        "no question": client.post(f"/chats/{chat_id}/messages", json={}),
+        "blank question": client.post(f"/chats/{chat_id}/messages", json={"question": "  "}),
+        "no file": client.post("/documents", files={"other": ("x.txt", b"x")}),
+        "not a form": client.post("/documents", json={"a": 1}),
+        "unsupported": client.post("/documents", files={"file": ("a.bin", b"\x00\x01\x02")}),
+        "no model": client_without_llm.post(
+            f"/chats/{client_without_llm.post('/chats').json()['id']}/messages",
+            json={"question": "Hello?"},
+        ),
+    }
+    statuses = {key: response.status_code for key, response in responses.items()}
+    assert statuses == {
+        404: 404,
+        405: 405,
+        "no such address": 404,
+        "bad id": 422,
+        "no question": 422,
+        "blank question": 422,
+        "no file": 422,
+        "not a form": 415,
+        "unsupported": 400,
+        "no model": 503,
+    }
+    for response in responses.values():
+        only_message(response)
+    assert "question" in only_message(responses["no question"])  # names the field in plain words
+
+
+def test_an_unexpected_error_shows_one_generic_sentence_and_logs_the_rest(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    def explode(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("password=hunter2 in /srv/secret/path")
+
+    monkeypatch.setattr(DocumentService, "list", explode)
+    response = client.get("/documents")
+    assert response.status_code == 500
+    assert only_message(response) == "Something went wrong on our side. Try again in a moment."
+    assert "hunter2" not in response.text
+    assert "hunter2" in caplog.text
+
+
+# ---- other people's things ------------------------------------------------------------------
+
+
+def test_another_users_document_and_chat_give_404(
+    client: TestClient, make_user: Callable[..., User], two_page_pdf_bytes: bytes
+):
+    doc = upload(client, "paper.pdf", two_page_pdf_bytes)
+    chat_id = client.post("/chats").json()["id"]
+    ask(client, "What dropout rate was used?", chat_id)
+
+    other = make_user("other@example.com")
+    app: FastAPI = client.app  # type: ignore[assignment]
+    app.dependency_overrides[current_user] = lambda: other
+
+    assert client.get(f"/documents/{doc['id']}").status_code == 404
+    assert client.get("/documents").json() == []
+    assert only_message(client.get(f"/chats/{chat_id}")) == "Chat not found."
+    asked = client.post(f"/chats/{chat_id}/messages", json={"question": "What dropout?"})
+    assert asked.status_code == 404
+    # The other person's own questions never see the first person's documents.
+    own_chat = client.post("/chats").json()["id"]
+    assert ask(client, "What dropout rate was used?", own_chat)["citations"] == []
+    # An identical file is a separate document for them, not the first person's.
+    assert upload(client, "paper.pdf", two_page_pdf_bytes)["id"] != doc["id"]
+
+
+def test_the_index_may_return_ids_that_postgres_does_not_confirm(
+    client: TestClient,
+    db: Session,
+    make_user: Callable[..., User],
+):
+    """Vectors with no matching ready chunk for this user are dropped, never shown."""
+    user = make_user("owner@example.com")
+    intruder = make_user("intruder@example.com")
+    orphan_document = uuid4()
+    chunker = get_settings().chunker
+    from research_assistant.chunking.model import Chunk as ChunkData
+
+    chunk = ChunkData(
+        0, "text", "Dropout was 0.1.", "Dropout was 0.1.", 1, 1, None, None, None, None, 5
+    )
+    fixed = app_index(client)
+    fixed.add(user_id=user.id, document_id=orphan_document, title="ghost.txt", chunks=[chunk])
+    assert fixed.meaning(user.id, "dropout", 5, None)  # the index does hold it
+
+    search = SearchService(fixed)
+    assert search.search(user.id, "dropout", mode="meaning").hits == []  # no row in Postgres
+
+    # A real chunk of the owner, whose document is still processing, and a stranger's search.
+    document = Document(
+        user_id=user.id, filename="a.txt", content_hash="h", media_type="text/plain",
+        size_bytes=1, status="processing",
+    )  # fmt: skip
+    db.add(document)
+    db.flush()
+    from research_assistant.search.index import chunk_id
+
+    db.add(
+        Chunk(
+            id=chunk_id(document.id, chunker, 0), document_id=document.id, user_id=user.id,
+            chunker=chunker, ordinal=0, kind="text", display_text="Dropout was 0.1.",
+            search_text="Dropout was 0.1.", page_start=1, page_end=1, token_count=5,
+        )
+    )  # fmt: skip
+    db.commit()
+    fixed.add(user_id=user.id, document_id=document.id, title="a.txt", chunks=[chunk])
+    assert search.search(user.id, "dropout", mode="meaning").hits == []  # not ready yet
+    document.status = "ready"
+    db.commit()
+    hits = search.search(user.id, "dropout", mode="meaning").hits
+    assert [hit.text for hit in hits] == ["Dropout was 0.1."]
+    assert hits[0].ranks.meaning == 1 and hits[0].filename == "a.txt"
+    assert search.search(intruder.id, "dropout", mode="meaning").hits == []
+
+
+def test_search_modes_that_do_not_exist_yet_are_refused():
+    with pytest.raises(NotImplementedError):
+        SearchService(None).search(uuid4(), "q")  # type: ignore[arg-type]
+
+
+# ---- the model fails ------------------------------------------------------------------------
+
+
+def test_a_model_timeout_gives_a_plain_message_not_a_500(
+    client: TestClient, scripted_llm: ScriptedLLM, two_page_pdf_bytes: bytes
+):
+    upload(client, "paper.pdf", two_page_pdf_bytes)
+    scripted_llm.responses[:] = [httpx.ReadTimeout("timed out after 180 s")]
+    response = client.post(
+        f"/chats/{client.post('/chats').json()['id']}/messages", json={"question": "Dropout?"}
+    )
+    assert response.status_code == 504
+    assert "took too long" in only_message(response)
+    assert "180" not in response.text
+
+
+# ---- processing fails -----------------------------------------------------------------------
+
+
+def test_a_processing_failure_leaves_no_chunks_or_vectors_and_a_retry_works(
+    client: TestClient,
+    db: Session,
+    files_dir: Path,
+    qdrant: QdrantClient,
+    make_app: Callable[..., FastAPI],
+    two_page_pdf_bytes: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    real_add = ChunkIndex.add
+    written: list[str] = []
+
+    def add_then_fail(self: ChunkIndex, **kwargs: Any) -> None:
+        real_add(self, **kwargs)  # the vectors are in Qdrant when it fails
+        written.append(str(kwargs["document_id"]))
+        raise RuntimeError("Qdrant broke at /secret/place")
+
+    monkeypatch.setattr(ChunkIndex, "add", add_then_fail)
+    doc = upload(client, "paper.pdf", two_page_pdf_bytes)  # still returned, not a 500
+    assert doc["status"] == "failed"
+    assert doc["error"] == "This file could not be processed. Try uploading it again."
+    assert "secret" not in str(doc)
+    assert written == [doc["id"]]
+
+    index = app_index(client)
+    assert db.scalar(select(func.count()).select_from(Chunk)) == 0
+    assert count_points(qdrant, index, doc["id"]) == 0
+    assert [p for p in files_dir.rglob("*") if p.is_file()] == []
+    assert db.scalar(select(func.count()).select_from(Document)) == 1
+
+    monkeypatch.setattr(ChunkIndex, "add", real_add)
+    again = upload(client, "paper.pdf", two_page_pdf_bytes)  # the same file tries again
+    assert again["status"] == "ready" and again["id"] != doc["id"]
+    assert db.scalar(select(func.count()).select_from(Document)) == 1
+
+
+def test_a_file_with_no_text_fails_with_a_plain_message(client: TestClient):
+    from pdf_builder import build_pdf
+
+    doc = upload(client, "blank.pdf", build_pdf([[]]))
+    assert doc["status"] == "failed" and "No text could be found" in doc["error"]
+
+
+def test_a_damaged_pdf_fails_with_a_plain_message(client: TestClient):
+    doc = upload(client, "broken.pdf", b"%PDF-1.4\nthis is not a pdf at all")
+    assert doc["status"] == "failed" and "could not be read" in doc["error"]
+
+
+def test_two_identical_uploads_at_the_same_time_give_one_document(
+    client: TestClient,
+    db: Session,
+    make_user: Callable[..., User],
+    embedder: Embedder,
+    two_page_pdf_bytes: bytes,
+):
+    user = make_user()
+    settings = get_settings()
+    service = DocumentService(FileStore(settings.files_dir), app_index(client), embedder, settings)
+    results: list[Document] = []
+    both_looked = threading.Barrier(2, timeout=10)
+    real_find = DocumentService._find_existing
+    looked: set[int] = set()
+
+    def find_after_both_looked(self: DocumentService, *args: Any) -> Document | None:
+        found = real_find(self, *args)
+        if found is None and threading.get_ident() not in looked:
+            looked.add(threading.get_ident())
+            both_looked.wait()  # both requests saw nothing, so both try to insert
+        return found
+
+    def upload_it() -> None:
+        results.append(service.create(user.id, "paper.pdf", two_page_pdf_bytes))
+
+    DocumentService._find_existing = find_after_both_looked  # type: ignore[method-assign]
+    try:
+        threads = [threading.Thread(target=upload_it) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+    finally:
+        DocumentService._find_existing = real_find  # type: ignore[method-assign]
+    assert len(results) == 2 and results[0].id == results[1].id
+    assert db.scalar(select(func.count()).select_from(Document)) == 1
+    assert db.scalar(select(func.count()).select_from(Chunk)) > 0  # type: ignore[operator]
+
+
+# ---- services down ---------------------------------------------------------------------------
+
+
+class FlakyQdrant:
+    """The real Qdrant client, which can be switched off: then every call fails the way a
+    refused connection does."""
+
+    def __init__(self, real: QdrantClient) -> None:
+        self._real = real
+        self.down = True
+
+    def __getattr__(self, name: str) -> Any:
+        if self.down:
+            raise ResponseHandlingException(ConnectionError("connection refused"))
+        return getattr(self._real, name)
+
+
+def test_the_api_starts_while_qdrant_is_down_and_sets_up_the_index_when_it_is_back(
+    make_app: Callable[..., FastAPI],
+    qdrant: QdrantClient,
+    embedder: Embedder,
+    scripted_llm: ScriptedLLM,
+    monkeypatch: pytest.MonkeyPatch,
+    two_page_pdf_bytes: bytes,
+):
+    flaky = FlakyQdrant(qdrant)
+    real_get_qdrant, real_get_embedder = deps.get_qdrant, deps.get_embedder
+    deps.reset()
+    app = make_app(scripted_llm)
+    app.dependency_overrides.pop(deps.get_index)  # the real index wiring, on the flaky client
+    app.dependency_overrides[deps.get_qdrant] = lambda: flaky
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(deps, "get_qdrant", lambda: flaky)
+            patch.setattr(deps, "get_embedder", lambda: embedder)
+            with TestClient(app, raise_server_exceptions=False) as client:  # the start works
+                health = client.get("/health/ready")
+                assert health.status_code == 503
+                assert health.json()["ready"] is False
+                assert health.json()["checks"]["postgres"]["ok"] is True
+                assert health.json()["checks"]["qdrant"]["ok"] is False
+                assert "Qdrant" in health.json()["checks"]["qdrant"]["detail"]
+
+                chat_id = client.post("/chats").json()["id"]
+                asked = client.post(f"/chats/{chat_id}/messages", json={"question": "Dropout?"})
+                assert asked.status_code == 503 and "Qdrant" in only_message(asked)
+
+                flaky.down = False  # Qdrant is back
+                assert client.get("/health/ready").status_code == 200
+                doc = upload(client, "paper.pdf", two_page_pdf_bytes)
+                assert doc["status"] == "ready"
+                assert ask(client, "What dropout rate was used?")["citations"]
+    finally:
+        deps.reset()
+    assert (real_get_qdrant, real_get_embedder) == (deps.get_qdrant, deps.get_embedder)
+
+
+def test_programs_that_start_together_take_turns_migrating(db: Session):
+    holder = get_engine().connect().execution_options(isolation_level="AUTOCOMMIT")
+    holder.execute(text("SELECT pg_advisory_lock(:key)"), {"key": _MIGRATION_LOCK_KEY})
+    finished = threading.Event()
+
+    def start() -> None:
+        upgrade_database_locked()
+        finished.set()
+
+    thread = threading.Thread(target=start)
+    thread.start()
+    try:
+        assert not finished.wait(timeout=1.0)  # waiting for the lock
+    finally:
+        holder.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": _MIGRATION_LOCK_KEY})
+        holder.close()
+    assert finished.wait(timeout=30)
+    thread.join()
+
+
+def test_the_fixed_local_user_is_created_once(db: Session):
+    first = current_user()
+    second = current_user()
+    assert first.id == second.id
+    assert db.scalar(select(func.count()).select_from(User)) == 1
+
+
+def test_unknown_document_gives_404_with_a_message(client: TestClient):
+    response = client.get(f"/documents/{UUID(int=0)}")
+    assert response.status_code == 404 and only_message(response) == "Document not found."
+
+
+def test_user_facing_errors_may_ask_to_retry_later():
+    full = create_app()
+
+    @full.get("/busy")
+    def busy() -> None:
+        raise UserFacingError("Busy.", status=429, retry_after=7)
+
+    response = TestClient(full).get("/busy")
+    assert response.status_code == 429 and response.headers["Retry-After"] == "7"
+    assert response.json() == {"message": "Busy."}

@@ -7,7 +7,13 @@ from pathlib import Path
 import pypdfium2
 
 from research_assistant.errors import UserFacingError
-from research_assistant.parsing.model import Block, ParsedDocument, clean_text
+from research_assistant.parsing.model import (
+    PDF_SNIFF_BYTES,
+    Block,
+    ParsedDocument,
+    clean_text,
+    looks_like_pdf,
+)
 
 # PDFium is not thread-safe, and the API calls the readers from several threads.
 _PDFIUM_LOCK = threading.Lock()
@@ -16,8 +22,8 @@ _BLANK_LINE = re.compile(r"\n\s*\n")
 
 def read_plain(path: Path, title: str) -> ParsedDocument:
     with path.open("rb") as file:
-        start = file.read(1024)
-    if b"%PDF-" in start:
+        start = file.read(PDF_SNIFF_BYTES)
+    if looks_like_pdf(start):
         return _read_pdf(path, title)
     return _read_text(path, title)
 

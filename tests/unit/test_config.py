@@ -80,3 +80,20 @@ def test_qdrant_prefix_is_empty_unless_set(monkeypatch):
     # The test fixture always sets it, so remove it here.
     monkeypatch.delenv("QDRANT_PREFIX")
     assert Settings().qdrant_prefix == ""
+
+
+def test_chunker_is_fixed_until_the_structural_chunker_exists():
+    assert Settings().chunker == "fixed-v1"
+
+
+def test_a_relative_files_folder_is_inside_the_project_whatever_the_current_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.chdir(tmp_path)
+    root = config.project_root()
+    assert root is not None and (root / "pyproject.toml").is_file()
+    assert Settings().files_dir == root / "data" / "files"
+
+
+def test_an_absolute_files_folder_is_kept(tmp_path: Path):
+    assert Settings(files_dir=tmp_path).files_dir == tmp_path  # type: ignore[arg-type]

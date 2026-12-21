@@ -2116,6 +2116,7 @@ api = [
     { name = "langchain-groq" },
     { name = "langchain-ollama" },
     { name = "langgraph" },
+    { name = "python-multipart" },
     { name = "tavily-python" },
     { name = "uvicorn", extra = ["standard"] },
 ]
@@ -2140,6 +2141,7 @@ worker = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "httpx" },
     { name = "matplotlib" },
     { name = "mypy" },
     { name = "pytest" },
@@ -2164,6 +2166,7 @@ requires-dist = [
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },
     { name = "pydantic-settings", specifier = ">=2.6" },
     { name = "pypdfium2", specifier = ">=5.15.2" },
+    { name = "python-multipart", marker = "extra == 'api'", specifier = ">=0.0.20" },
     { name = "qdrant-client", specifier = ">=1.12" },
     { name = "sqlalchemy", specifier = ">=2.0" },
     { name = "streamlit", marker = "extra == 'ui'", specifier = ">=1.40" },
@@ -2176,6 +2179,7 @@ provides-extras = ["api", "worker", "ui", "bench"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "httpx", specifier = ">=0.27" },
     { name = "matplotlib", specifier = ">=3.11.2" },
     { name = "mypy", specifier = ">=1.13" },
     { name = "pytest", specifier = ">=8.3" },

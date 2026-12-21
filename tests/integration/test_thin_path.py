@@ -1,0 +1,253 @@
+"""Upload a file and ask about it through the API: the real database, index and embedder."""
+
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from research_assistant.agent.llm import ScriptedLLM
+from research_assistant.agent.prompts import NOT_COVERED
+from research_assistant.config import get_settings
+from research_assistant.db.models import Chunk, Document, Message
+
+
+def upload(client: TestClient, filename: str, data: bytes, expect: int = 200) -> dict[str, Any]:
+    response = client.post("/documents", files={"file": (filename, data)})
+    assert response.status_code == expect, response.text
+    body: dict[str, Any] = response.json()
+    return body
+
+
+def ask(
+    client: TestClient, question: str, chat_id: str | None = None, expect: int = 200, **extra: Any
+) -> dict[str, Any]:
+    if chat_id is None:
+        chat_id = client.post("/chats").json()["id"]
+    response = client.post(f"/chats/{chat_id}/messages", json={"question": question, **extra})
+    assert response.status_code == expect, response.text
+    body: dict[str, Any] = response.json()
+    return body
+
+
+def test_upload_then_ask_returns_cited_answer(
+    client: TestClient, scripted_llm: ScriptedLLM, two_page_pdf_bytes: bytes
+):
+    doc = upload(client, "paper.pdf", two_page_pdf_bytes)
+    assert doc["status"] == "ready" and doc["page_count"] == 2
+    body = ask(client, "What dropout rate was used?")
+    assert body["content"] == "The dropout rate was 0.1 [1]."
+    assert body["label"] == "documents"
+    assert (
+        body["citations"][0] | {"document_id": doc["id"], "page_start": 2} == body["citations"][0]
+    )
+    assert "dropout rate of 0.1" in body["citations"][0]["excerpt"]
+    assert body["citations"][0]["filename"] == "paper.pdf"
+    assert set(body["timings"]) >= {"meaning", "model", "total"}
+
+
+def test_the_answer_and_its_citations_are_saved_with_the_chat(
+    client: TestClient, two_page_pdf_bytes: bytes
+):
+    upload(client, "paper.pdf", two_page_pdf_bytes)
+    chat_id = client.post("/chats", json={"title": "Birds"}).json()["id"]
+    answer = ask(client, "What dropout rate was used?", chat_id)
+    chat = client.get(f"/chats/{chat_id}").json()
+    assert chat["title"] == "Birds"
+    assert [m["role"] for m in chat["messages"]] == ["user", "assistant"]
+    assert chat["messages"][0]["content"] == "What dropout rate was used?"
+    assert chat["messages"][1] == answer
+
+
+def test_only_the_sources_the_answer_uses_are_cited(
+    client: TestClient, scripted_llm: ScriptedLLM, two_page_pdf_bytes: bytes
+):
+    upload(client, "paper.pdf", two_page_pdf_bytes)
+    scripted_llm.responses[:] = ["Dropout was 0.1 [1], as another source says [99]."]
+    body = ask(client, "What dropout rate was used?")
+    assert body["content"] == "Dropout was 0.1 [1], as another source says."
+    assert [c["marker"] for c in body["citations"]] == [1]
+
+
+def test_stored_path_ignores_user_filename(
+    client: TestClient, files_dir: Path, two_page_pdf_bytes: bytes
+):
+    doc = upload(client, "../../evil.pdf", two_page_pdf_bytes)
+    stored = list(files_dir.rglob("*"))
+    assert [p.name for p in stored if p.is_file()] == [doc["id"]]
+    assert all(p.resolve().is_relative_to(files_dir) for p in stored)
+    assert doc["filename"] == "evil.pdf"
+
+
+def test_same_upload_returns_existing_document(
+    client: TestClient, db: Session, two_page_pdf_bytes: bytes
+):
+    first = upload(client, "paper.pdf", two_page_pdf_bytes)
+    second = upload(client, "renamed.pdf", two_page_pdf_bytes)
+    assert second["id"] == first["id"] and second["filename"] == "paper.pdf"
+    assert db.scalar(select(func.count()).select_from(Document)) == 1
+    assert len(client.get("/documents").json()) == 1
+
+
+def test_same_name_different_content_gets_a_distinct_name(client: TestClient):
+    names = [
+        upload(client, "report.txt", b"one")["filename"],
+        upload(client, "report.txt", b"two")["filename"],
+    ]
+    assert names == ["report.txt", "report (2).txt"]
+
+
+def test_limits_have_clear_messages(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("MAX_FILE_MB", "1")  # the default is 50; a smaller file keeps this quick
+    monkeypatch.setenv("MAX_DOCUMENTS", "2")
+    get_settings.cache_clear()
+    too_big = client.post("/documents", files={"file": ("big.txt", b"x" * (1024 * 1024 + 1))})
+    assert too_big.status_code == 413
+    assert too_big.json() == {"message": "This file is larger than the 1 MB limit."}
+    upload(client, "a.txt", b"first")
+    upload(client, "b.txt", b"second")
+    third = client.post("/documents", files={"file": ("c.txt", b"third")})
+    assert third.status_code == 409
+    assert third.json() == {
+        "message": "You have reached the limit of 2 documents. Delete one before adding another."
+    }
+    assert upload(client, "again.txt", b"first")["filename"] == "a.txt"  # not a new document
+
+
+def test_the_default_size_limit_is_fifty_megabytes():
+    assert get_settings().max_file_mb == 50 and get_settings().max_documents == 200
+
+
+def test_no_model_configured_explains_what_to_do(
+    client_without_llm: TestClient, two_page_pdf_bytes: bytes
+):
+    upload(client_without_llm, "paper.pdf", two_page_pdf_bytes)  # uploads work without a model
+    response = client_without_llm.post(
+        f"/chats/{client_without_llm.post('/chats').json()['id']}/messages",
+        json={"question": "What dropout rate was used?"},
+    )
+    assert response.status_code == 503
+    message = response.json()["message"]
+    assert "GROQ_API_KEY" in message and "Ollama" in message and "qwen3:8b" in message
+
+
+def test_health_ready_reports_each_dependency(client: TestClient, client_without_llm: TestClient):
+    ready = client.get("/health/ready")
+    assert ready.status_code == 200
+    assert ready.json() == {
+        "ready": True,
+        "checks": {
+            "postgres": {"ok": True, "detail": None},
+            "qdrant": {"ok": True, "detail": None},
+            "model": {"ok": True, "detail": None},
+        },
+    }
+    no_model = client_without_llm.get("/health/ready")
+    assert no_model.status_code == 200  # uploads still work, so the service is ready
+    assert no_model.json()["ready"] is True
+    assert no_model.json()["checks"]["model"]["ok"] is False
+    assert "GROQ_API_KEY" in no_model.json()["checks"]["model"]["detail"]
+
+
+def test_a_question_with_no_results_never_calls_the_model(
+    client: TestClient, scripted_llm: ScriptedLLM
+):
+    body = ask(client, "Anything about birds?")  # no documents at all
+    assert body["content"] == NOT_COVERED == "Your documents don't cover this question."
+    assert body["citations"] == [] and body["label"] == "not_found"
+    assert scripted_llm.calls == []
+
+
+def test_an_answer_that_cites_nothing_is_labelled_not_found(
+    client: TestClient, scripted_llm: ScriptedLLM, two_page_pdf_bytes: bytes
+):
+    upload(client, "paper.pdf", two_page_pdf_bytes)
+    scripted_llm.responses[:] = ["The sources do not say."]
+    body = ask(client, "What colour were the birds?")
+    assert body["label"] == "not_found" and body["citations"] == []
+
+
+def test_documents_that_are_not_ready_are_not_searched(
+    client: TestClient,
+    scripted_llm: ScriptedLLM,
+    db: Session,
+    two_page_pdf_bytes: bytes,
+):
+    doc = upload(client, "paper.pdf", two_page_pdf_bytes)
+    document = db.get(Document, UUID(doc["id"]))
+    assert document is not None
+    document.status = "failed"
+    db.commit()
+    assert ask(client, "What dropout rate was used?")["content"] == NOT_COVERED
+    assert scripted_llm.calls == []
+
+
+def test_the_model_reads_the_documents_own_numbers_changed_but_the_excerpt_keeps_them(
+    client: TestClient, scripted_llm: ScriptedLLM
+):
+    text = "Dropout regularisation (Srivastava et al. [2]) used a rate of 0.1 in our model."
+    upload(client, "refs.txt", text.encode())
+    body = ask(client, "What dropout rate was used?")
+    prompt = str(scripted_llm.calls[0][1].content)
+    assert "(Srivastava et al. ⟨2⟩)" in prompt and "[2]" not in prompt
+    assert body["citations"][0]["excerpt"] == text
+
+
+def test_a_text_file_that_mentions_the_pdf_header_is_stored_as_text(client: TestClient):
+    doc = upload(client, "pdf-notes.txt", b"Every PDF starts with %PDF- and a version number.")
+    assert doc["status"] == "ready" and doc["media_type"] == "text/plain"
+    assert doc["page_count"] is None
+
+
+def test_word_files_are_refused_for_now(client: TestClient):
+    import io
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("word/document.xml", "<w/>")
+    response = client.post("/documents", files={"file": ("a.docx", buffer.getvalue())})
+    assert response.status_code == 400
+    assert "Word files can't be read yet" in response.json()["message"]
+
+
+def test_a_zip_that_is_not_a_word_file_is_refused(client: TestClient):
+    import io
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("notes.txt", "hello")
+    response = client.post("/documents", files={"file": ("a.docx", buffer.getvalue())})
+    assert response.status_code == 400
+    assert "not supported" in response.json()["message"]
+
+
+def test_chunks_use_the_ids_the_index_returns(
+    client: TestClient, db: Session, two_page_pdf_bytes: bytes
+):
+    from research_assistant.search.index import chunk_id
+
+    doc = upload(client, "paper.pdf", two_page_pdf_bytes)
+    rows = db.scalars(select(Chunk).order_by(Chunk.ordinal)).all()
+    assert len(rows) >= 2
+    assert [row.id for row in rows] == [
+        chunk_id(UUID(doc["id"]), "fixed-v1", row.ordinal) for row in rows
+    ]
+    assert {row.chunker for row in rows} == {"fixed-v1"}
+
+
+def test_asking_in_a_chat_does_not_keep_the_question_when_the_model_fails(
+    client: TestClient, scripted_llm: ScriptedLLM, db: Session, two_page_pdf_bytes: bytes
+):
+    upload(client, "paper.pdf", two_page_pdf_bytes)
+    scripted_llm.responses[:] = [RuntimeError("secret internals")]
+    response = client.post(
+        f"/chats/{client.post('/chats').json()['id']}/messages", json={"question": "Dropout?"}
+    )
+    assert response.status_code == 502
+    assert "secret internals" not in response.text
+    assert db.scalar(select(func.count()).select_from(Message)) == 0

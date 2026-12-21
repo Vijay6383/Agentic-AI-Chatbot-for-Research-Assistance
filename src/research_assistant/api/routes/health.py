@@ -1,0 +1,51 @@
+import logging
+
+from fastapi import APIRouter
+from fastapi.responses import JSONResponse
+from qdrant_client import QdrantClient
+from sqlalchemy import text
+
+from research_assistant.agent.ask import NO_MODEL_MESSAGE
+from research_assistant.api.deps import ChatModel, Qdrant
+from research_assistant.api.schemas import CheckOut, ReadyOut
+from research_assistant.db.session import session_scope
+
+logger = logging.getLogger(__name__)
+router = APIRouter(prefix="/health", tags=["health"])
+
+
+def _postgres() -> CheckOut:
+    try:
+        with session_scope() as session:
+            session.execute(text("SELECT 1"))
+    except Exception:
+        logger.warning("Health check: Postgres is not reachable", exc_info=True)
+        return CheckOut(ok=False, detail="Postgres is not reachable.")
+    return CheckOut(ok=True)
+
+
+def _qdrant(client: QdrantClient) -> CheckOut:
+    try:
+        client.get_collections()
+    except Exception:
+        logger.warning("Health check: Qdrant is not reachable", exc_info=True)
+        return CheckOut(ok=False, detail="Qdrant is not reachable.")
+    return CheckOut(ok=True)
+
+
+@router.get("/ready", response_model=ReadyOut)
+def ready(client: Qdrant, llm: ChatModel) -> JSONResponse:
+    """Each dependency on its own. Ready means Postgres and Qdrant work; a missing model is
+    reported but does not make the service unready, because uploads still work."""
+    checks = {
+        "postgres": _postgres(),
+        "qdrant": _qdrant(client),
+        "model": CheckOut(ok=True)
+        if llm is not None
+        else CheckOut(ok=False, detail=NO_MODEL_MESSAGE),
+    }
+    result = ReadyOut(
+        ready=checks["postgres"].ok and checks["qdrant"].ok,
+        checks=checks,
+    )
+    return JSONResponse(result.model_dump(), status_code=200 if result.ready else 503)
