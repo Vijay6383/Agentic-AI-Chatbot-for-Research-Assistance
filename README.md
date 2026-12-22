@@ -112,7 +112,7 @@ the `API_URL` environment variable (default `http://127.0.0.1:8000`).
 ## Checks
 
 ```
-uv run ruff check . && uv run ruff format --check . && uv run mypy src ui
+uv run ruff check . && uv run ruff format --check . && uv run mypy src ui && uv run mypy --platform linux src ui
 uv run pytest tests/unit                  # no services needed
 uv run pytest tests/integration tests/security   # needs Postgres and Qdrant, and the models above
 uv run pytest tests/smoke --compose       # builds and starts everything with Docker

@@ -100,6 +100,14 @@ def test_the_type_check_covers_the_screen_too():
     assert "uv run mypy src ui" in TEXT
 
 
+def test_the_types_are_checked_for_linux_and_for_windows():
+    """mypy checks for the platform it runs on: the job runs on Linux, so Windows is named."""
+    runs = [step.get("run", "") for step in WORKFLOW["jobs"]["checks"]["steps"]]
+    assert WORKFLOW["jobs"]["checks"]["runs-on"] == "ubuntu-latest"
+    assert "uv run mypy src ui" in runs
+    assert "uv run mypy --platform win32 src ui" in runs
+
+
 def test_every_folder_of_tests_is_run_by_some_job():
     """A folder that no job runs is checked by nobody on GitHub."""
     tests_dir = Path(__file__).parents[1]

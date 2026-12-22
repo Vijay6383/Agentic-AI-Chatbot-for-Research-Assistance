@@ -119,7 +119,7 @@ def _environment(scratch: str, models_dir: Path) -> dict[str, str]:
 def _group_options() -> dict[str, Any]:
     """So that the child and everything it starts can be ended together."""
     if _WINDOWS:
-        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}  # type: ignore[attr-defined,unused-ignore]
     return {"start_new_session": True}
 
 
