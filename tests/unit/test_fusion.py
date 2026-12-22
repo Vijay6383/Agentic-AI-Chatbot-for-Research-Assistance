@@ -1,10 +1,11 @@
 """Reciprocal Rank Fusion, checked against numbers worked out by hand."""
 
+from fractions import Fraction
 from uuid import UUID
 
 import pytest
 
-from research_assistant.search.fusion import fuse
+from research_assistant.search.fusion import fuse, vote
 
 
 def ids(count: int) -> list[UUID]:
@@ -35,3 +36,25 @@ def test_fuse_breaks_ties_the_same_way_every_time():
 def test_fuse_of_nothing_is_nothing():
     assert fuse([]) == []
     assert fuse([[], []]) == []
+
+
+def test_each_search_has_one_vote_and_the_reranker_as_much_as_both():
+    # k = 10: 1/(10 + 1) + 1/(10 + 4) + 2/(10 + 2)
+    assert vote(1, 4, 2) == Fraction(1, 11) + Fraction(1, 14) + Fraction(2, 12)
+
+
+def test_a_list_that_does_not_hold_the_chunk_adds_nothing():
+    assert vote(None, 3, 1) == Fraction(1, 13) + Fraction(2, 11)
+    assert vote(3, None, 1) == vote(None, 3, 1)
+    assert vote(None, None, None) == 0
+
+
+def test_votes_that_are_equal_as_fractions_compare_as_equal():
+    """As floating point numbers 1/11 + 1/11 + 2/12 and 1/12 + 1/12 + 2/11 need not be."""
+    assert vote(1, 1, 2) == vote(2, 2, 1)
+
+
+def test_other_values_of_k_and_of_the_rerankers_votes_can_be_tried():
+    assert vote(1, 2, 3, k=60, reranker_votes=1) == (
+        Fraction(1, 61) + Fraction(1, 62) + Fraction(1, 63)
+    )

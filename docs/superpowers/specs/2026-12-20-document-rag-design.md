@@ -165,7 +165,7 @@ Citing and embedding:
 1. **Meaning search** finds the 50 closest chunks by embedding.
 2. **Keyword search** finds the top 50 using Qdrant's built-in BM25 index.
 3. **Fusion** merges both lists with Reciprocal Rank Fusion, using `k = 60`. The app does this itself, because Qdrant's built-in fusion doesn't report each result's position in the two lists, and the screen shows those.
-4. **Reranking** scores the top 20 with `ms-marco-MiniLM-L-6-v2` (80 MB, Apache 2.0) and keeps the best 6.
+4. **Reranking** scores the top 20 with `ms-marco-MiniLM-L-6-v2` (80 MB, Apache 2.0). The model has a vote, not the last word: the 20 are ordered by `1/(10 + place in meaning) + 1/(10 + place in keyword) + 2/(10 + place given by the model)`, where a list that doesn't hold the chunk adds nothing and equal sums keep the merged order. The best 6 are kept. The two numbers were chosen on practice questions; `benchmarks/README.md` has the measurements.
 
 These counts are starting values. Any tuning uses the benchmarks' training or development questions, never the test questions.
 

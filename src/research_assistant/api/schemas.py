@@ -156,6 +156,7 @@ class RanksOut(BaseModel):
     meaning: int | None
     keyword: int | None
     fused: int | None
+    reranked: int | None
     final: int
 
 
@@ -175,7 +176,7 @@ class HitOut(BaseModel):
     label: str | None
     table_index: int | None
     ranks: RanksOut
-    score: float | None
+    score: float | None  # with "hybrid_rerank" the reranking model's: not the order of the hits
 
 
 class SearchOut(BaseModel):

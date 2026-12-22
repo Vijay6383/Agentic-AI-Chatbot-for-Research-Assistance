@@ -18,7 +18,7 @@ def make_hit(text: str, *, filename: str = "paper.pdf", page: int | None = 2) ->
         section=None,
         label=None,
         table_index=None,
-        ranks=StageRanks(meaning=1, keyword=None, fused=None, final=1),
+        ranks=StageRanks(meaning=1, keyword=None, fused=None, reranked=None, final=1),
         score=None,
     )
 

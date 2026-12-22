@@ -30,12 +30,15 @@ from research_assistant.errors import ModelUnavailable
 from research_assistant.search import embedder as embedder_module
 from research_assistant.search import reranker as reranker_module
 from research_assistant.search.embedder import Embedder
-from research_assistant.search.fusion import fuse
+from research_assistant.search.fusion import fuse, vote
 from research_assistant.search.index import ChunkIndex, chunk_id
 from research_assistant.search.reranker import Reranker
 from research_assistant.search.service import SearchHit, SearchMode, SearchService
 
 MODES: tuple[SearchMode, ...] = ("keyword", "meaning", "hybrid", "hybrid_rerank")
+
+# Of the five codes asked for in the heading test, how many come first with the real models.
+CODES_PUT_FIRST = 5
 
 # Says the same as PARAPHRASE and shares no word with it.
 DOGS = "Dogs often howl for hours if they are left alone at home, which upsets the neighbours."
@@ -143,7 +146,8 @@ def test_hybrid_finds_what_each_search_alone_misses(
     for mode in ("hybrid", "hybrid_rerank"):
         assert DOGS in found(PARAPHRASE, mode)
         assert BOILER in found(CODE, mode)
-    assert found(CODE, "hybrid_rerank")[0] == BOILER
+    # Not always first: a look-alike code that both searches rank high can come before it.
+    assert BOILER in found(CODE, "hybrid_rerank")[:3]
 
 
 def test_ranks_are_reported_for_each_stage(
@@ -185,12 +189,18 @@ def test_ranks_are_reported_for_each_stage(
     assert [hit.score for hit in results["hybrid"]] == [score for _, score in fused]
     assert [hit.ranks.fused for hit in results["hybrid"]] == list(range(1, len(fused) + 1))
 
-    reranked = results["hybrid_rerank"]
-    scores = [hit.score for hit in reranked]
-    assert scores == sorted(scores, reverse=True)
+    voted = results["hybrid_rerank"]
+    scores = [hit.score for hit in voted]
     # The model's own numbers, neither squashed nor rounded.
-    read = [f"notes.txt\n{text}" for text in texts(reranked)]  # no section here
+    read = [f"notes.txt\n{text}" for text in texts(voted)]  # no section here
     assert scores == pytest.approx(reranker.score(query, read), abs=1e-4)
+    # "reranked" is the place by those numbers; the answer is ordered by the three places together.
+    by_score = sorted(voted, key=lambda hit: -hit.score)
+    assert [hit.ranks.reranked for hit in by_score] == list(range(1, len(voted) + 1))
+    sums = [vote(h.ranks.meaning, h.ranks.keyword, h.ranks.reranked) for h in voted]
+    assert sums == sorted(sums, reverse=True)
+    for mode in ("keyword", "meaning", "hybrid"):
+        assert {hit.ranks.reranked for hit in results[mode]} == {None}
 
 
 def test_the_reranker_reads_what_the_searches_read(
@@ -214,7 +224,7 @@ def test_the_reranker_reads_what_the_searches_read(
     assert sorted(texts(hits)) == ["searched without a heading", "shown to the person"]
 
 
-def test_a_code_that_stands_only_in_the_heading_is_put_first(
+def test_a_code_that_stands_only_in_the_heading_is_found(
     search: SearchService, add: Callable[..., UUID], alice: UUID
 ):
     codes = [f"XK-{4500 + 7 * n}-{'ABCDEFGH'[n % 8]}" for n in range(40)]
@@ -226,24 +236,63 @@ def test_a_code_that_stands_only_in_the_heading_is_put_first(
     ]
     add(alice, *bodies, sections=[f"Part {code}" for code in codes], filename="catalogue.pdf")
     wanted = [codes[n] for n in (3, 11, 18, 26, 37)]
-    first = {
-        code: search.search(alice, f"When does part {code} ship?").hits[0].section
-        for code in wanted
-    }
-    assert first == {code: f"Part {code}" for code in wanted}
+    places = {}
+    for code in wanted:
+        hits = search.search(alice, f"When does part {code} ship?").hits  # the app's 6
+        sections_found = [hit.section for hit in hits]
+        assert f"Part {code}" in sections_found, code
+        places[code] = sections_found.index(f"Part {code}") + 1
+    # Not all come first: the two searches have a vote each beside the reranking model's two.
+    assert list(places.values()).count(1) == CODES_PUT_FIRST, places
 
 
-def test_the_reranker_decides_the_order_and_equal_scores_keep_the_fused_one(
+def test_the_vote_orders_differently_from_the_reranker_alone_and_from_hybrid(
+    index: ChunkIndex,
+    add: Callable[..., UUID],
+    alice: UUID,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Both searches list A, B, C; the reranking model says B, C, A. With k = 10 and the model
+    counting twice: A = 2/11 + 2/13 = 0.336, B = 2/12 + 2/11 = 0.348, C = 2/13 + 2/12 = 0.321."""
+    document = add(alice, "A", "B", "C")
+    ids = [chunk_id(document, index.chunker, ordinal) for ordinal in range(3)]
+    monkeypatch.setattr(index, "search", lambda *args, **kwargs: (ids, ids))
+    liked = {"A": 1.0, "B": 3.0, "C": 2.0}
+    service = SearchService(index, FakeReranker(lambda text: liked[text[-1]]))  # type: ignore[arg-type]
+
+    hits = service.search(alice, "q").hits
+
+    assert texts(service.search(alice, "q", mode="hybrid").hits) == ["A", "B", "C"]
+    assert [hit.text for hit in sorted(hits, key=lambda hit: -hit.score)] == ["B", "C", "A"]
+    assert texts(hits) == ["B", "A", "C"]
+    assert [(hit.ranks.reranked, hit.ranks.final) for hit in hits] == [(1, 1), (3, 2), (2, 3)]
+
+
+def test_equal_votes_keep_the_merged_order(
+    index: ChunkIndex,
+    add: Callable[..., UUID],
+    alice: UUID,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A is first in both searches and B second; the reranking model says the opposite. Both
+    then have 2/11 + 2/12."""
+    document = add(alice, "A", "B")
+    ids = [chunk_id(document, index.chunker, ordinal) for ordinal in range(2)]
+    monkeypatch.setattr(index, "search", lambda *args, **kwargs: (ids, ids))
+    fake = FakeReranker(lambda text: 1.0 if text.endswith("B") else 0.0)
+
+    hits = SearchService(index, fake).search(alice, "q").hits  # type: ignore[arg-type]
+
+    assert texts(hits) == ["A", "B"]
+    assert [hit.score for hit in hits] == [0.0, 1.0]  # the answer is not in the order of score
+
+
+def test_equal_scores_of_the_reranker_leave_it_the_merged_order(
     index: ChunkIndex, add: Callable[..., UUID], alice: UUID
 ):
     add(alice, *NOTES)
-    hybrid = SearchService(index, FakeReranker()).search(alice, CODE, mode="hybrid")  # type: ignore[arg-type]
-    level = SearchService(index, FakeReranker()).search(alice, CODE)  # type: ignore[arg-type]
-    assert texts(level.hits) == texts(hybrid.hits)
-
-    liked = FakeReranker(lambda text: 1.0 if "Sourdough" in text else 0.0)
-    first = SearchService(index, liked).search(alice, "Sourdough " + CODE).hits[0]  # type: ignore[arg-type]
-    assert "Sourdough" in first.text and first.score == 1.0 and first.ranks.final == 1
+    hits = SearchService(index, FakeReranker()).search(alice, CODE).hits  # type: ignore[arg-type]
+    assert [hit.ranks.reranked for hit in hits] == [hit.ranks.fused for hit in hits]
 
 
 @pytest.mark.parametrize(("limit", "reranked"), [(6, 20), (20, 20), (23, 23)])
@@ -447,8 +496,9 @@ def test_search_route_reports_scores_and_timings(client: TestClient, two_page_pd
     }  # fmt: skip
     assert best["document_id"] == document and best["filename"] == "paper.pdf"
     assert "dropout rate of 0.1" in best["text"] and best["page_start"] == 2
-    assert set(best["ranks"]) == {"meaning", "keyword", "fused", "final"}
+    assert set(best["ranks"]) == {"meaning", "keyword", "fused", "reranked", "final"}
     assert best["ranks"]["final"] == 1 and best["ranks"]["fused"] is not None
+    assert best["ranks"]["reranked"] is not None
     assert isinstance(best["score"], float)
 
     plain = client.post("/search", json={"query": "dropout", "mode": "keyword", "limit": 1}).json()

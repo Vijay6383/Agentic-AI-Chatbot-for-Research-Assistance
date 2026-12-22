@@ -559,7 +559,7 @@ class Reranker:
     def score(self, query: str, texts: list[str]) -> list[float]
 ```
 
-`SearchService.search` now supports every `SearchMode` and fills in `StageRanks`. The app does the fusion because Qdrant's own fusion doesn't return the position in each list. The reranker reads what the searches read, `indexed_text`: title, section and `search_text`.
+`SearchService.search` now supports every `SearchMode` and fills in `StageRanks`. The app does the fusion because Qdrant's own fusion doesn't return the position in each list. The reranker reads what the searches read, `indexed_text`: title, section and `search_text`. Its order is one vote beside the two searches, not the last word: in `hybrid_rerank` the hits are ordered by `1/(10 + meaning place) + 1/(10 + keyword place) + 2/(10 + reranked place)`, `StageRanks` carries `reranked`, and `score` stays the model's own number.
 
 - [ ] **Step 1: Write the failing tests**
 

@@ -14,7 +14,7 @@ from research_assistant.chunking.structural import table_markdown
 from research_assistant.db.models import Chunk, ChunkKind, Document, DocumentStatus
 from research_assistant.db.session import session_scope
 from research_assistant.parsing.model import ParsedDocument
-from research_assistant.search.fusion import fuse
+from research_assistant.search.fusion import fuse, vote
 from research_assistant.search.index import ChunkIndex, indexed_text
 from research_assistant.search.reranker import Scorer
 
@@ -29,13 +29,15 @@ class StageRanks:
     """Where the chunk stood after each stage (1 is best).
 
     ``meaning`` and ``keyword`` are its places in the lists of the two searches, as the index gave
-    them, and ``fused`` its place in their merged list: None when the stage did not run or the
-    chunk is not in that list. ``final`` is its place in the answer, without gaps.
+    them, ``fused`` its place in their merged list, and ``reranked`` its place in the reranking
+    model's order among those it read: None when the stage did not run or the chunk is not in that
+    list. ``final`` is its place in the answer, without gaps.
     """
 
     meaning: int | None
     keyword: int | None
     fused: int | None
+    reranked: int | None
     final: int
 
 
@@ -54,6 +56,7 @@ class SearchHit:
     ranks: StageRanks
     # "hybrid_rerank": the reranking model's own score (higher is better, may be negative).
     # "hybrid": the fused score. "meaning" and "keyword": None.
+    # With "hybrid_rerank" the hits are NOT in the order of this score: see ``search``.
     score: float | None
 
 
@@ -82,8 +85,11 @@ class SearchService:
         with ``document_ids``, from those of them that are named.
 
         "meaning" and "keyword" are one search each. "hybrid" merges the two with Reciprocal Rank
-        Fusion, and "hybrid_rerank" lets the reranking model order the best of that. Text always
-        comes from Postgres; an ID the index returns that Postgres does not confirm is dropped.
+        Fusion. "hybrid_rerank" also lets the reranking model order the best of that, and orders
+        them by the places in the two searches and in the model's order together (``fusion.vote``):
+        the model has a vote, not the last word. Its own score is on each hit, and a later hit may
+        have a higher one. Text always comes from Postgres; an ID the index returns that Postgres
+        does not confirm is dropped.
 
         ``timings_ms`` has "embed", "search", "load" and "rerank", each only when that stage ran,
         and "total".
@@ -122,13 +128,22 @@ class SearchService:
 
         best = [chunk for chunk in ids if chunk in rows]
         scores: dict[UUID, float] = dict(fused)
+        meaning_places, keyword_places = _places(meant), _places(worded)
+        reranked_places: dict[UUID, int] = {}
         if mode == "hybrid_rerank" and best:
             best = best[: max(RERANKED, limit)]
             with _timed(timings, "rerank"):
                 scores = self._rerank(query, best, rows)
-            best.sort(key=lambda chunk: -scores[chunk])  # equal scores keep the fused order
+            # Both sorts keep the merged order where two are equal.
+            reranked_places = _places(sorted(best, key=lambda chunk: -scores[chunk]))
+            best.sort(
+                key=lambda chunk: (
+                    -vote(
+                        meaning_places.get(chunk), keyword_places.get(chunk), reranked_places[chunk]
+                    )
+                )
+            )
 
-        meaning_places, keyword_places = _places(meant), _places(worded)
         fused_places = _places([chunk for chunk, _score in fused])
         hits = []
         for final, chunk in enumerate(best[:limit], start=1):
@@ -136,6 +151,7 @@ class SearchService:
                 meaning=meaning_places.get(chunk),
                 keyword=keyword_places.get(chunk),
                 fused=fused_places.get(chunk),
+                reranked=reranked_places.get(chunk),
                 final=final,
             )
             hits.append(_hit(*rows[chunk], ranks, scores.get(chunk)))
