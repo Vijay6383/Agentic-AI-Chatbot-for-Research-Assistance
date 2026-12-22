@@ -784,3 +784,28 @@ def test_a_table_inside_an_html_table_of_a_markdown_file_is_there_once(
     table = read_with_docling(path).blocks[0].table
     assert table is not None
     assert [table.header or [], *table.rows][-1][-1] == expected
+
+
+@pytest.mark.parametrize(
+    ("cell", "expected"),
+    [
+        pytest.param(
+            "<table><caption>Cap alone</caption><tr><td>k</td><td>v</td></tr></table>",
+            "Cap alone k v",
+            id="a caption",
+        ),
+        pytest.param(
+            "<table><caption>Cap one</caption><tr><td>only</td></tr></table>",
+            "Cap one only",
+            id="a caption and one cell",
+        ),
+        pytest.param("<table><tr><td>k</td><td>v</td></tr></table>", "k v", id="no caption"),
+    ],
+)
+def test_the_caption_of_a_table_inside_a_cell_stays_with_its_cells(
+    tmp_path: Path, cell: str, expected: str
+):
+    path = tmp_path / "file.md"
+    path.write_bytes(f"<table><tr><td>x</td><td>{cell}</td></tr></table>\n".encode())
+    parsed = read_with_docling(path)
+    assert [b.table for b in parsed.blocks] == [TableData(None, [["x", expected]], None)]

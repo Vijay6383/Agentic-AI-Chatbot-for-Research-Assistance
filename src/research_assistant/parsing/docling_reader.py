@@ -299,7 +299,10 @@ def _bare(text: str) -> str:
 def _texts_in(node: Any, document: DoclingDocument) -> tuple[list[str], bool]:
     """The texts of a node and of all that is in it, in order, and whether a table is there."""
     if isinstance(node, TableItem):
-        return [_cell_text(cell, document) for cell in node.data.table_cells], True
+        # Its caption is no child of the cell, so it is put in front of the texts of the cells.
+        caption = node.caption_text(document)
+        cells = [_cell_text(cell, document) for cell in node.data.table_cells]
+        return ([caption] if caption.strip() else []) + cells, True
     if isinstance(node, InlineGroup):
         return [_join_runs(_runs_of(node, document)[0])], False
     text = getattr(node, "text", "") or ""
