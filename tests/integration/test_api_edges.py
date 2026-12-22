@@ -420,7 +420,7 @@ def test_requests_do_not_queue_behind_each_other_while_the_index_cannot_be_set_u
         monkeypatch.undo()  # the real functions back, so reset() can clear their caches
         deps.reset()
     assert len(attempts) == 1  # one attempt, not five one after the other
-    assert sorted(type(e).__name__ for e in errors) == ["IndexUnavailable"] * 4 + [
+    assert sorted(type(e).__name__ for e in errors) == ["AttemptFailed"] * 4 + [
         "ResponseHandlingException"
     ]
     assert caplog.text.count("The search index cannot be set up") == 1  # said once
@@ -432,7 +432,7 @@ def test_a_request_that_shared_a_failed_attempt_is_answered_like_the_one_that_ma
 
     @app.get("/shared")
     def shared() -> None:
-        raise deps.IndexUnavailable(ResponseHandlingException(ConnectionError("x")))
+        raise deps.AttemptFailed(ResponseHandlingException(ConnectionError("x")))
 
     response = TestClient(app, raise_server_exceptions=False).get("/shared")
     assert response.status_code == 503
@@ -462,7 +462,7 @@ def test_an_unexpected_answer_from_qdrant_is_logged_with_its_traceback(
 
 def test_an_unexpected_answer_from_qdrant_gives_the_same_503_to_the_request_that_tried():
     """The request that sets the index up gets the error itself, the ones that waited for it get
-    ``IndexUnavailable``: both are answered the same way."""
+    ``AttemptFailed``: both are answered the same way."""
     from httpx import Headers
     from qdrant_client.http.exceptions import UnexpectedResponse
 
@@ -474,7 +474,7 @@ def test_an_unexpected_answer_from_qdrant_gives_the_same_503_to_the_request_that
 
     @app.get("/follower")
     def follower() -> None:
-        raise deps.IndexUnavailable(UnexpectedResponse(503, "Error", b"x", Headers()))
+        raise deps.AttemptFailed(UnexpectedResponse(503, "Error", b"x", Headers()))
 
     client = TestClient(app, raise_server_exceptions=False)
     answers = [

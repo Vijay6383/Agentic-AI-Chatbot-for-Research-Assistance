@@ -4,7 +4,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import Literal, get_args
 from uuid import UUID
 
 from sqlalchemy import select
@@ -16,7 +16,7 @@ from research_assistant.db.session import session_scope
 from research_assistant.parsing.model import ParsedDocument
 from research_assistant.search.fusion import fuse
 from research_assistant.search.index import ChunkIndex, indexed_text
-from research_assistant.search.reranker import Reranker
+from research_assistant.search.reranker import Scorer
 
 CANDIDATES = 50  # asked of each search before the two are merged
 RERANKED = 20  # the best of the merged list that the reranking model reads
@@ -64,7 +64,7 @@ class SearchResult:
 
 
 class SearchService:
-    def __init__(self, index: ChunkIndex, reranker: Reranker | None = None) -> None:
+    def __init__(self, index: ChunkIndex, reranker: Scorer | None = None) -> None:
         """``reranker`` is needed by the mode "hybrid_rerank" only."""
         self._index = index
         self._reranker = reranker
@@ -88,6 +88,8 @@ class SearchService:
         ``timings_ms`` has "embed", "search", "load" and "rerank", each only when that stage ran,
         and "total".
         """
+        if mode not in get_args(SearchMode):  # a misspelt one must not pass for another
+            raise ValueError(f"Unknown search mode {mode!r}")
         started = time.perf_counter()
         timings: dict[str, float] = {}
         if document_ids is not None and not document_ids:

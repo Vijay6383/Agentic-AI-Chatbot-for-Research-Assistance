@@ -17,7 +17,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from research_assistant.agent.llm import warm_up_in_background
 from research_assistant.api.database import DatabaseSetup, database_ready, is_connection_failure
 from research_assistant.api.deps import (
-    IndexUnavailable,
+    AttemptFailed,
     get_index,
     get_llm,
     get_reranker,
@@ -131,9 +131,11 @@ def create_app() -> FastAPI:
         logger.error("Unexpected error", exc_info=error)
         return _error("Something went wrong on our side. Try again in a moment.", 500)
 
-    @app.exception_handler(IndexUnavailable)
-    async def index_unavailable(request: Request, error: IndexUnavailable) -> JSONResponse:
-        """This request waited for an attempt to set the index up, and the attempt failed."""
+    @app.exception_handler(AttemptFailed)
+    async def attempt_failed(request: Request, error: AttemptFailed) -> JSONResponse:
+        """This request waited for an attempt (to set the index up, say), and it failed."""
+        if isinstance(error.cause, UserFacingError):
+            return await user_facing(request, error.cause)
         if isinstance(error.cause, ResponseHandlingException):
             return await qdrant_down(request, error.cause)
         if isinstance(error.cause, UnexpectedResponse):

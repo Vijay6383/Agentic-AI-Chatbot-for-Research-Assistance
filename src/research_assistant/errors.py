@@ -15,6 +15,17 @@ class UserFacingError(Exception):
         self.headers = headers
 
 
+class ModelUnavailable(UserFacingError):
+    """A model is not on this computer and could not be downloaded."""
+
+    def __init__(self, model_name: str) -> None:
+        super().__init__(
+            f"The model {model_name} is missing and could not be downloaded. It has to be "
+            "downloaded once: connect this computer to the internet, then try again.",
+            status=503,
+        )
+
+
 class PermanentError(Exception):
     """Reading or processing a file failed, and trying again cannot help. Its text is shown to the
     person, so it must be safe to show: plain words that say what to do next."""

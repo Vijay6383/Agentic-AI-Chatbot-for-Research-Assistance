@@ -1,6 +1,7 @@
 """Scores passages against a question with a local cross-encoder (FastEmbed)."""
 
 from pathlib import Path
+from typing import Protocol
 
 from fastembed.rerank.cross_encoder import TextCrossEncoder
 
@@ -10,6 +11,12 @@ from research_assistant.search.embedder import load_offline_first
 # Measured with 20 passages of about 340 tokens on a CPU: 4 is faster than 1 and than 64. The
 # scores do not depend on it.
 BATCH_SIZE = 4
+
+
+class Scorer(Protocol):
+    """What search needs of a reranking model."""
+
+    def score(self, query: str, texts: list[str]) -> list[float]: ...
 
 
 class Reranker:

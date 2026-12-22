@@ -3,10 +3,11 @@
 
 import logging
 import threading
-from functools import lru_cache
+from collections.abc import Callable
+from functools import lru_cache, partial
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from langchain_core.language_models import BaseChatModel
 from qdrant_client import QdrantClient
@@ -40,14 +41,8 @@ def get_embedder() -> Embedder:
     return Embedder(settings.embed_model, settings.models_dir)
 
 
-@lru_cache
-def get_reranker() -> Reranker:
-    settings = get_settings()
-    return Reranker(settings.rerank_model, settings.models_dir)
-
-
-class IndexUnavailable(Exception):
-    """Setting the index up failed in the attempt this request waited for. Each waiting request
+class AttemptFailed(Exception):
+    """Making something failed in the attempt this request waited for. Each waiting request
     raises its own error, with the attempt's error as ``cause``: one exception object raised in
     several threads at once would have its traceback overwritten by each."""
 
@@ -62,65 +57,112 @@ class _Attempt:
         self.error: BaseException | None = None
 
 
-_index_guard = threading.Lock()
-_index: ChunkIndex | None = None
-_attempt: _Attempt | None = None
-_reported: str | None = None  # what the log last said about the index being unavailable
+class _Shared[Made]:
+    """Something made once per process, on first use. A failed attempt is not remembered: the
+    next call tries again.
+
+    Requests that arrive while an attempt runs wait for that attempt and share its result: with
+    a service failing slowly, they do not queue up to try one after the other.
+    """
+
+    def __init__(self, make: Callable[[], Made], failing: str, back: str) -> None:
+        self._make = make
+        self._failing, self._back = failing, back  # what the log says
+        self._guard = threading.Lock()
+        self._made: Made | None = None
+        self._attempt: _Attempt | None = None
+        self._reported: str | None = None  # what the log last said about it being unavailable
+
+    def _report(self, error: BaseException | None) -> None:
+        """Say in the log, once, why it cannot be made, and when it can again."""
+        reason = None if error is None else safe_reason(error)
+        if reason == self._reported:
+            return
+        self._reported = reason
+        if reason is None:
+            logger.warning(self._back)
+        else:
+            logger.warning("%s: %s", self._failing, reason)
+
+    def get(self) -> Made:
+        with self._guard:
+            if self._made is not None:
+                return self._made
+            attempt = self._attempt
+            leader = attempt is None
+            if attempt is None:
+                attempt = self._attempt = _Attempt()
+        if leader:
+            try:
+                made = self._make()
+                with self._guard:
+                    self._made = made
+                self._report(None)
+            except BaseException as error:
+                attempt.error = error
+                self._report(error)
+            finally:
+                with self._guard:
+                    self._attempt = None
+                attempt.done.set()
+        else:
+            attempt.done.wait()
+        if attempt.error is not None:
+            if leader:
+                raise attempt.error
+            raise AttemptFailed(attempt.error) from attempt.error
+        with self._guard:
+            current = self._made
+        if current is None:  # reset() ran between the attempt and here
+            raise AttemptFailed(RuntimeError("it was reset"))
+        return current
+
+    def reset(self) -> None:
+        with self._guard:
+            self._made, self._reported = None, None
 
 
-def _report(error: BaseException | None) -> None:
-    """Say in the log, once, why the index cannot be set up, and when it can again."""
-    global _reported
-    reason = None if error is None else safe_reason(error)
-    if reason == _reported:
-        return
-    _reported = reason
-    if reason is None:
-        logger.warning("The search index is available again")
-    else:
-        logger.warning("The search index cannot be set up: %s", reason)
+def _make_index() -> ChunkIndex:
+    made = ChunkIndex(get_qdrant(), get_embedder(), get_settings().chunker)
+    made.ensure()
+    return made
+
+
+def _make_reranker() -> Reranker:
+    settings = get_settings()
+    return Reranker(settings.rerank_model, settings.models_dir)
+
+
+_index = _Shared(
+    _make_index, "The search index cannot be set up", "The search index is available again"
+)
+_reranker = _Shared(
+    _make_reranker,
+    "The reranking model cannot be loaded",
+    "The reranking model is available again",
+)
 
 
 def get_index() -> ChunkIndex:
     """The chunk index. It is set up on first use, so the API can start while Qdrant is down
-    and still work once Qdrant is back. Raises while Qdrant cannot be reached.
+    and still work once Qdrant is back. Raises while Qdrant cannot be reached."""
+    return _index.get()
 
-    Requests that arrive while an attempt runs wait for that attempt and share its result: with
-    Qdrant failing slowly, they do not queue up to try one after the other.
-    """
-    global _index, _attempt
-    with _index_guard:
-        if _index is not None:
-            return _index
-        attempt = _attempt
-        leader = attempt is None
-        if attempt is None:
-            attempt = _attempt = _Attempt()
-    if leader:
-        try:
-            made = ChunkIndex(get_qdrant(), get_embedder(), get_settings().chunker)
-            made.ensure()
-            with _index_guard:
-                _index = made
-            _report(None)
-        except BaseException as error:
-            attempt.error = error
-            _report(error)
-        finally:
-            with _index_guard:
-                _attempt = None
-            attempt.done.set()
-    else:
-        attempt.done.wait()
-    if attempt.error is not None:
-        if leader:
-            raise attempt.error
-        raise IndexUnavailable(attempt.error) from attempt.error
-    with _index_guard:
-        current = _index
-    if current is None:  # reset() ran between the attempt and here
-        raise IndexUnavailable(RuntimeError("the index was reset"))
-    return current
+
+def get_reranker() -> Reranker:
+    """The reranking model, loaded on first use. Raises while it is missing and cannot be
+    downloaded."""
+    return _reranker.get()
+
+
+class _RerankerWhenNeeded:
+    """Loads the model at the first scoring, so that a search that needs none works without."""
+
+    def __init__(self, load: Callable[[], Reranker]) -> None:
+        self._load = load
+
+    def score(self, query: str, texts: list[str]) -> list[float]:
+        return self._load().score(query, texts)
 
 
 def get_llm() -> BaseChatModel | None:
@@ -133,10 +175,10 @@ def get_file_store() -> FileStore:
 
 
 def get_search_service(
-    index: Annotated[ChunkIndex, Depends(get_index)],
-    reranker: Annotated[Reranker, Depends(get_reranker)],
+    request: Request, index: Annotated[ChunkIndex, Depends(get_index)]
 ) -> SearchService:
-    return SearchService(index, reranker)
+    load = partial(provide, request.app, get_reranker)
+    return SearchService(index, _RerankerWhenNeeded(load))
 
 
 def get_document_service(store: Annotated[FileStore, Depends(get_file_store)]) -> DocumentService:
@@ -181,9 +223,7 @@ def provide(app: FastAPI, dependency: Any) -> Any:
 
 def reset() -> None:
     """Forget everything made so far. For tests."""
-    global _index, _reported
     get_qdrant.cache_clear()
     get_embedder.cache_clear()
-    get_reranker.cache_clear()
-    with _index_guard:
-        _index, _reported = None, None
+    _index.reset()
+    _reranker.reset()

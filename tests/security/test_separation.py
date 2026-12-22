@@ -3,7 +3,7 @@ added later is checked without anyone remembering to add it here."""
 
 import re
 from collections.abc import Callable
-from typing import Any
+from typing import Any, get_args
 from uuid import UUID, uuid4
 
 import pytest
@@ -20,7 +20,7 @@ from research_assistant.chunking.model import Chunk as ChunkData
 from research_assistant.config import get_settings
 from research_assistant.db.models import Chunk, Document, User
 from research_assistant.search.index import ChunkIndex, chunk_id
-from research_assistant.search.service import SearchService
+from research_assistant.search.service import SearchMode, SearchService
 
 PUBLIC = {"/auth/register", "/auth/login", "/health/live", "/health/ready"}
 HEALTH = {"/health/live", "/health/ready"}
@@ -296,8 +296,18 @@ def test_a_question_that_names_another_users_documents_never_searches_them(
 # ---- the index may be wrong; Postgres decides ------------------------------------------------
 
 
+class RecordingReranker:
+    def __init__(self) -> None:
+        self.read: list[str] = []
+
+    def score(self, query: str, texts: list[str]) -> list[float]:
+        self.read += texts
+        return [0.0 for _ in texts]
+
+
+@pytest.mark.parametrize("mode", get_args(SearchMode))
 def test_search_hit_for_wrong_user_is_dropped(
-    db: Session, index: ChunkIndex, make_user: Callable[..., User]
+    db: Session, index: ChunkIndex, make_user: Callable[..., User], mode: SearchMode
 ):
     """The vector of one user's chunk is made to look like another user's, on purpose."""
     owner, other = make_user("owner@example.com"), make_user("other@example.com")
@@ -321,14 +331,18 @@ def test_search_hit_for_wrong_user_is_dropped(
         0, "text", "Dropout was 0.1.", "Dropout was 0.1.", 1, 1, None, None, None, None, 5
     )
     index.add(user_id=owner.id, document_id=document.id, title="a.txt", chunks=[data])
-    search = SearchService(index)
-    assert [h.text for h in search.search(owner.id, "dropout", mode="meaning").hits] == [
+    reranker = RecordingReranker()
+    search = SearchService(index, reranker)  # type: ignore[arg-type]
+    assert [h.text for h in search.search(owner.id, "dropout", mode=mode).hits] == [
         "Dropout was 0.1."
     ]
+    reranker.read.clear()
 
     index._client.set_payload(  # type: ignore[attr-defined]
         index.collection, payload={"user_id": str(other.id)}, points=[str(point)]
     )
-    assert index.meaning(other.id, "dropout", 5, None) == [point]  # Qdrant now believes it
-    assert search.search(other.id, "dropout", mode="meaning").hits == []  # Postgres does not
-    assert index.meaning(owner.id, "dropout", 5, None) == []
+    for listed in (index.meaning, index.keyword):  # Qdrant now believes it
+        assert listed(other.id, "dropout", 5, None) == [point]
+        assert listed(owner.id, "dropout", 5, None) == []
+    assert search.search(other.id, "dropout", mode=mode).hits == []  # Postgres does not
+    assert reranker.read == []  # and the model never gets to read the text

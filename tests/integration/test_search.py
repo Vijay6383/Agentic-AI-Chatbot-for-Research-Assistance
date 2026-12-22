@@ -2,22 +2,33 @@
 point, small stand-ins where the bookkeeping is."""
 
 import socket
+import threading
+import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from fastembed.common.model_management import ModelManagement
 from qdrant_client.http.exceptions import ResponseHandlingException
 from service_support import drain_jobs
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from test_api_edges import CountingEvent
 
 from research_assistant.agent.llm import ScriptedLLM
 from research_assistant.api import deps
+from research_assistant.api.app import create_app
 from research_assistant.chunking.model import Chunk as ChunkData
+from research_assistant.config import Settings, get_settings
 from research_assistant.db.models import Chunk, Document, Message, User
+from research_assistant.errors import ModelUnavailable
+from research_assistant.search import embedder as embedder_module
+from research_assistant.search import reranker as reranker_module
+from research_assistant.search.embedder import Embedder
 from research_assistant.search.fusion import fuse
 from research_assistant.search.index import ChunkIndex, chunk_id
 from research_assistant.search.reranker import Reranker
@@ -318,19 +329,21 @@ def test_a_question_without_searchable_words_still_gets_the_meaning_results(
         assert all(hit.ranks.meaning and hit.ranks.keyword is None for hit in hits)
 
 
-def test_hybrid_asks_qdrant_once(
+@pytest.mark.parametrize("mode", ["hybrid", "hybrid_rerank"])
+def test_hybrid_asks_qdrant_once_for_fifty_of_each(
     search: SearchService,
     add: Callable[..., UUID],
     alice: UUID,
     index: ChunkIndex,
     monkeypatch: pytest.MonkeyPatch,
+    mode: SearchMode,
 ):
     add(alice, "The dropout rate was 0.1.")
     client, batches = index._client, []
     real = client.query_batch_points
 
     def counted(collection: str, requests: list[Any]) -> Any:
-        batches.append((collection, len(requests)))
+        batches.append((collection, [request.limit for request in requests]))
         return real(collection, requests=requests)
 
     def refuse(*args: Any, **kwargs: Any) -> None:
@@ -338,8 +351,8 @@ def test_hybrid_asks_qdrant_once(
 
     monkeypatch.setattr(client, "query_batch_points", counted)
     monkeypatch.setattr(client, "query_points", refuse)
-    assert search.search(alice, "dropout").hits
-    assert batches == [(index.alias, 2)]
+    assert search.search(alice, "dropout", mode=mode).hits
+    assert batches == [(index.alias, [50, 50])]
 
 
 @pytest.mark.parametrize(
@@ -362,6 +375,13 @@ def test_timings_name_the_stages_that_ran(
     timings = search.search(alice, "dropout", mode=mode).timings_ms
     assert list(timings) == [*stages, "total"]
     assert all(isinstance(value, int) and value >= 0 for value in timings.values())
+
+
+@pytest.mark.parametrize("selected", [None, []])
+def test_an_unknown_mode_is_refused_before_anything_is_asked(selected: list[UUID] | None):
+    service = SearchService(None, None)  # type: ignore[arg-type]  # neither may be touched
+    with pytest.raises(ValueError, match="'hybird'"):
+        service.search(uuid4(), "q", mode="hybird", document_ids=selected)  # type: ignore[arg-type]
 
 
 # ---- the reranking model ----------------------------------------------------------------------
@@ -453,11 +473,26 @@ def test_an_answer_uses_hybrid_search_with_reranking(client: TestClient, two_pag
         {"query": "dropout", "limit": 0},
         {"query": "dropout", "limit": 21},
         {"query": "dropout", "document_ids": ["paper.pdf"]},
+        {"query": "dropout", "document_ids": [str(UUID(int=n)) for n in range(1001)]},
     ],
 )
 def test_the_search_route_refuses_what_it_cannot_do(client: TestClient, body: dict[str, Any]):
     response = client.post("/search", json=body)
     assert response.status_code == 422 and set(response.json()) == {"message"}
+
+
+def test_a_selection_has_at_most_a_thousand_documents(client: TestClient):
+    chat = client.post("/chats").json()["id"]
+    for count, status in ((1000, 404), (1001, 422)):  # 404: they are read, and are nobody's
+        selected = [str(UUID(int=n)) for n in range(count)]
+        for response in (
+            client.post("/search", json={"query": "dropout", "document_ids": selected}),
+            client.post(
+                f"/chats/{chat}/messages",
+                json={"question": "dropout", "document_ids": selected},
+            ),
+        ):
+            assert response.status_code == status, response.text[:200]
 
 
 def test_searching_needs_a_sign_in(client: TestClient):
@@ -540,3 +575,189 @@ def test_the_api_starts_when_the_reranker_cannot_be_loaded(
     with TestClient(app) as client:
         assert client.get("/health/live").status_code == 200
     assert "reranking model" in caplog.text and "hunter2" not in caplog.text
+
+
+# ---- a model that is missing and cannot be downloaded ----------------------------------------
+
+
+def unreachable(model_name: str, **kwargs: Any) -> None:
+    """FastEmbed without the model's files and without a network, but without its retries."""
+    if kwargs.get("local_files_only"):
+        raise ValueError(f"Could not load model {model_name} from any source.")
+    raise OSError("no route to https://hf.example/secret-path")
+
+
+def assert_says_what_to_do(response: Any, model_name: str) -> None:
+    assert response.status_code == 503, response.text
+    message = response.json()["message"]
+    assert model_name in message and "could not be downloaded" in message
+    assert "internet" in message and "try again" in message
+    assert "secret-path" not in message and str(Settings().models_dir.name) not in message
+    assert "Traceback" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("module", "kind", "model"),
+    [
+        (embedder_module, "TextEmbedding", Embedder),
+        (reranker_module, "TextCrossEncoder", Reranker),
+    ],
+)
+def test_a_model_that_cannot_be_downloaded_is_named(
+    module: Any, kind: str, model: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    monkeypatch.setattr(module, kind, unreachable)
+    with pytest.raises(ModelUnavailable) as raised:
+        model("some/model", tmp_path)
+    assert raised.value.status == 503 and "some/model" in raised.value.message
+    assert str(tmp_path) not in raised.value.message
+    assert isinstance(raised.value.__cause__, OSError)  # for the log
+
+
+@pytest.mark.parametrize(
+    "stopped_by",
+    [PermissionError(13, "denied"), OSError(28, "No space left"), ConnectionError("no route")],
+)
+def test_the_log_names_what_stopped_the_download(
+    stopped_by: OSError,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+):
+    """The real FastEmbed: it catches such an error itself and raises a ValueError instead."""
+
+    def stopped(*args: Any, **kwargs: Any) -> None:
+        if kwargs.get("local_files_only"):
+            raise ValueError("not there")
+        raise stopped_by
+
+    monkeypatch.setattr(ModelManagement, "download_files_from_huggingface", stopped)
+    monkeypatch.setattr(time, "sleep", lambda seconds: None)  # FastEmbed's 3 and 9 seconds
+    monkeypatch.setenv("MODELS_DIR", str(tmp_path))
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    get_settings.cache_clear()
+    deps.reset()
+    try:
+        with pytest.raises(ModelUnavailable):
+            deps.get_reranker()
+    finally:
+        deps.reset()
+    said = "The reranking model cannot be loaded: ModelUnavailable caused by "
+    named = said + type(stopped_by).__name__
+    assert named in caplog.text
+
+
+def test_without_the_reranking_model_only_what_needs_it_fails(
+    make_app: Callable[..., FastAPI],
+    sign_up: Callable[..., dict[str, str]],
+    scripted_llm: ScriptedLLM,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    deps.reset()
+    app = make_app(scripted_llm)
+    del app.dependency_overrides[deps.get_reranker]  # the real loading
+    name = Settings().rerank_model
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(reranker_module, "TextCrossEncoder", unreachable)
+            with TestClient(app, raise_server_exceptions=False) as client:  # the start works
+                client.headers.update(sign_up(client))
+                upload(client, "a.txt", b"The dropout rate was 0.1.")
+                for mode in ("keyword", "meaning", "hybrid"):
+                    found = client.post("/search", json={"query": "dropout", "mode": mode})
+                    assert found.status_code == 200 and found.json()["hits"], found.text
+                chat = client.post("/chats").json()["id"]
+                question = {"question": "Dropout rate?"}
+                for _ in range(2):
+                    searched = client.post("/search", json={"query": "dropout"})
+                    assert_says_what_to_do(searched, name)
+                    asked = client.post(f"/chats/{chat}/messages", json=question)
+                    assert_says_what_to_do(asked, name)
+                assert scripted_llm.calls == []
+                said = "The reranking model cannot be loaded"
+                assert caplog.text.count(said) == 1 and "OSError" in caplog.text
+
+                patch.undo()  # the model can be reached again: no restart
+                assert client.post("/search", json={"query": "dropout"}).status_code == 200
+                assert "The reranking model is available again" in caplog.text
+    finally:
+        deps.reset()
+
+
+def test_without_the_embedding_model_the_answer_says_so_too(
+    make_app: Callable[..., FastAPI],
+    sign_up: Callable[..., dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    deps.reset()
+    app = make_app(None)
+    del app.dependency_overrides[deps.get_index]  # the real loading
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(embedder_module, "TextEmbedding", unreachable)
+            with TestClient(app, raise_server_exceptions=False) as client:
+                client.headers.update(sign_up(client))
+                response = client.post("/search", json={"query": "dropout"})
+                assert_says_what_to_do(response, Settings().embed_model)
+                patch.undo()
+                assert client.post("/search", json={"query": "dropout"}).status_code == 200
+    finally:
+        deps.reset()
+
+
+def test_requests_share_one_attempt_to_load_the_reranking_model(monkeypatch: pytest.MonkeyPatch):
+    deps.reset()
+    entered, release, attempts = threading.Event(), threading.Event(), []
+
+    def slow_failing_load(model_name: str, models_dir: Path) -> None:
+        attempts.append(1)
+        entered.set()
+        assert release.wait(30)
+        raise ModelUnavailable(model_name)
+
+    monkeypatch.setattr(deps, "Reranker", slow_failing_load)
+    CountingEvent.waiting, CountingEvent.expected = 0, 4
+    CountingEvent.all_waiting.clear()
+    original_init = deps._Attempt.__init__
+
+    def init_with_counting_event(self: Any) -> None:
+        original_init(self)
+        self.done = CountingEvent()
+
+    monkeypatch.setattr(deps._Attempt, "__init__", init_with_counting_event)
+    errors: list[BaseException] = []
+
+    def ask_for_the_model() -> None:
+        try:
+            deps.get_reranker()
+        except BaseException as error:
+            errors.append(error)
+
+    try:
+        leader = threading.Thread(target=ask_for_the_model)
+        leader.start()
+        assert entered.wait(30)
+        others = [threading.Thread(target=ask_for_the_model) for _ in range(4)]
+        for thread in others:
+            thread.start()
+        assert CountingEvent.all_waiting.wait(30)
+        release.set()
+        for thread in [leader, *others]:
+            thread.join(30)
+    finally:
+        release.set()
+        deps.reset()
+    assert len(attempts) == 1
+    assert [type(e).__name__ for e in errors].count("ModelUnavailable") == 1
+    shared = [e for e in errors if isinstance(e, deps.AttemptFailed)]
+    assert len(shared) == 4 and all(isinstance(e.cause, ModelUnavailable) for e in shared)
+    # Each is answered like the one that made the attempt.
+    app = create_app()
+
+    @app.get("/shared")
+    def raise_shared() -> None:
+        raise shared[0]
+
+    response = TestClient(app, raise_server_exceptions=False).get("/shared")
+    assert_says_what_to_do(response, "Xenova")

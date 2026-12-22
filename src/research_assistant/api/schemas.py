@@ -134,14 +134,18 @@ Question = Annotated[
 ]
 
 
+# Far more than a person has; without a limit the database query for them fails.
+Selection = Annotated[list[UUID], Field(max_length=1000)]
+
+
 class AskIn(BaseModel):
     question: Question
-    document_ids: list[UUID] | None = None
+    document_ids: Selection | None = None
 
 
 class SearchIn(BaseModel):
     query: Question
-    document_ids: list[UUID] | None = None
+    document_ids: Selection | None = None
     mode: SearchMode = "hybrid_rerank"
     limit: Annotated[int, Field(ge=1, le=20)] = 6
 
