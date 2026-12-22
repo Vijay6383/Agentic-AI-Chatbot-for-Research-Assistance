@@ -96,6 +96,9 @@ The Docling package is missing. Install the packages with: uv sync --all-extras
 A package that Docling needs is missing or broken. Install the packages with: uv sync --all-extras
 ```
 
+On Linux the worker also needs fonts (the `fonts-liberation` package) for PDFs that don't embed
+theirs; without them, headings and footnotes of such a PDF can be lost.
+
 Postgres 17 and Qdrant 1.20 must be running at the addresses in `.env.example`. On Windows,
 `scripts/dev_services.ps1 start` starts both from programs unpacked in `.local/` (see the script for
 what to download). Then, in three terminals:

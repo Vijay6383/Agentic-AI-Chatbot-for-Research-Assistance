@@ -585,24 +585,15 @@ def test_footnotes_that_follow_a_picture_are_kept_after_it(tmp_path: Path, capti
     assert spec is not None and spec.loader is not None
     make = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(make)
-    figure = "Figure 1: Sales rose in every quarter."
-    page = make.Page()
-    page.text(72, 715, 18, "Regional results", "bold")
-    page.text(72, 690, 11, "The chart shows what was sold in each region of the country.")
-    page.image(150, 500, 240, 140, make.Picture([60, 80, 100, 120]))
-    if caption != "none":
-        page.text(150, 660 if caption == "above" else 480, 10, figure, "italic")
-    notes = [
-        "1 Measured in the second quarter only, after the change.",
-        "2 The southern region reports in another currency; see the annex.",
-    ]
-    page.text(72, 100, 8, notes[0])
-    page.text(72, 88, 8, notes[1])
     path = tmp_path / "notes.pdf"
-    path.write_bytes(make._write_pdf([page]))
+    path.write_bytes(make._write_pdf([make.footnote_page(caption)]))
     texts = [block.text for block in read_with_docling(path).blocks]
-    assert texts[-2:] == notes
-    assert texts.count(figure) == (0 if caption == "none" else 1)
+    # Whether the model joins the two notes in one paragraph depends on the font that draws the
+    # page, and does not matter: their words are there once, in order, after everything else.
+    text = " ".join(" ".join(texts).split())
+    assert text.endswith(" ".join(make.FOOTNOTES))
+    assert [text.count(note) for note in make.FOOTNOTES] == [1, 1]
+    assert text.count(make.FIGURE_CAPTION) == (0 if caption == "none" else 1)
 
 
 # ---- the real child, with something broken -------------------------------------------------------

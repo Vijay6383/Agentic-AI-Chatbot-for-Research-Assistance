@@ -63,6 +63,19 @@ def test_a_word_file_with_a_table_is_read_by_the_worker_with_docling(api: ApiCli
     assert document.filename == "tables.docx" and document.page_count is None
 
 
+def test_a_pdf_without_embedded_fonts_keeps_its_footnotes(api: ApiClient):
+    """The worker draws such a page with its own fonts to find the headings and footnotes: with no
+    fonts in its image they are lost, without a word."""
+    data = (Path(__file__).parents[1] / "fixtures" / "documents" / "footnotes.pdf").read_bytes()
+    wait_until_ready(api, api.upload("footnotes.pdf", data))
+
+    [citation] = api.ask("In what currency does the southern region report?").citations
+
+    assert citation.filename == "footnotes.pdf"
+    excerpt = " ".join((citation.excerpt or "").split())
+    assert "The southern region reports in another currency" in excerpt
+
+
 def test_the_screen_is_up_and_can_reach_the_api(
     screen_address: str | None, compose_in_project: Callable[..., CompletedProcess[str]]
 ):

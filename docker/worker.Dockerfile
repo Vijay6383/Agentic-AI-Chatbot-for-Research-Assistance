@@ -36,8 +36,11 @@ COPY docker/download_models.py ./docker/download_models.py
 RUN python docker/download_models.py --docling
 
 FROM python:3.12-slim AS runtime
+# fonts-liberation: a PDF may leave out its fonts (Arial, Times, Courier), and each page is drawn
+# for Docling's layout model. With no fonts it sees boxes instead of letters, and headings and
+# footnotes are lost. These fonts have the same widths as those three.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libgomp1 libglib2.0-0 \
+    && apt-get install -y --no-install-recommends libgomp1 libglib2.0-0 fonts-liberation \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin app \
     && mkdir -p /data/files \

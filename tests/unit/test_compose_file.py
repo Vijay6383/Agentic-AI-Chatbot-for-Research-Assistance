@@ -373,6 +373,17 @@ def test_the_worker_image_has_docling_and_its_models_inside_and_no_fastapi():
     assert "--extra api" not in text and "fastapi" not in text.lower()
 
 
+def test_the_worker_image_has_fonts_for_pdfs_that_do_not_embed_theirs():
+    """A PDF is drawn for the layout model with the fonts of the system, and python:slim has
+    none: headings and footnotes were lost. Only the last stage reads files."""
+    lines = instructions(dockerfile("worker"))
+    last_stage = [i for i, line in enumerate(lines) if line.startswith("FROM ")][-1]
+    assert any(
+        re.match(r"RUN .*apt-get install [^&]*\bfonts-liberation\b", line)
+        for line in lines[last_stage:]
+    )
+
+
 def test_the_worker_writes_to_the_files_volume_as_the_same_user_as_the_api():
     def user_and_folder(name: str) -> tuple[str, str]:
         lines = instructions(dockerfile(name))

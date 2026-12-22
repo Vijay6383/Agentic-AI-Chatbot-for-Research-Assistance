@@ -296,6 +296,27 @@ def furniture_pages() -> list[Page]:
     return pages
 
 
+FOOTNOTES = [
+    "1 Measured in the second quarter only, after the change.",
+    "2 The southern region reports in another currency; see the annex.",
+]
+
+
+def footnote_page(caption: str) -> Page:
+    """A heading, a line of text, a picture and two footnotes, with the picture's caption
+    "above" it, "below" it or left out ("none"). Without fonts to draw the page with, Docling
+    loses the footnotes."""
+    page = Page()
+    page.text(72, 715, 18, "Regional results", "bold")
+    page.text(72, 690, 11, "The chart shows what was sold in each region of the country.")
+    page.image(150, 500, 240, 140, Picture([60, 80, 100, 120]))
+    if caption != "none":
+        page.text(150, 660 if caption == "above" else 480, 10, FIGURE_CAPTION, "italic")
+    page.text(72, 100, 8, FOOTNOTES[0])
+    page.text(72, 88, 8, FOOTNOTES[1])
+    return page
+
+
 def scanned_pages() -> list[Page]:
     """Pages that are only grey boxes, as a scan would be: no text to read at all."""
     pages = []
@@ -487,6 +508,7 @@ def make_all(out: Path = OUT) -> None:
     (out / "tables.docx").write_bytes(report_docx())
     (out / "tables.md").write_text(report_markdown(), encoding="utf-8", newline="\n")
     (out / "furniture.pdf").write_bytes(_write_pdf(furniture_pages()))
+    (out / "footnotes.pdf").write_bytes(_write_pdf([footnote_page("above")]))
     (out / "inline.docx").write_bytes(inline_docx())
     (out / "inline.md").write_text(inline_markdown(), encoding="utf-8", newline="\n")
     (out / "merged.docx").write_bytes(merged_docx())
