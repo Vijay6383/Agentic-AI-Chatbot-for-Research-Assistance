@@ -640,14 +640,14 @@ def test_a_lost_run_does_not_bring_back_the_chunks_of_a_failed_document(
 ):
     document = new_document(make_user())
     inside, go = threading.Event(), threading.Event()
-    real_chunk = handlers.chunk_fixed
+    real_chunk = handlers.chunk_structural
 
     def chunk_after_blocking(*args: Any, **kwargs: Any) -> Any:
         inside.set()
         assert go.wait(WAIT)
         return real_chunk(*args, **kwargs)
 
-    monkeypatch.setattr(handlers, "chunk_fixed", chunk_after_blocking)
+    monkeypatch.setattr(handlers, "chunk_structural", chunk_after_blocking)
     thread = threading.Thread(target=lambda: run_next(services, heartbeat_seconds=3600))
     thread.start()
     assert inside.wait(WAIT)
@@ -837,7 +837,7 @@ def test_a_run_that_lost_its_job_does_not_tidy_up_after_its_failure(
         assert go.wait(WAIT)
         return []  # no text: a permanent failure
 
-    monkeypatch.setattr(handlers, "chunk_fixed", no_text_after_blocking)
+    monkeypatch.setattr(handlers, "chunk_structural", no_text_after_blocking)
     removed: list[Any] = []
     monkeypatch.setattr(ChunkIndex, "remove_document", lambda self, i: removed.append(i))
     thread = run_with_long_beat(services)

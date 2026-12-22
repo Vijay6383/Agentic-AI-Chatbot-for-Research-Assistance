@@ -1,6 +1,8 @@
 """The screen, run with Streamlit's own test tool against a stand-in for the API."""
 
+import re
 from collections.abc import Callable, Iterator
+from html import escape
 from pathlib import Path
 from typing import Any
 
@@ -290,6 +292,62 @@ def test_the_citation_names_the_pages_and_nothing_for_a_file_without_pages(
     api.documents.append(DOCUMENT)
     api.pages = pages
     assert line in texts(ask(open_screen(), "Q?"))
+
+
+# ---- a passage of a table --------------------------------------------------------------------
+
+TABLE_PASSAGE = (
+    "Table 3: Results by model\n\n| Model | Score |\n| --- | --- |\n"
+    "| base \\| small | 25.8 |\n|  | 26.4 |"
+)
+
+
+def html(app: AppTest) -> list[str]:
+    return [element.proto.body for element in app.get("html")]
+
+
+def ask_about_a_table(api: StubApi, passage: str) -> AppTest:
+    api.documents.append(DOCUMENT)
+    api.label, api.passage = "Table 3", passage
+    return ask(open_screen(), "Which model scored highest?")
+
+
+def test_a_table_passage_is_named_by_its_label_and_shown_as_a_table(api: StubApi):
+    app = ask_about_a_table(api, TABLE_PASSAGE)
+    assert "[1] paper.pdf, page 2, Table 3" in texts(app)
+    assert "Table 3: Results by model" in texts(app)  # the caption, as plain text
+    (table,) = html(app)
+    assert "<tr><th>Model</th><th>Score</th></tr>" in table
+    assert "<tr><td>base | small</td><td>25.8</td></tr><tr><td></td><td>26.4</td></tr>" in table
+    assert TABLE_PASSAGE not in texts(app)
+
+
+@pytest.mark.parametrize("written", [w for w in AWKWARD if "\n" not in w])
+def test_nothing_in_a_cell_becomes_a_link_an_image_or_html(api: StubApi, written: str):
+    cell = written.replace("|", "\\|")
+    app = ask_about_a_table(api, f"| {cell} |\n| --- |\n| {cell} |")
+    (table,) = html(app)
+    escaped = escape(written)
+    assert f"<th>{escaped}</th>" in table and f"<td>{escaped}</td>" in table
+    assert not re.search(r"<(?!/?(?:table|thead|tbody|tr|th|td|style)\b)", table)  # our tags only
+    assert not [m for m in markdown_texts(app) if "evil" in m or "SECRET" in m]
+
+
+def test_a_table_without_a_header_row_has_no_empty_head(api: StubApi):
+    (table,) = html(ask_about_a_table(api, "|  |  |\n| --- | --- |\n| a | 1 |"))
+    assert "<th>" not in table and "<td>a</td><td>1</td>" in table
+
+
+def test_a_passage_with_a_label_that_is_no_table_is_plain_text(api: StubApi):
+    app = ask_about_a_table(api, "Just words | with a pipe.")
+    assert "Just words | with a pipe." in texts(app) and not html(app)
+
+
+def test_a_passage_without_a_label_is_plain_text_even_when_it_looks_like_a_table(api: StubApi):
+    api.documents.append(DOCUMENT)
+    api.passage = "| a |\n| --- |\n| b |"
+    app = ask(open_screen(), "What?")
+    assert api.passage in texts(app) and not html(app)
 
 
 # ---- accounts --------------------------------------------------------------------------------

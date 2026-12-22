@@ -8,7 +8,9 @@ the whole session state, so nothing of the earlier person (documents, chat, noti
 
 Text that comes from a document, a question or a model is always shown with ``st.text``, which
 does no Markdown at all: an image address in an answer can carry data out of the page as soon as
-it is displayed, and Markdown would also change the text a person reads to check a citation.
+it is displayed, and Markdown would also change the text a person reads to check a citation. The
+one exception is the passage of a table, which is drawn as a table: an HTML table of our own tags
+(``st.html``), with every cell escaped, so no cell can become a link, an image or HTML.
 
 Every place that comes and goes (a notice, a button, a hint) is an ``st.empty()`` made on every
 run. While a slow question is answered, Streamlit keeps the elements of the last run that the
@@ -16,7 +18,9 @@ new run has not reached; a fixed place keeps them from moving and from showing t
 """
 
 import os
+import re
 from collections.abc import Callable
+from html import escape
 from typing import NoReturn
 
 import streamlit as st
@@ -89,13 +93,52 @@ def show_error(message: str) -> None:
         st.text(f"Error: {message}")
 
 
+_CELL_BORDER = re.compile(r"(?<!\\)\|")  # a pipe in a cell is written \|
+_HEADER_LINE = re.compile(r"\|( --- \|)+")
+_TABLE_STYLE = (
+    "<style>table {border-collapse: collapse} "
+    "th, td {border: 1px solid #8886; padding: 0.2em 0.6em; text-align: left}</style>"
+)
+
+
+def cells(line: str) -> list[str]:
+    """The cells of one row of a Markdown table, as they were before they were written."""
+    between = _CELL_BORDER.split(line)[1:-1]
+    return [cell.removeprefix(" ").removesuffix(" ").replace("\\|", "|") for cell in between]
+
+
+def html_row(tag: str, row: list[str]) -> str:
+    return "<tr>" + "".join(f"<{tag}>{escape(cell)}</{tag}>" for cell in row) + "</tr>"
+
+
+def show_passage(passage: str, is_table: bool) -> None:
+    """The passage as plain text. A table (the Markdown table at the end of a passage with a
+    label) is drawn as one, with its caption above it."""
+    lines = passage.split("\n")
+    first = len(lines)
+    while first and lines[first - 1].startswith("|") and lines[first - 1].endswith("|"):
+        first -= 1
+    table = lines[first:]
+    if not (is_table and len(table) > 1 and _HEADER_LINE.fullmatch(table[1])):
+        st.text(passage)
+        return
+    caption = "\n".join(lines[:first]).strip()
+    if caption:
+        st.text(caption)
+    header = cells(table[0])
+    head = f"<thead>{html_row('th', header)}</thead>" if any(header) else ""
+    body = "".join(html_row("td", cells(line)) for line in table[2:])
+    st.html(f"{_TABLE_STYLE}<table>{head}<tbody>{body}</tbody></table>")
+
+
 def show_citations(citations: list[Citation]) -> None:
     for citation in citations:
         source = citation.filename or "a document"
-        st.text(f"[{citation.marker}] {source}{pages(citation)}")
+        label = f", {citation.label}" if citation.label else ""
+        st.text(f"[{citation.marker}] {source}{pages(citation)}{label}")
         if citation.excerpt:
             with st.expander("Show the passage"):
-                st.text(citation.excerpt)
+                show_passage(citation.excerpt, is_table=citation.label is not None)
 
 
 REFRESH_SECONDS = 2  # how often the list of documents is read again while one is not finished

@@ -22,7 +22,10 @@ from sqlalchemy.orm import Session
 
 from research_assistant.chunking.fixed import chunk_fixed
 from research_assistant.chunking.model import Chunk as ChunkData
+from research_assistant.chunking.model import CountTokens
+from research_assistant.chunking.structural import chunk_structural
 from research_assistant.config import Settings
+from research_assistant.db.locks import SPLITTING_LOCK, advisory_lock
 from research_assistant.db.models import (
     Chunk,
     Citation,
@@ -138,6 +141,38 @@ def forget_or_queue_removal(services: Services, document_id: UUID) -> None:
             logger.warning("Could not queue its removal: %s", safe_reason(queue_error))
 
 
+def split_document(chunker: str, parsed: ParsedDocument, count: CountTokens) -> list[ChunkData]:
+    """The chunks of a document, made by the chunker of that name."""
+    splitter = chunk_fixed if chunker == "fixed-v1" else chunk_structural
+    return splitter(parsed, count)
+
+
+def chunk_rows(
+    document_id: UUID, user_id: UUID, chunker: str, chunks: list[ChunkData]
+) -> list[Chunk]:
+    """The rows that hold the chunks of one document."""
+    return [
+        Chunk(
+            id=chunk_id(document_id, chunker, chunk.ordinal),
+            document_id=document_id,
+            user_id=user_id,
+            chunker=chunker,
+            ordinal=chunk.ordinal,
+            kind=chunk.kind,
+            display_text=chunk.display_text,
+            search_text=chunk.search_text,
+            page_start=chunk.page_start,
+            page_end=chunk.page_end,
+            section=chunk.section,
+            label=chunk.label,
+            table_index=chunk.table_index,
+            part_index=chunk.part_index,
+            token_count=chunk.token_count,
+        )
+        for chunk in chunks
+    ]
+
+
 def _document_is_gone_or_deleting(document_id: UUID) -> bool:
     with session_scope() as session:
         status = session.scalar(select(Document.status).where(Document.id == document_id))
@@ -245,26 +280,7 @@ def _replace_chunks(job: Job, user_id: UUID, chunker: str, chunks: list[ChunkDat
     with session_scope() as session:
         queue.require_owner(session, job)  # a run that lost its job changes nothing
         session.execute(delete(Chunk).where(Chunk.document_id == document_id))
-        session.add_all(
-            Chunk(
-                id=chunk_id(document_id, chunker, chunk.ordinal),
-                document_id=document_id,
-                user_id=user_id,
-                chunker=chunker,
-                ordinal=chunk.ordinal,
-                kind=chunk.kind,
-                display_text=chunk.display_text,
-                search_text=chunk.search_text,
-                page_start=chunk.page_start,
-                page_end=chunk.page_end,
-                section=chunk.section,
-                label=chunk.label,
-                table_index=chunk.table_index,
-                part_index=chunk.part_index,
-                token_count=chunk.token_count,
-            )
-            for chunk in chunks
-        )
+        session.add_all(chunk_rows(document_id, user_id, chunker, chunks))
 
 
 def _mark_ready(job: Job, services: Services, parsed: ParsedDocument, note: str | None) -> None:
@@ -310,11 +326,11 @@ def process(job: Job, run: Run) -> None:
         raise
 
 
-def _document_went_away(job: Job, services: Services) -> None:
-    """The document was deleted while it was processed: stop here and remove what this run
-    wrote. The job is done; the delete job does the rest."""
-    if _document_is_gone_or_deleting(job.document_id):
-        forget_or_queue_removal(services, job.document_id)
+def remove_if_deleted(services: Services, document_id: UUID) -> None:
+    """The check after writing: when the document was deleted meanwhile, remove what was
+    written. Its delete job may be over already."""
+    if _document_is_gone_or_deleting(document_id):
+        forget_or_queue_removal(services, document_id)
 
 
 def _process(job: Job, run: Run) -> None:
@@ -332,22 +348,35 @@ def _process(job: Job, run: Run) -> None:
     try:
         parsed, note = _read(job, run, path, filename, media_type)
     except _DocumentGone:
-        _document_went_away(job, services)
+        remove_if_deleted(services, job.document_id)
         return
     if not _set_progress(job, PROGRESS_READ):
-        _document_went_away(job, services)
+        remove_if_deleted(services, job.document_id)
         return
-    chunks = chunk_fixed(parsed, services.embedder.count_tokens)
+    # ``reindex`` does not move the search from here until the document is ready: what is
+    # written to the searched collection is there when it is looked for.
+    with advisory_lock(SPLITTING_LOCK, shared=True):
+        run.check()  # the wait for the lock may have been long
+        _index_document(job, run, user_id, filename, parsed, note)
+
+
+def _index_document(
+    job: Job, run: Run, user_id: UUID, filename: str, parsed: ParsedDocument, note: str | None
+) -> None:
+    """Split, save, embed and make ready, the way the searched collection was made."""
+    services = run.services
+    index = services.index.active()
+    chunks = split_document(index.chunker, parsed, services.embedder.count_tokens)
     if not chunks:
         raise PermanentError(NO_TEXT)
     run.check()
-    _replace_chunks(job, user_id, services.settings.chunker, chunks)
+    _replace_chunks(job, user_id, index.chunker, chunks)
     if not _set_progress(job, PROGRESS_CHUNKED):
-        _document_went_away(job, services)
+        remove_if_deleted(services, job.document_id)
         return
     for start in range(0, len(chunks), EMBED_BATCH):
         run.check()
-        services.index.add(
+        index.add(
             user_id=user_id,
             document_id=job.document_id,
             title=filename,
@@ -357,7 +386,7 @@ def _process(job: Job, run: Run) -> None:
         if not _set_progress(
             job, PROGRESS_CHUNKED + (PROGRESS_EMBEDDED - PROGRESS_CHUNKED) * done // len(chunks)
         ):
-            _document_went_away(job, services)
+            remove_if_deleted(services, job.document_id)
             return
     run.check()
     _mark_ready(job, services, parsed, note)

@@ -33,6 +33,8 @@ def run(code: str) -> str:
         "research_assistant.parsing.reader",
         "research_assistant.parsing.child",
         "research_assistant.documents.service",
+        "research_assistant.cli",
+        "research_assistant.jobs.reindex",
     ],
 )
 def test_the_api_the_worker_and_the_reader_import_neither_docling_nor_torch(module: str):
@@ -54,6 +56,7 @@ class Block:
             raise ImportError("blocked: " + name)
 sys.meta_path.insert(0, Block())
 import research_assistant.jobs.worker as worker
+import research_assistant.cli, research_assistant.jobs.reindex  # the command runs there too
 print("worker", worker.main.__name__)
 """
     assert run(code) == "worker main"

@@ -261,9 +261,9 @@ def test_chunks_use_the_ids_the_index_returns(
     rows = db.scalars(select(Chunk).order_by(Chunk.ordinal)).all()
     assert len(rows) >= 2
     assert [row.id for row in rows] == [
-        chunk_id(UUID(doc["id"]), "fixed-v1", row.ordinal) for row in rows
+        chunk_id(UUID(doc["id"]), "structural-v1", row.ordinal) for row in rows
     ]
-    assert {row.chunker for row in rows} == {"fixed-v1"}
+    assert {row.chunker for row in rows} == {"structural-v1"}
 
 
 def test_asking_in_a_chat_does_not_keep_the_question_when_the_model_fails(

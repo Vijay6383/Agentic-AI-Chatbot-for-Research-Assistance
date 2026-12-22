@@ -82,8 +82,8 @@ def test_qdrant_prefix_is_empty_unless_set(monkeypatch):
     assert Settings().qdrant_prefix == ""
 
 
-def test_chunker_is_fixed_until_the_structural_chunker_exists():
-    assert Settings().chunker == "fixed-v1"
+def test_documents_are_split_by_structure_by_default():
+    assert Settings().chunker == "structural-v1"
 
 
 def test_a_relative_files_folder_is_inside_the_project_whatever_the_current_folder(

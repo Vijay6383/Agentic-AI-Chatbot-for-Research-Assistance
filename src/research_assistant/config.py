@@ -51,8 +51,8 @@ class Settings(BaseSettings):
 
     embed_model: str = "BAAI/bge-small-en-v1.5"
     rerank_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
-    # "fixed-v1" until the structural chunker exists (Task 10), which changes this back.
-    chunker: Literal["structural-v1", "fixed-v1"] = "fixed-v1"
+    # How new documents are split. After a change, ``research-assistant reindex`` moves to it.
+    chunker: Literal["structural-v1", "fixed-v1"] = "structural-v1"
     sandbox_socket: Path | None = None
 
     max_file_mb: int = 50

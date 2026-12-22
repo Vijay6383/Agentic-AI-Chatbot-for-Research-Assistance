@@ -45,6 +45,9 @@ bench = [
     "numpy>=2.0",
 ]
 
+[project.scripts]
+research-assistant = "research_assistant.cli:main"
+
 [dependency-groups]
 dev = [
     "pytest>=8.3",

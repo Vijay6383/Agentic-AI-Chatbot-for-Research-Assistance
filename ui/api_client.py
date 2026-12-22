@@ -54,6 +54,7 @@ class Citation:
     page_end: int | None
     section: str | None
     excerpt: str | None
+    label: str | None = None  # "Table 3", for a passage of a table
 
 
 @dataclass(frozen=True)
@@ -89,6 +90,7 @@ def _citation(data: dict[str, Any]) -> Citation:
         page_end=data.get("page_end"),
         section=data.get("section"),
         excerpt=data.get("excerpt"),
+        label=data.get("label"),
     )
 
 

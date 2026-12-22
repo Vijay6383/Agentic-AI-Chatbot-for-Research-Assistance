@@ -126,7 +126,7 @@ def test_the_vectors_of_a_failed_document_are_removed_before_it_can_be_tried_aga
 ):
     user = make_user()
     document = new_document(user)
-    monkeypatch.setattr(handlers, "chunk_fixed", lambda *a, **k: [])  # no text: fails for good
+    monkeypatch.setattr(handlers, "chunk_structural", lambda *a, **k: [])  # no text: fails for good
     inside, go = threading.Event(), threading.Event()
     real_remove = ChunkIndex.remove_document
 
@@ -157,7 +157,7 @@ def test_a_failed_removal_of_the_vectors_does_not_keep_the_document_from_failing
     caplog: pytest.LogCaptureFixture,
 ):
     document = new_document(make_user())
-    monkeypatch.setattr(handlers, "chunk_fixed", lambda *a, **k: [])
+    monkeypatch.setattr(handlers, "chunk_structural", lambda *a, **k: [])
 
     def qdrant_away(self: ChunkIndex, document_id: UUID) -> None:
         raise RuntimeError("password=hunter2 is in this text")

@@ -99,7 +99,7 @@ def _furthest_end(
     first = bisect_right(ends, start)  # the word holding ``start``
     high = bisect_right(ends, limit)  # word ends past here are too long to try
     if first >= high or count(text[start : ends[first]]) > size:
-        return _cut_inside_word(text, start, min(ends[first], limit), size, count)
+        return cut_inside_word(text, start, min(ends[first], limit), size, count)
     low, step = first, 16  # ends[low] fits; ends[high] does not (or is past the limit)
     while True:  # gallop forward until a word end does not fit
         probe = min(low + step, high - 1)
@@ -118,7 +118,7 @@ def _furthest_end(
     return ends[low]
 
 
-def _cut_inside_word(text: str, start: int, stop: int, size: int, count: CountTokens) -> int:
+def cut_inside_word(text: str, start: int, stop: int, size: int, count: CountTokens) -> int:
     """A word too long for one chunk: take as many of its characters as fit, up to ``stop``."""
     if count(text[start:stop]) <= size:
         return stop

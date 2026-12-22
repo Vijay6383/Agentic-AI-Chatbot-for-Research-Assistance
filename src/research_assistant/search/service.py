@@ -1,14 +1,17 @@
 """Search over one user's documents. The index finds chunk IDs; Postgres supplies the text."""
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 from uuid import UUID
 
 from sqlalchemy import select
 
-from research_assistant.db.models import Chunk, Document, DocumentStatus
+from research_assistant.chunking.model import MAX_CHARACTERS_PER_TOKEN
+from research_assistant.chunking.structural import table_markdown
+from research_assistant.db.models import Chunk, ChunkKind, Document, DocumentStatus
 from research_assistant.db.session import session_scope
+from research_assistant.parsing.model import ParsedDocument
 from research_assistant.search.index import ChunkIndex
 
 OVERFETCH = 3
@@ -81,6 +84,32 @@ class SearchService:
                 "load": round((loaded - searched) * 1000),
             },
         )
+
+    def expand_table(self, user_id: UUID, hit: SearchHit, max_tokens: int = 1500) -> SearchHit:
+        """``hit`` with the whole table as its text, when it is a piece of a table of this
+        user's that has at most ``max_tokens`` tokens. Otherwise ``hit`` as it is."""
+        if hit.kind != ChunkKind.TABLE or hit.table_index is None:
+            return hit
+        with session_scope() as session:
+            parsed = session.scalar(
+                select(Document.parsed).where(
+                    Document.id == hit.document_id,
+                    Document.user_id == user_id,
+                    Document.status == DocumentStatus.READY,
+                )
+            )
+        if parsed is None:
+            return hit
+        tables = [b.table for b in ParsedDocument.from_json(parsed).blocks if b.table is not None]
+        if hit.table_index >= len(tables):
+            return hit
+        whole = table_markdown(tables[hit.table_index])
+        if (
+            len(whole) > max_tokens * MAX_CHARACTERS_PER_TOKEN  # checked first: not counted
+            or self._index.count_tokens(whole) > max_tokens
+        ):
+            return hit
+        return replace(hit, text=whole)
 
     def _load(self, user_id: UUID, ids: list[UUID]) -> list[SearchHit]:
         if not ids:

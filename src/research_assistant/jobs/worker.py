@@ -44,7 +44,7 @@ from research_assistant.jobs.handlers import (
 )
 from research_assistant.parsing.setup_check import docling_problem, problem_and_step
 from research_assistant.search.embedder import Embedder
-from research_assistant.search.index import ChunkIndex
+from research_assistant.search.index import ChunkIndex, ReindexNeeded
 from research_assistant.search.qdrant import make_qdrant_client
 
 logger = logging.getLogger(__name__)
@@ -315,6 +315,18 @@ def _prepare(stop: threading.Event, pauses: _Pauses) -> Services | None:
     return None
 
 
+def _end_if_the_index_needs_reindex(services: Services) -> None:
+    """Nothing can be written to a collection that another embedding model made: say so and end,
+    before a job is taken."""
+    try:
+        services.index.active()
+    except ReindexNeeded as error:
+        logger.error("%s", error.message)
+        raise SystemExit(error.message) from None
+    except Exception:  # Qdrant is away: the job that needs it says so
+        pass
+
+
 def run_worker(
     stop: threading.Event,
     services: Services | None = None,
@@ -331,6 +343,7 @@ def run_worker(
             return
         logger.info("The worker is ready.")
     while not stop.is_set():
+        _end_if_the_index_needs_reindex(services)
         try:
             worked = run_next(services, stop)
         except Exception as error:

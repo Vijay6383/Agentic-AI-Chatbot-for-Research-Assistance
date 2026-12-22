@@ -12,6 +12,7 @@ from qdrant_client.http.exceptions import UnexpectedResponse
 
 from research_assistant.chunking.model import Chunk
 from research_assistant.config import get_settings
+from research_assistant.errors import UserFacingError
 from research_assistant.search.embedder import Embedder
 
 logger = logging.getLogger(__name__)
@@ -42,6 +43,20 @@ def _retry_while_not_ready[T](call: Callable[[], T]) -> T:
 def chunk_id(document_id: UUID, chunker: str, ordinal: int) -> UUID:
     """The ID of one chunk, also its Qdrant point ID. The same input gives the same ID."""
     return uuid5(_CHUNK_NAMESPACE, f"{document_id}/{chunker}/{ordinal}")
+
+
+REINDEX_NEEDED = (
+    "The search index was made with another embedding model than the settings name, so it can't "
+    "be searched. Run `research-assistant reindex`, then restart the app."
+)
+
+
+class ReindexNeeded(UserFacingError):
+    """The searched collection holds vectors of another model: nothing can be searched in it or
+    written to it until ``reindex`` has made a new one."""
+
+    def __init__(self) -> None:
+        super().__init__(REINDEX_NEEDED, status=503)
 
 
 class IndexMismatchError(RuntimeError):
@@ -82,7 +97,9 @@ def embedding_text(embedder: Embedder, title: str, chunk: Chunk) -> str:
 class ChunkIndex:
     """Chunks of every user's documents in one Qdrant collection.
 
-    Searches go through the alias ``chunks-active``; ``add`` writes to ``collection``.
+    ``collection`` is the one made by ``embedder`` and ``chunker``, and ``add`` writes to it.
+    Searches go through the alias ``chunks-active``, which may point to another collection: after
+    a change of the settings, until ``reindex`` moves it. ``active`` gives that one.
     ``prefix`` goes in front of every name so installations can share one Qdrant; it
     defaults to the ``QDRANT_PREFIX`` setting.
     """
@@ -97,10 +114,10 @@ class ChunkIndex:
     ) -> None:
         self._client = client
         self._embedder = embedder
-        self._chunker = chunker
+        self.chunker = chunker
         self._prefix = get_settings().qdrant_prefix if prefix is None else prefix
-        model = embedder.model_name.split("/")[-1].replace(".", "-")
-        self.collection = f"{self._prefix}chunks__{model}__{chunker}"
+        self._model = embedder.model_name.split("/")[-1].replace(".", "-")
+        self.collection = f"{self._prefix}chunks__{self._model}__{chunker}"
         self.alias = f"{self._prefix}chunks-active"
 
     def ensure(self) -> None:
@@ -111,6 +128,10 @@ class ChunkIndex:
         other settings are logged and kept; an alias that already points to another
         collection is left alone. Only ``reindex`` rebuilds or moves anything.
         """
+        self._ensure_collection()
+        self._ensure_alias()
+
+    def _ensure_collection(self) -> None:
         if not self._client.collection_exists(self.collection):
             self._create_collection()
         info = _retry_while_not_ready(lambda: self._client.get_collection(self.collection))
@@ -128,7 +149,47 @@ class ChunkIndex:
                     _index_settings(existing.params),
                     _index_settings(wanted),
                 )
-        self._ensure_alias()
+
+    def active_collection(self) -> str | None:
+        """The collection that is searched, or None when there is no alias yet. Asked each time:
+        ``reindex`` moves the alias while other programs run."""
+        aliases = self._client.get_aliases().aliases
+        return next((a.collection_name for a in aliases if a.alias_name == self.alias), None)
+
+    def active(self) -> "ChunkIndex":
+        """The index of the searched collection: new documents are split the way it was made
+        (its ``chunker``) and written to it, so that a document that is ready is found. Raises
+        ``ReindexNeeded`` when it was made with another model than this one's."""
+        name = self.active_collection()
+        if name is None or name == self.collection:
+            return self
+        made = name.removeprefix(f"{self._prefix}chunks__")
+        model, _, chunker = made.rpartition("__")
+        if model != self._model:
+            raise ReindexNeeded
+        return ChunkIndex(self._client, self._embedder, chunker, prefix=self._prefix)
+
+    def renew(self) -> None:
+        """Make this collection again, empty. Only ``reindex`` does, and only while another one
+        is searched."""
+        self._client.delete_collection(self.collection)  # does nothing when there is none
+        self._ensure_collection()
+
+    def switch(self) -> None:
+        """Make this collection the searched one, in one step."""
+        operations: list[models.AliasOperations] = []
+        if self.active_collection() is not None:
+            delete = models.DeleteAlias(alias_name=self.alias)
+            operations.append(models.DeleteAliasOperation(delete_alias=delete))
+        create = models.CreateAlias(collection_name=self.collection, alias_name=self.alias)
+        operations.append(models.CreateAliasOperation(create_alias=create))
+        self._client.update_collection_aliases(operations)
+
+    def remove_other_collections(self) -> None:
+        """Delete every chunks collection with this prefix except this one."""
+        for name in list(self._chunks_collections()):
+            if name != self.collection:
+                self._client.delete_collection(name)
 
     def _create_collection(self) -> None:
         vectors = models.VectorParams(
@@ -185,8 +246,7 @@ class ChunkIndex:
         }
 
     def _ensure_alias(self) -> None:
-        aliases = {a.alias_name: a.collection_name for a in self._client.get_aliases().aliases}
-        if self.alias not in aliases:
+        if self.active_collection() is None:
             operation = models.CreateAliasOperation(
                 create_alias=models.CreateAlias(
                     collection_name=self.collection, alias_name=self.alias
@@ -197,15 +257,25 @@ class ChunkIndex:
             except UnexpectedResponse as error:
                 if error.status_code != 409:
                     raise
-            aliases = {a.alias_name: a.collection_name for a in self._client.get_aliases().aliases}
-        if aliases.get(self.alias) != self.collection:
-            logger.warning(
-                "Alias %s points to %s, not %s; searches use the old collection until reindex "
-                "moves the alias",
-                self.alias,
-                aliases.get(self.alias),
-                self.collection,
-            )
+        self._say_if_reindex_is_waiting()
+
+    def _say_if_reindex_is_waiting(self) -> None:
+        searched = self.active_collection()
+        if searched == self.collection:
+            return
+        try:
+            self.active()
+            meanwhile = "searches and new uploads keep using the old one"
+        except ReindexNeeded:
+            meanwhile = "it was made with another embedding model, so nothing can be searched"
+        logger.warning(
+            "A reindex is waiting: the alias %s points to %s, and the settings ask for %s; "
+            "%s. Run `research-assistant reindex`",
+            self.alias,
+            searched,
+            self.collection,
+            meanwhile,
+        )
 
     def add(self, *, user_id: UUID, document_id: UUID, title: str, chunks: list[Chunk]) -> None:
         """Store the chunks of one document. Adding the same chunks again overwrites them."""
@@ -217,7 +287,7 @@ class ChunkIndex:
             )
             points = [
                 models.PointStruct(
-                    id=str(chunk_id(document_id, self._chunker, chunk.ordinal)),
+                    id=str(chunk_id(document_id, self.chunker, chunk.ordinal)),
                     vector=vector,
                     payload={
                         "user_id": str(user_id),
@@ -235,7 +305,15 @@ class ChunkIndex:
             filter=models.Filter(must=[_document_condition([document_id])])
         )
         for name in self._chunks_collections():
-            self._client.delete(name, points_selector=selector, wait=True)
+            try:
+                self._client.delete(name, points_selector=selector, wait=True)
+            except UnexpectedResponse as error:
+                if error.status_code != 404:  # 404: reindex removed the collection meanwhile
+                    raise
+
+    def count_tokens(self, text: str) -> int:
+        """How many tokens the embedding model sees in ``text``."""
+        return self._embedder.count_tokens(text)
 
     def meaning(
         self, user_id: UUID, query: str, limit: int, document_ids: list[UUID] | None
@@ -243,6 +321,7 @@ class ChunkIndex:
         """Chunk IDs closest in meaning to ``query``, best first."""
         if document_ids is not None and not document_ids:
             return []
+        self.active()  # a vector of this model means nothing in a collection of another
         response = self._client.query_points(
             self.alias,
             query=self._embedder.embed_query(query),

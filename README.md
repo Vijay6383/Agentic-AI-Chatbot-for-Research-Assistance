@@ -12,6 +12,10 @@ features are not in this version and come back with the agent (see "What is comi
   A background worker reads and indexes it: the screen shows "Waiting to be processed", then the
   progress, then "ready". A file that failed has a "Try again" button; deleting asks first. A job is
   tried three times (after 30 s and 120 s) before the document is marked failed.
+- Documents are split along their structure: at headings, between paragraphs and, only in a long
+  passage, between sentences. A table is never mixed with text. A large one is split between rows,
+  and every piece repeats its caption and header row. A source from a table is named
+  ("paper.pdf, page 8, Table 3") and its passage is shown as a table.
 - Ask a question. The program searches your documents by meaning, gives the best passages to a
   language model and shows its answer with the file and page of each source it cites. If the documents
   do not contain the answer, it says so.
@@ -111,6 +115,40 @@ uv run streamlit run ui/app.py                   # the screen on http://127.0.0.
 
 The settings are in `.env.example`; copy it to `.env` to change them. The screen finds the API through
 the `API_URL` environment variable (default `http://127.0.0.1:8000`).
+
+## After an update: `reindex`
+
+The search index remembers how it was made: which splitting and which embedding model. It is not
+rebuilt by itself.
+
+`research-assistant reindex` is needed after an update that changes the splitting (an installation
+from before splitting by structure needs it once) and after a change of `EMBED_MODEL` or `CHUNKER`.
+The worker and the API write "A reindex is waiting" to their log when they start. Until you run it:
+
+- After a change of the splitting, everything keeps working: new uploads are split the old way, so
+  that they are found.
+- After a change of the embedding model, nothing can be searched: questions get a message that
+  names the command, and the worker ends with the same message. Run `reindex`, then start the worker
+  and the API again. (The Docker images hold the default models only.)
+
+With Docker, after `docker compose up --build -d`:
+
+```
+docker compose run --rm worker research-assistant reindex
+```
+
+Without Docker, after `uv sync --all-extras`, with Postgres and Qdrant running:
+
+```
+uv run research-assistant reindex
+```
+
+The app can keep running meanwhile. The command builds the new index from the text in Postgres, then
+switches the search to it in one step and removes the old one; questions are answered from the old
+index until the switch. If it is stopped, run it again. Only one can run at a time.
+
+`reindex` does not read the files again. A document that was uploaded before Docling was built in has
+its tables stored as plain text; upload that file again (delete it first) to get its tables.
 
 ## Checks
 
