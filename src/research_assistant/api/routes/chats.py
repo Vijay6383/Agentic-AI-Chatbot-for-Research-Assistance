@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from research_assistant.agent.ask import answer_question
-from research_assistant.api.deps import ChatModel, CurrentUser, Searcher
+from research_assistant.api.deps import ChatModel, CurrentUser, DocumentServiceDep, Searcher
 from research_assistant.api.schemas import AskIn, ChatIn, ChatOut, CitationOut, MessageOut
 from research_assistant.db.models import (
     Chat,
@@ -100,10 +100,12 @@ def ask(
     user: CurrentUser,
     search: Searcher,
     llm: ChatModel,
+    documents: DocumentServiceDep,
 ) -> MessageOut:
     """Ask a question about the user's documents. Returns the answer with its citations."""
     with session_scope() as session:
         _owned_chat(session, user, chat_id)
+    documents.check_owned(user.id, body.document_ids or [])
     # No transaction is open while the search and the model work.
     answer = answer_question(
         body.question, user_id=user.id, document_ids=body.document_ids, search=search, llm=llm

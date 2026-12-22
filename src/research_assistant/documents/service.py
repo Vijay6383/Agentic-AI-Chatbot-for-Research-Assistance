@@ -7,6 +7,7 @@ the worker (``jobs/worker.py``) does the rest. So none of this needs the embeddi
 import hashlib
 import posixpath
 import unicodedata
+from collections.abc import Collection
 from uuid import UUID, uuid4
 
 from sqlalchemy import func, select
@@ -135,6 +136,22 @@ class DocumentService:
             ):
                 raise _not_found()
             return document
+
+    def check_owned(self, user_id: UUID, document_ids: Collection[UUID]) -> None:
+        """For a selection to search in: "not found", as ``get`` says it, when any of them is not
+        a document of this user's. A document that is not ready yet is fine."""
+        if not document_ids:
+            return
+        with session_scope() as session:
+            owned = session.scalars(
+                select(Document.id).where(
+                    Document.id.in_(document_ids),
+                    Document.user_id == user_id,
+                    Document.status != DocumentStatus.DELETING,
+                )
+            ).all()
+        if set(document_ids) - set(owned):
+            raise _not_found()
 
     def retry(self, user_id: UUID, document_id: UUID) -> Document:
         """Process a failed document again, with a fresh set of attempts. A document that has not

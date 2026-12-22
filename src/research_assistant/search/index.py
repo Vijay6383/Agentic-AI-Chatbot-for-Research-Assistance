@@ -326,41 +326,69 @@ class ChunkIndex:
         """How many tokens the embedding model sees in ``text``."""
         return self._embedder.count_tokens(text)
 
-    def meaning(
-        self, user_id: UUID, query: str, limit: int, document_ids: list[UUID] | None
-    ) -> list[UUID]:
-        """Chunk IDs closest in meaning to ``query``, best first."""
-        if document_ids is not None and not document_ids:
-            return []
-        self.active()  # a vector of this model means nothing in a collection of another
-        response = self._client.query_points(
-            self.alias,
-            query=self._embedder.embed_query(query),
-            query_filter=_user_filter(user_id, document_ids),
-            limit=limit,
-        )
-        return _ordered(response.points)
+    def embed_query(self, query: str) -> list[float]:
+        """The vector of a question, for ``search``."""
+        return self._embedder.embed_query(query)
 
-    def keyword(
-        self, user_id: UUID, query: str, limit: int, document_ids: list[UUID] | None
-    ) -> list[UUID]:
-        """Chunk IDs that contain the words of ``query`` (word forms too), best first.
+    def search(
+        self,
+        user_id: UUID,
+        *,
+        vector: list[float] | None,
+        words: str | None,
+        limit: int,
+        document_ids: list[UUID] | None,
+    ) -> tuple[list[UUID], list[UUID]]:
+        """Chunk IDs closest in meaning to ``vector``, and chunk IDs that contain ``words`` (word
+        forms too), each list best first and at most ``limit`` long. A list is empty when what it
+        is asked with is None. Both are asked in one request.
 
         Word frequencies are taken from this user's chunks only, so other users' files never
         change the order.
         """
-        if (document_ids is not None and not document_ids) or not query.strip():
-            return []
-        user_only = _user_filter(user_id, None)
-        response = self._client.query_points(
-            self.alias,
-            query=models.TextQuery(text=query),
-            using=_KEYWORD_VECTOR,
-            query_filter=_user_filter(user_id, document_ids),
-            search_params=models.SearchParams(idf=models.IdfCorpusParams(corpus=user_only)),
-            limit=limit,
-        )
-        return _ordered(response.points)
+        if document_ids is not None and not document_ids:
+            return [], []
+        if words is not None and not words.strip():
+            words = None  # nothing to look for
+        selected = _user_filter(user_id, document_ids)
+        requests: list[models.QueryRequest] = []
+        if vector is not None:
+            self.active()  # a vector of this model means nothing in a collection of another
+            requests.append(models.QueryRequest(query=vector, filter=selected, limit=limit))
+        if words is not None:
+            user_only = _user_filter(user_id, None)
+            requests.append(
+                models.QueryRequest(
+                    query=models.TextQuery(text=words),
+                    using=_KEYWORD_VECTOR,
+                    filter=selected,
+                    params=models.SearchParams(idf=models.IdfCorpusParams(corpus=user_only)),
+                    limit=limit,
+                )
+            )
+        if not requests:
+            return [], []
+        answers = iter(self._client.query_batch_points(self.alias, requests=requests))
+        meant = _ordered(next(answers).points) if vector is not None else []
+        worded = _ordered(next(answers).points) if words is not None else []
+        return meant, worded
+
+    def meaning(
+        self, user_id: UUID, query: str, limit: int, document_ids: list[UUID] | None
+    ) -> list[UUID]:
+        """The meaning list of ``search`` alone."""
+        vector = self.embed_query(query)
+        return self.search(
+            user_id, vector=vector, words=None, limit=limit, document_ids=document_ids
+        )[0]
+
+    def keyword(
+        self, user_id: UUID, query: str, limit: int, document_ids: list[UUID] | None
+    ) -> list[UUID]:
+        """The keyword list of ``search`` alone."""
+        return self.search(
+            user_id, vector=None, words=query, limit=limit, document_ids=document_ids
+        )[1]
 
     def _chunks_collections(self) -> Iterator[str]:
         for collection in self._client.get_collections().collections:

@@ -4,8 +4,10 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, StringConstraints
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
 from pydantic_core import PydanticCustomError
+
+from research_assistant.search.service import SearchMode
 
 
 def _no_nul(value: str) -> str:
@@ -127,11 +129,56 @@ class ChatOut(BaseModel):
     messages: list[MessageOut]
 
 
+Question = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000), NO_NUL
+]
+
+
 class AskIn(BaseModel):
-    question: Annotated[
-        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000), NO_NUL
-    ]
+    question: Question
     document_ids: list[UUID] | None = None
+
+
+class SearchIn(BaseModel):
+    query: Question
+    document_ids: list[UUID] | None = None
+    mode: SearchMode = "hybrid_rerank"
+    limit: Annotated[int, Field(ge=1, le=20)] = 6
+
+
+class RanksOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    meaning: int | None
+    keyword: int | None
+    fused: int | None
+    final: int
+
+
+class HitOut(BaseModel):
+    """One passage found, as ``search.service.SearchHit`` has it."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    chunk_id: UUID
+    document_id: UUID
+    filename: str
+    text: str
+    kind: str
+    page_start: int | None
+    page_end: int | None
+    section: str | None
+    label: str | None
+    table_index: int | None
+    ranks: RanksOut
+    score: float | None
+
+
+class SearchOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    hits: list[HitOut]
+    timings_ms: dict[str, int]
 
 
 class CheckOut(BaseModel):

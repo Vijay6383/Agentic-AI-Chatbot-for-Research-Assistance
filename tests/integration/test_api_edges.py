@@ -180,11 +180,6 @@ def test_the_index_may_return_ids_that_postgres_does_not_confirm(
     assert search.search(intruder.id, "dropout", mode="meaning").hits == []
 
 
-def test_search_modes_that_do_not_exist_yet_are_refused():
-    with pytest.raises(NotImplementedError):
-        SearchService(None).search(uuid4(), "q")  # type: ignore[arg-type]
-
-
 # ---- the model fails ------------------------------------------------------------------------
 
 

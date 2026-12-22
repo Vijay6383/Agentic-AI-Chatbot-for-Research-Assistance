@@ -132,9 +132,12 @@ class OrphansFirst:
         self._ids = [uuid4() for _ in range(orphans)] + real_ids
         self.asked_for: int | None = None
 
-    def meaning(self, user_id: UUID, query: str, limit: int, document_ids: Any) -> list[UUID]:
+    def embed_query(self, query: str) -> list[float]:
+        return []
+
+    def search(self, user_id: UUID, *, limit: int, **kwargs: Any) -> tuple[list[UUID], list[UUID]]:
         self.asked_for = limit
-        return self._ids[:limit]
+        return self._ids[:limit], []
 
 
 def test_search_asks_for_more_than_it_needs_and_cuts_after_the_check(

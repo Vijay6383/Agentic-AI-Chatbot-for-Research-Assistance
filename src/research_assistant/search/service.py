@@ -1,6 +1,8 @@
 """Search over one user's documents. The index finds chunk IDs; Postgres supplies the text."""
 
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Literal
 from uuid import UUID
@@ -12,15 +14,24 @@ from research_assistant.chunking.structural import table_markdown
 from research_assistant.db.models import Chunk, ChunkKind, Document, DocumentStatus
 from research_assistant.db.session import session_scope
 from research_assistant.parsing.model import ParsedDocument
+from research_assistant.search.fusion import fuse
 from research_assistant.search.index import ChunkIndex
+from research_assistant.search.reranker import Reranker
 
+CANDIDATES = 50  # asked of each search before the two are merged
+RERANKED = 20  # the best of the merged list that the reranking model reads
 OVERFETCH = 3
 SearchMode = Literal["keyword", "meaning", "hybrid", "hybrid_rerank"]
 
 
 @dataclass(frozen=True)
 class StageRanks:
-    """Where the chunk stood after each stage (1 is best); None when the stage did not run."""
+    """Where the chunk stood after each stage (1 is best).
+
+    ``meaning`` and ``keyword`` are its places in the lists of the two searches, as the index gave
+    them, and ``fused`` its place in their merged list: None when the stage did not run or the
+    chunk is not in that list. ``final`` is its place in the answer, without gaps.
+    """
 
     meaning: int | None
     keyword: int | None
@@ -41,6 +52,8 @@ class SearchHit:
     label: str | None
     table_index: int | None
     ranks: StageRanks
+    # "hybrid_rerank": the reranking model's own score (higher is better, may be negative).
+    # "hybrid": the fused score. "meaning" and "keyword": None.
     score: float | None
 
 
@@ -51,8 +64,10 @@ class SearchResult:
 
 
 class SearchService:
-    def __init__(self, index: ChunkIndex) -> None:
+    def __init__(self, index: ChunkIndex, reranker: Reranker | None = None) -> None:
+        """``reranker`` is needed by the mode "hybrid_rerank" only."""
         self._index = index
+        self._reranker = reranker
 
     def search(
         self,
@@ -63,31 +78,74 @@ class SearchService:
         mode: SearchMode = "hybrid_rerank",
         limit: int = 6,
     ) -> SearchResult:
-        """The best chunks for ``query``, best first, from this user's ready documents only.
+        """The best chunks for ``query``, best first, from this user's ready documents only;
+        with ``document_ids``, from those of them that are named.
 
-        Only ``mode="meaning"`` exists so far (Task 11 adds the others). Text always comes
-        from Postgres; an ID the index returns that Postgres does not confirm is dropped.
+        "meaning" and "keyword" are one search each. "hybrid" merges the two with Reciprocal Rank
+        Fusion, and "hybrid_rerank" lets the reranking model order the best of that. Text always
+        comes from Postgres; an ID the index returns that Postgres does not confirm is dropped.
+
+        ``timings_ms`` has "embed", "search", "load" and "rerank", each only when that stage ran,
+        and "total".
         """
-        if mode != "meaning":
-            raise NotImplementedError(f"Search mode {mode!r} is not available yet")
-        searching = loading = 0.0
+        started = time.perf_counter()
+        timings: dict[str, float] = {}
+        if document_ids is not None and not document_ids:
+            return SearchResult([], _milliseconds(timings, started))
+        hybrid = mode in ("hybrid", "hybrid_rerank")
+        vector = None
+        if mode != "keyword":
+            with _timed(timings, "embed"):
+                vector = self._index.embed_query(query)
+        # A single search asks for more than needed: chunks that Postgres does not confirm are
+        # dropped below, and must not take the place of real results.
+        asked = CANDIDATES if hybrid else limit * OVERFETCH
         # Rows can be missing for IDs the index gave: ``reindex`` removes the old ones right
         # after it has moved the search. So then the index is asked once more.
         for _ in range(2):
-            started = time.perf_counter()
-            # Ask for more than needed: vectors that Postgres does not confirm are dropped
-            # below, and must not take the place of real results.
-            ids = self._index.meaning(user_id, query, limit * OVERFETCH, document_ids)
-            searched = time.perf_counter()
-            hits = self._load(user_id, ids)
-            searching += searched - started
-            loading += time.perf_counter() - searched
-            if len(hits) == len(ids):
+            with _timed(timings, "search"):
+                meant, worded = self._index.search(
+                    user_id,
+                    vector=vector,
+                    words=None if mode == "meaning" else query,
+                    limit=asked,
+                    document_ids=document_ids,
+                )
+                fused = fuse([meant, worded]) if hybrid else []
+                ids = [chunk for chunk, _score in fused] if hybrid else meant or worded
+            with _timed(timings, "load"):
+                rows = self._load(user_id, ids)
+            if len(rows) == len(ids):
                 break
-        return SearchResult(
-            hits=hits[:limit],
-            timings_ms={"meaning": round(searching * 1000), "load": round(loading * 1000)},
-        )
+
+        best = [chunk for chunk in ids if chunk in rows]
+        scores: dict[UUID, float] = dict(fused)
+        if mode == "hybrid_rerank" and best:
+            best = best[: max(RERANKED, limit)]
+            with _timed(timings, "rerank"):
+                scores = self._rerank(query, best, rows)
+            best.sort(key=lambda chunk: -scores[chunk])  # equal scores keep the fused order
+
+        meaning_places, keyword_places = _places(meant), _places(worded)
+        fused_places = _places([chunk for chunk, _score in fused])
+        hits = []
+        for final, chunk in enumerate(best[:limit], start=1):
+            ranks = StageRanks(
+                meaning=meaning_places.get(chunk),
+                keyword=keyword_places.get(chunk),
+                fused=fused_places.get(chunk),
+                final=final,
+            )
+            hits.append(_hit(*rows[chunk], ranks, scores.get(chunk)))
+        return SearchResult(hits, _milliseconds(timings, started))
+
+    def _rerank(
+        self, query: str, ids: list[UUID], rows: dict[UUID, tuple[Chunk, str]]
+    ) -> dict[UUID, float]:
+        if self._reranker is None:
+            raise ValueError('The search mode "hybrid_rerank" needs a reranker')
+        scores = self._reranker.score(query, [rows[chunk][0].search_text for chunk in ids])
+        return dict(zip(ids, scores, strict=True))
 
     def expand_table(self, user_id: UUID, hit: SearchHit, max_tokens: int = 1500) -> SearchHit:
         """``hit`` with the whole table as its text, when it is a piece of a table of this
@@ -115,9 +173,10 @@ class SearchService:
             return hit
         return replace(hit, text=whole)
 
-    def _load(self, user_id: UUID, ids: list[UUID]) -> list[SearchHit]:
+    def _load(self, user_id: UUID, ids: list[UUID]) -> dict[UUID, tuple[Chunk, str]]:
+        """Of ``ids``, the chunks of this user's ready documents, each with its file name."""
         if not ids:
-            return []
+            return {}
         query = (
             select(Chunk, Document.filename)
             .join(Document, Document.id == Chunk.document_id)
@@ -129,28 +188,40 @@ class SearchService:
             )
         )
         with session_scope() as session:
-            found = {chunk.id: (chunk, filename) for chunk, filename in session.execute(query)}
-        hits: list[SearchHit] = []
-        for position, chunk_id in enumerate(ids, start=1):  # the order of the index
-            if chunk_id not in found:
-                continue
-            chunk, filename = found[chunk_id]
-            hits.append(
-                SearchHit(
-                    chunk_id=chunk.id,
-                    document_id=chunk.document_id,
-                    filename=filename,
-                    text=chunk.display_text,
-                    kind=chunk.kind,
-                    page_start=chunk.page_start,
-                    page_end=chunk.page_end,
-                    section=chunk.section,
-                    label=chunk.label,
-                    table_index=chunk.table_index,
-                    ranks=StageRanks(
-                        meaning=position, keyword=None, fused=None, final=len(hits) + 1
-                    ),
-                    score=None,
-                )
-            )
-        return hits
+            return {chunk.id: (chunk, filename) for chunk, filename in session.execute(query)}
+
+
+def _hit(chunk: Chunk, filename: str, ranks: StageRanks, score: float | None) -> SearchHit:
+    return SearchHit(
+        chunk_id=chunk.id,
+        document_id=chunk.document_id,
+        filename=filename,
+        text=chunk.display_text,
+        kind=chunk.kind,
+        page_start=chunk.page_start,
+        page_end=chunk.page_end,
+        section=chunk.section,
+        label=chunk.label,
+        table_index=chunk.table_index,
+        ranks=ranks,
+        score=score,
+    )
+
+
+def _places(ranking: list[UUID]) -> dict[UUID, int]:
+    return {chunk: place for place, chunk in enumerate(ranking, start=1)}
+
+
+@contextmanager
+def _timed(timings: dict[str, float], stage: str) -> Iterator[None]:
+    """Add the seconds the block takes to ``timings[stage]``."""
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        timings[stage] = timings.get(stage, 0.0) + time.perf_counter() - started
+
+
+def _milliseconds(timings: dict[str, float], started: float) -> dict[str, int]:
+    timings = {**timings, "total": time.perf_counter() - started}
+    return {stage: round(seconds * 1000) for stage, seconds in timings.items()}

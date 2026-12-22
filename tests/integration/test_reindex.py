@@ -545,17 +545,21 @@ def test_a_question_asked_while_reindex_ends_still_finds_its_passages(
 ):
     """The index has given its IDs, and before the rows are read ``reindex`` removes them."""
     first = install.ready("a.pdf")
-    real = ChunkIndex.meaning
+    real = ChunkIndex.search
     asked: list[int] = []
 
-    def ids_then_reindex(index: ChunkIndex, *args: Any, **kwargs: Any) -> list[UUID]:
-        ids = real(index, *args, **kwargs)
+    def ids_then_reindex(
+        index: ChunkIndex, *args: Any, **kwargs: Any
+    ) -> tuple[list[UUID], list[UUID]]:
+        found = real(index, *args, **kwargs)
         asked.append(1)
         if len(asked) == 1:
             reindex(install.services, say=quiet)
-        return ids if times == 1 else [uuid4() for _ in ids]  # 5: rows are always missing
+        if times == 1:
+            return found
+        return [uuid4() for _ in found[0]], []  # 5: rows are always missing
 
-    monkeypatch.setattr(ChunkIndex, "meaning", ids_then_reindex)
+    monkeypatch.setattr(ChunkIndex, "search", ids_then_reindex)
     hits = install.search()
     assert len(asked) == 2  # once more, and not in a loop
     assert {hit.document_id for hit in hits} == ({first.id} if times == 1 else set())

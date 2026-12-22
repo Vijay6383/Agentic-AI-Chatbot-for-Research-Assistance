@@ -2,6 +2,7 @@
 
 import logging
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 import huggingface_hub.constants
@@ -24,7 +25,7 @@ class Embedder:
     def __init__(self, model_name: str, models_dir: Path) -> None:
         self.model_name = model_name
         self.models_dir = models_dir.expanduser()
-        self._model = _load(model_name, self.models_dir)
+        self._model = load_offline_first(TextEmbedding, model_name, self.models_dir)
         self.dimension: int = self._model.embedding_size
         # How many tokens (special tokens included) the model reads; the rest is cut off.
         truncation = self._model.model.tokenizer.truncation  # type: ignore[attr-defined]
@@ -65,14 +66,18 @@ def _silence_hugging_face() -> None:
 _silence_hugging_face()
 
 
-def _load(model_name: str, models_dir: Path) -> TextEmbedding:
+def load_offline_first[Model](
+    kind: Callable[..., Model], model_name: str, models_dir: Path
+) -> Model:
+    """A FastEmbed model of the class ``kind`` from ``models_dir``, without a look at the network
+    when its files are there; otherwise it is downloaded."""
     cache_dir = str(models_dir)
     try:
-        return TextEmbedding(model_name, cache_dir=cache_dir, local_files_only=True)
+        return kind(model_name, cache_dir=cache_dir, local_files_only=True)
     except ValueError as error:
         # FastEmbed raises this when the model is missing, incomplete or has the wrong file
         # sizes. Any other error (a corrupt file, no permission) is not fixed by downloading.
         if not str(error).startswith("Could not load model"):
             raise
         logger.warning("Model %s is not complete in %s; downloading it", model_name, models_dir)
-        return TextEmbedding(model_name, cache_dir=cache_dir)
+        return kind(model_name, cache_dir=cache_dir)

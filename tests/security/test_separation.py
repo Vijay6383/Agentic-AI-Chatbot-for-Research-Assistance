@@ -258,29 +258,30 @@ def test_a_question_that_names_another_users_documents_never_searches_them(
     )
     drain_jobs(client.app)  # type: ignore[arg-type]
     asked_for: list[Any] = []
-    real = ChunkIndex.meaning
+    real = ChunkIndex.search
 
-    def spy(self: ChunkIndex, user_id: UUID, query: str, limit: int, ids: Any) -> list[UUID]:
-        found = real(self, user_id, query, limit, ids)
-        asked_for.append((user_id, ids, found))
-        return found
+    def spy(self: ChunkIndex, user_id: UUID, **asked: Any) -> tuple[list[UUID], list[UUID]]:
+        meant, worded = real(self, user_id, **asked)
+        asked_for.append((user_id, [*meant, *worded]))
+        return meant, worded
 
-    monkeypatch.setattr(ChunkIndex, "meaning", spy)
+    monkeypatch.setattr(ChunkIndex, "search", spy)
     chat = client.post("/chats", headers=bob_headers).json()["id"]
-    answer = client.post(
-        f"/chats/{chat}/messages",
-        json={
-            "question": "What dropout rate was used?",
-            "document_ids": [alices["document_id"], own.json()["id"]],
-        },
-        headers=bob_headers,
-    )
-    assert answer.status_code in {200, 404, 422}, answer.text  # ignored or refused
-    assert asked_for, "the question was never searched"
-    assert alices["document_id"] not in answer.text  # no citation, no mention
-    assert "dropout rate used for training" not in answer.text  # the words of Alice's file
+
+    def ask(document_ids: list[str] | None) -> Any:
+        body = {"question": "What dropout rate was used?", "document_ids": document_ids}
+        return client.post(f"/chats/{chat}/messages", json=body, headers=bob_headers)
+
+    refused = ask([alices["document_id"], own.json()["id"]])
+    assert refused.status_code == 404 and not asked_for  # refused before anything is searched
+    assert alices["document_id"] not in refused.text
+    for answer in (ask(None), ask([own.json()["id"]])):
+        assert answer.status_code == 200, answer.text
+        assert alices["document_id"] not in answer.text  # no citation, no mention
+        assert "dropout rate used for training" not in answer.text  # the words of Alice's file
+    assert len(asked_for) == 2
     bobs_chunks = {c.id for c in db.scalars(select(Chunk).where(Chunk.user_id == bob.id))}
-    for user_id, _, found in asked_for:
+    for user_id, found in asked_for:
         assert user_id == bob.id and set(found) <= bobs_chunks  # never a chunk of Alice's
     # Alice's own question about her document still works.
     chat = client.post("/chats", headers=alice_headers).json()["id"]

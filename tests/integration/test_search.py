@@ -1,0 +1,507 @@
+"""Hybrid search with reranking: the real models and a running Qdrant wherever the ranking is the
+point, small stand-ins where the bookkeeping is."""
+
+import socket
+from collections.abc import Callable
+from typing import Any
+from uuid import UUID, uuid4
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from qdrant_client.http.exceptions import ResponseHandlingException
+from service_support import drain_jobs
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from research_assistant.agent.llm import ScriptedLLM
+from research_assistant.api import deps
+from research_assistant.chunking.model import Chunk as ChunkData
+from research_assistant.db.models import Chunk, Document, Message, User
+from research_assistant.search.fusion import fuse
+from research_assistant.search.index import ChunkIndex, chunk_id
+from research_assistant.search.reranker import Reranker
+from research_assistant.search.service import SearchHit, SearchMode, SearchService
+
+MODES: tuple[SearchMode, ...] = ("keyword", "meaning", "hybrid", "hybrid_rerank")
+
+# Says the same as PARAPHRASE and shares no word with it.
+DOGS = "Dogs often howl for hours if they are left alone at home, which upsets the neighbours."
+PARAPHRASE = "A canine that will not stop barking when its owner leaves"
+# One long sentence with the code in it, among short entries with codes that look like it.
+CODE = "XK-4417-B"
+BOILER = (
+    f"After the autumn audit the committee agreed that the seal on the old boiler, catalogue entry "
+    f"{CODE}, has to be replaced before winter, and asked the caretaker to arrange it with the "
+    "usual contractor."
+)
+OTHER_CODES = (
+    "XK-4417-A", "XK-4417-C", "XK-4417-D", "XK-4471-D", "XK-4147-C",
+    "XK-7441-A", "XK-4411-D", "XK-4477-A", "XK-4414-C", "XK-1447-A",
+)  # fmt: skip
+NOTES = (
+    DOGS,
+    BOILER,
+    *(f"Part {code}." for code in OTHER_CODES),
+    "Photosynthesis turns sunlight into sugar inside the leaves of a plant.",
+    "The quarterly revenue grew by four percent, driven by the new subscription plan.",
+    "Sourdough bread needs a long rise at a cool temperature to develop its flavour.",
+    "The bridge was closed for a week while engineers inspected the steel cables.",
+)
+
+
+class FakeReranker:
+    """Records what it was asked and scores by ``score_of`` (every text the same by default)."""
+
+    def __init__(self, score_of: Callable[[str], float] = lambda text: 0.0) -> None:
+        self.asked: list[list[str]] = []
+        self._score_of = score_of
+
+    def score(self, query: str, texts: list[str]) -> list[float]:
+        self.asked.append(list(texts))
+        return [self._score_of(text) for text in texts]
+
+
+@pytest.fixture
+def search(index: ChunkIndex, reranker: Reranker) -> SearchService:
+    return SearchService(index, reranker)
+
+
+@pytest.fixture
+def alice(make_user: Callable[..., User]) -> UUID:
+    return make_user("alice@example.com").id
+
+
+@pytest.fixture
+def add(db: Session, index: ChunkIndex) -> Callable[..., UUID]:
+    """``add(user_id, *texts)`` stores one ready document, in Postgres and in the index.
+    ``searched`` gives a chunk a search text that differs from the text that is shown."""
+
+    def add_document(
+        user_id: UUID,
+        *texts: str,
+        status: str = "ready",
+        searched: dict[int, str] | None = None,
+    ) -> UUID:
+        document = Document(
+            user_id=user_id, filename=f"{uuid4().hex}.txt", content_hash=uuid4().hex,
+            media_type="text/plain", size_bytes=1, status=status,
+        )  # fmt: skip
+        db.add(document)
+        db.flush()
+        chunks = []
+        for ordinal, text in enumerate(texts):
+            search_text = (searched or {}).get(ordinal, text)
+            db.add(
+                Chunk(
+                    id=chunk_id(document.id, index.chunker, ordinal), document_id=document.id,
+                    user_id=user_id, chunker=index.chunker, ordinal=ordinal, kind="text",
+                    display_text=text, search_text=search_text, page_start=1, page_end=1,
+                    token_count=5,
+                )
+            )  # fmt: skip
+            chunks.append(
+                ChunkData(ordinal, "text", text, search_text, 1, 1, None, None, None, None, 5)
+            )
+        db.commit()
+        index.add(user_id=user_id, document_id=document.id, title="t", chunks=chunks)
+        return document.id
+
+    return add_document
+
+
+def texts(hits: list[SearchHit]) -> list[str]:
+    return [hit.text for hit in hits]
+
+
+def test_hybrid_finds_what_each_search_alone_misses(
+    search: SearchService, add: Callable[..., UUID], alice: UUID
+):
+    add(alice, *NOTES)
+
+    def found(query: str, mode: SearchMode) -> list[str]:
+        return texts(search.search(alice, query, mode=mode).hits)
+
+    assert DOGS not in found(PARAPHRASE, "keyword")  # no word in common
+    assert BOILER not in found(CODE, "meaning")  # ranked below the short look-alikes
+    for mode in ("hybrid", "hybrid_rerank"):
+        assert DOGS in found(PARAPHRASE, mode)
+        assert BOILER in found(CODE, mode)
+    assert found(CODE, "hybrid_rerank")[0] == BOILER
+
+
+def test_ranks_are_reported_for_each_stage(
+    search: SearchService,
+    add: Callable[..., UUID],
+    alice: UUID,
+    index: ChunkIndex,
+    reranker: Reranker,
+):
+    add(alice, *NOTES)
+    query = "Which part is the boiler seal?"
+    meant = index.meaning(alice, query, 50, None)
+    worded = index.keyword(alice, query, 50, None)
+    fused = fuse([meant, worded])
+    fused_places = {chunk: place for place, (chunk, _) in enumerate(fused, start=1)}
+
+    def place(ranking: list[UUID], chunk: UUID) -> int | None:
+        return ranking.index(chunk) + 1 if chunk in ranking else None
+
+    everything = len(NOTES)
+    results = {
+        mode: search.search(alice, query, mode=mode, limit=everything).hits for mode in MODES
+    }
+    for hits in results.values():
+        assert hits
+        assert [hit.ranks.final for hit in hits] == list(range(1, len(hits) + 1))
+    for hit in results["keyword"]:
+        assert hit.ranks.keyword == place(worded, hit.chunk_id)
+        assert (hit.ranks.meaning, hit.ranks.fused, hit.score) == (None, None, None)
+    for hit in results["meaning"]:
+        assert hit.ranks.meaning == place(meant, hit.chunk_id)
+        assert (hit.ranks.keyword, hit.ranks.fused, hit.score) == (None, None, None)
+    for mode in ("hybrid", "hybrid_rerank"):
+        for hit in results[mode]:
+            assert hit.ranks.meaning == place(meant, hit.chunk_id)
+            assert hit.ranks.keyword == place(worded, hit.chunk_id)
+            assert hit.ranks.fused == fused_places[hit.chunk_id]
+    assert any(hit.ranks.keyword is None for hit in results["hybrid"])  # not in that list
+    assert [hit.score for hit in results["hybrid"]] == [score for _, score in fused]
+    assert [hit.ranks.fused for hit in results["hybrid"]] == list(range(1, len(fused) + 1))
+
+    reranked = results["hybrid_rerank"]
+    scores = [hit.score for hit in reranked]
+    assert scores == sorted(scores, reverse=True)
+    # The model's own numbers, neither squashed nor rounded.
+    assert scores == pytest.approx(reranker.score(query, texts(reranked)), abs=1e-4)
+
+
+def test_the_reranker_reads_the_search_text(
+    index: ChunkIndex, add: Callable[..., UUID], alice: UUID
+):
+    add(alice, "shown to the person", searched={0: "what is searched"})
+    fake = FakeReranker()
+    hits = SearchService(index, fake).search(alice, "searched").hits  # type: ignore[arg-type]
+    assert fake.asked == [["what is searched"]]
+    assert texts(hits) == ["shown to the person"]
+
+
+def test_the_reranker_decides_the_order_and_equal_scores_keep_the_fused_one(
+    index: ChunkIndex, add: Callable[..., UUID], alice: UUID
+):
+    add(alice, *NOTES)
+    hybrid = SearchService(index, FakeReranker()).search(alice, CODE, mode="hybrid")  # type: ignore[arg-type]
+    level = SearchService(index, FakeReranker()).search(alice, CODE)  # type: ignore[arg-type]
+    assert texts(level.hits) == texts(hybrid.hits)
+
+    liked = FakeReranker(lambda text: 1.0 if "Sourdough" in text else 0.0)
+    first = SearchService(index, liked).search(alice, "Sourdough " + CODE).hits[0]  # type: ignore[arg-type]
+    assert "Sourdough" in first.text and first.score == 1.0 and first.ranks.final == 1
+
+
+@pytest.mark.parametrize(("limit", "reranked"), [(6, 20), (20, 20), (23, 23)])
+def test_the_top_twenty_or_as_many_as_asked_for_are_reranked(
+    index: ChunkIndex, add: Callable[..., UUID], alice: UUID, limit: int, reranked: int
+):
+    add(alice, *(f"Entry number {n} of the list." for n in range(25)))
+    fake = FakeReranker()
+    hits = SearchService(index, fake).search(alice, "entry of the list", limit=limit).hits  # type: ignore[arg-type]
+    assert [len(asked) for asked in fake.asked] == [reranked]
+    assert len(hits) == limit
+
+
+def test_chunks_postgres_does_not_confirm_take_no_place_in_the_reranking(
+    index: ChunkIndex, add: Callable[..., UUID], alice: UUID
+):
+    add(alice, *(f"Entry number {n} of the list." for n in range(22)))
+    # Ten chunks the index knows and Postgres does not, which match the question better.
+    leftovers = [
+        ChunkData(n, "text", "x", f"entry of the list {n}", 1, 1, None, None, None, None, 5)
+        for n in range(10)
+    ]
+    index.add(user_id=alice, document_id=uuid4(), title="t", chunks=leftovers)
+    fake = FakeReranker()
+    result = SearchService(index, fake).search(alice, "entry of the list", limit=20)  # type: ignore[arg-type]
+    assert [len(asked) for asked in fake.asked] == [20]
+    assert all(text.startswith("Entry number") for text in fake.asked[0])
+    assert [hit.ranks.final for hit in result.hits] == list(range(1, 21))
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_the_index_is_asked_once_more_when_rows_are_missing(
+    index: ChunkIndex,
+    add: Callable[..., UUID],
+    alice: UUID,
+    mode: SearchMode,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """As at the end of ``reindex``: the first answer of the index names a row that is gone."""
+    add(alice, "Entry of the list.")
+    real, calls = index.search, []
+
+    def outdated_first(*args: Any, **kwargs: Any) -> tuple[list[UUID], list[UUID]]:
+        calls.append(1)
+        meant, worded = real(*args, **kwargs)
+        if len(calls) == 1:
+            gone = uuid4()
+            return [gone] if kwargs["vector"] else [], [gone] if kwargs["words"] else []
+        return meant, worded
+
+    monkeypatch.setattr(index, "search", outdated_first)
+    hits = SearchService(index, FakeReranker()).search(alice, "entry", mode=mode).hits  # type: ignore[arg-type]
+    assert texts(hits) == ["Entry of the list."] and len(calls) == 2
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_selected_documents_limit_results(
+    search: SearchService, add: Callable[..., UUID], alice: UUID, mode: SearchMode
+):
+    add(alice, "The dropout rate was 0.1.")
+    chosen = add(alice, "A dropout rate of 0.3 worked less well.")
+    hits = search.search(alice, "dropout rate", mode=mode, document_ids=[chosen]).hits
+    assert [hit.document_id for hit in hits] == [chosen]
+    assert search.search(alice, "dropout rate", mode=mode, document_ids=[]).hits == []
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_empty_library_returns_no_hits(index: ChunkIndex, alice: UUID, mode: SearchMode):
+    fake = FakeReranker()
+    result = SearchService(index, fake).search(alice, "dropout", mode=mode)  # type: ignore[arg-type]
+    assert result.hits == []
+    assert fake.asked == [] and "rerank" not in result.timings_ms  # nothing to rerank
+
+
+@pytest.mark.parametrize("query", ["the of and", "?!"])
+def test_a_question_without_searchable_words_still_gets_the_meaning_results(
+    search: SearchService, add: Callable[..., UUID], alice: UUID, query: str
+):
+    add(alice, *NOTES)
+    assert search.search(alice, query, mode="keyword").hits == []
+    for mode in ("hybrid", "hybrid_rerank"):
+        hits = search.search(alice, query, mode=mode).hits
+        assert len(hits) == 6
+        assert all(hit.ranks.meaning and hit.ranks.keyword is None for hit in hits)
+
+
+def test_hybrid_asks_qdrant_once(
+    search: SearchService,
+    add: Callable[..., UUID],
+    alice: UUID,
+    index: ChunkIndex,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    add(alice, "The dropout rate was 0.1.")
+    client, batches = index._client, []
+    real = client.query_batch_points
+
+    def counted(collection: str, requests: list[Any]) -> Any:
+        batches.append((collection, len(requests)))
+        return real(collection, requests=requests)
+
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("a query outside the batch")
+
+    monkeypatch.setattr(client, "query_batch_points", counted)
+    monkeypatch.setattr(client, "query_points", refuse)
+    assert search.search(alice, "dropout").hits
+    assert batches == [(index.alias, 2)]
+
+
+@pytest.mark.parametrize(
+    ("mode", "stages"),
+    [
+        ("keyword", ["search", "load"]),
+        ("meaning", ["embed", "search", "load"]),
+        ("hybrid", ["embed", "search", "load"]),
+        ("hybrid_rerank", ["embed", "search", "load", "rerank"]),
+    ],
+)
+def test_timings_name_the_stages_that_ran(
+    search: SearchService,
+    add: Callable[..., UUID],
+    alice: UUID,
+    mode: SearchMode,
+    stages: list[str],
+):
+    add(alice, "The dropout rate was 0.1.")
+    timings = search.search(alice, "dropout", mode=mode).timings_ms
+    assert list(timings) == [*stages, "total"]
+    assert all(isinstance(value, int) and value >= 0 for value in timings.values())
+
+
+# ---- the reranking model ----------------------------------------------------------------------
+
+
+def test_scores_come_back_in_the_order_of_the_texts(reranker: Reranker):
+    # Very different lengths, more than one batch: the model sorts them by length inside.
+    passages = [" ".join(["filler"] * (90 - 10 * n)) + " " + NOTES[n] for n in range(9)]
+    together = reranker.score(PARAPHRASE, passages)
+    alone = [reranker.score(PARAPHRASE, [passage])[0] for passage in passages]
+    assert together == pytest.approx(alone, abs=1e-4)
+    assert len({round(score, 2) for score in together}) > 3  # so a mix-up would show
+
+
+def test_no_texts_are_no_call(reranker: Reranker, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(reranker, "_model", None)
+    assert reranker.score("dropout", []) == []
+
+
+def test_a_very_long_question_leaves_room_for_the_passage(reranker: Reranker):
+    question = ("How long do dogs howl when they are left alone at home? " * 80)[:4000]
+    dogs, bread = reranker.score(question, [DOGS, NOTES[-2]])
+    assert dogs > bread  # alike had the passage been cut away
+
+
+def test_the_reranker_loads_without_network(reranker: Reranker, monkeypatch: pytest.MonkeyPatch):
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        raise OSError("network blocked")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket, "getaddrinfo", refuse)
+    offline = Reranker(reranker.model_name, reranker.models_dir)
+    assert len(offline.score("hello", ["hello there"])) == 1
+
+
+# ---- the web API ------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def bob(client: TestClient, sign_up: Callable[..., dict[str, str]]) -> dict[str, str]:
+    return sign_up(client, "bob@example.com")
+
+
+def upload(client: TestClient, name: str, data: bytes, **kwargs: Any) -> str:
+    response = client.post("/documents", files={"file": (name, data)}, **kwargs)
+    assert response.status_code == 202, response.text
+    drain_jobs(client.app)  # type: ignore[arg-type]
+    return str(response.json()["id"])
+
+
+def test_search_route_reports_scores_and_timings(client: TestClient, two_page_pdf_bytes: bytes):
+    document = upload(client, "paper.pdf", two_page_pdf_bytes)
+    response = client.post("/search", json={"query": "What dropout rate was used?"})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert set(body) == {"hits", "timings_ms"}
+    assert set(body["timings_ms"]) == {"embed", "search", "load", "rerank", "total"}
+    best = body["hits"][0]
+    assert set(best) == {
+        "chunk_id", "document_id", "filename", "text", "kind", "page_start", "page_end",
+        "section", "label", "table_index", "ranks", "score",
+    }  # fmt: skip
+    assert best["document_id"] == document and best["filename"] == "paper.pdf"
+    assert "dropout rate of 0.1" in best["text"] and best["page_start"] == 2
+    assert set(best["ranks"]) == {"meaning", "keyword", "fused", "final"}
+    assert best["ranks"]["final"] == 1 and best["ranks"]["fused"] is not None
+    assert isinstance(best["score"], float)
+
+    plain = client.post("/search", json={"query": "dropout", "mode": "keyword", "limit": 1}).json()
+    assert len(plain["hits"]) == 1 and plain["hits"][0]["score"] is None
+    assert set(plain["timings_ms"]) == {"search", "load", "total"}
+
+
+def test_an_answer_uses_hybrid_search_with_reranking(client: TestClient, two_page_pdf_bytes: bytes):
+    upload(client, "paper.pdf", two_page_pdf_bytes)
+    chat = client.post("/chats").json()["id"]
+    answer = client.post(f"/chats/{chat}/messages", json={"question": "Dropout rate?"}).json()
+    assert set(answer["timings"]) == {"embed", "search", "load", "rerank", "model", "total"}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"query": "   "},
+        {"query": "x" * 4001},
+        {"query": "a\x00b"},
+        {"query": "dropout", "mode": "fuzzy"},
+        {"query": "dropout", "limit": 0},
+        {"query": "dropout", "limit": 21},
+        {"query": "dropout", "document_ids": ["paper.pdf"]},
+    ],
+)
+def test_the_search_route_refuses_what_it_cannot_do(client: TestClient, body: dict[str, Any]):
+    response = client.post("/search", json=body)
+    assert response.status_code == 422 and set(response.json()) == {"message"}
+
+
+def test_searching_needs_a_sign_in(client: TestClient):
+    del client.headers["Authorization"]
+    assert client.post("/search", json={"query": "dropout"}).status_code == 401
+
+
+def test_the_search_route_says_when_the_index_is_down(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    index: ChunkIndex = client.app.dependency_overrides[deps.get_index]()  # type: ignore[attr-defined]
+
+    def down(*args: Any, **kwargs: Any) -> None:
+        raise ResponseHandlingException(ConnectionError("refused"))
+
+    monkeypatch.setattr(index._client, "query_batch_points", down)
+    response = client.post("/search", json={"query": "dropout"})
+    assert response.status_code == 503 and "Qdrant" in response.json()["message"]
+
+
+def test_selecting_another_users_document_returns_404(
+    client: TestClient,
+    bob: dict[str, str],
+    scripted_llm: ScriptedLLM,
+    db: Session,
+    two_page_pdf_bytes: bytes,
+):
+    mine = upload(client, "paper.pdf", two_page_pdf_bytes)
+    theirs = upload(client, "secret.txt", b"The dropout rate was 0.7.", headers=bob)
+    going = upload(client, "old.txt", b"Something old about dropout.")
+    assert client.delete(f"/documents/{going}").status_code == 202
+    chat = client.post("/chats").json()["id"]
+    not_found = client.get(f"/documents/{theirs}").json()
+
+    for selected in ([theirs], [mine, theirs], [str(uuid4())], [going]):
+        body = {"query": "dropout", "document_ids": selected}
+        asked = {"question": "dropout", "document_ids": selected}
+        for response in (
+            client.post("/search", json=body),
+            client.post(f"/chats/{chat}/messages", json=asked),
+        ):
+            assert (response.status_code, response.json()) == (404, not_found)
+    assert scripted_llm.calls == []
+    assert db.scalars(select(Message)).all() == []
+
+
+def test_a_selected_document_that_is_not_ready_finds_nothing(client: TestClient):
+    response = client.post("/documents", files={"file": ("a.txt", b"Dropout was 0.1.")})
+    waiting = response.json()["id"]  # no worker has run: it is queued
+    found = client.post("/search", json={"query": "dropout", "document_ids": [waiting]})
+    assert found.status_code == 200 and found.json()["hits"] == []
+
+
+# ---- at the start of the API ------------------------------------------------------------------
+
+
+def test_the_api_loads_the_reranker_at_its_start(
+    make_app: Callable[..., FastAPI], reranker: Reranker
+):
+    app, loads = make_app(None), []
+
+    def load() -> Reranker:
+        loads.append(1)
+        return reranker
+
+    app.dependency_overrides[deps.get_reranker] = load
+    with TestClient(app):
+        assert loads == [1]
+
+
+def test_the_api_starts_when_the_reranker_cannot_be_loaded(
+    make_app: Callable[..., FastAPI], caplog: pytest.LogCaptureFixture
+):
+    app = make_app(None)
+
+    def broken() -> Reranker:
+        raise OSError("password=hunter2")
+
+    app.dependency_overrides[deps.get_reranker] = broken
+    with TestClient(app) as client:
+        assert client.get("/health/live").status_code == 200
+    assert "reranking model" in caplog.text and "hunter2" not in caplog.text

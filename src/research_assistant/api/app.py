@@ -16,8 +16,14 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from research_assistant.agent.llm import warm_up_in_background
 from research_assistant.api.database import DatabaseSetup, database_ready, is_connection_failure
-from research_assistant.api.deps import IndexUnavailable, get_index, get_llm, provide
-from research_assistant.api.routes import auth, chats, documents, health
+from research_assistant.api.deps import (
+    IndexUnavailable,
+    get_index,
+    get_llm,
+    get_reranker,
+    provide,
+)
+from research_assistant.api.routes import auth, chats, documents, health, search
 from research_assistant.api.schemas import ErrorOut
 from research_assistant.auth.passwords import dummy_hash
 from research_assistant.auth.tokens import SecretTooShort, signing_secret
@@ -46,6 +52,14 @@ def _start(app: FastAPI) -> None:
         logger.warning(
             "The search index is not available yet (%s). The API starts anyway and sets "
             "the index up when Qdrant is reachable.",
+            safe_reason(error),
+        )
+    try:
+        provide(app, get_reranker)  # loaded now, so the first question does not wait for it
+    except Exception as error:  # not there and not downloadable: tried again when it is used
+        logger.warning(
+            "The reranking model could not be loaded (%s). The API starts anyway and loads "
+            "it when it is used.",
             safe_reason(error),
         )
     if get_settings().resolved_provider() == "ollama":
@@ -132,6 +146,7 @@ def create_app() -> FastAPI:
     app.include_router(auth.router, dependencies=needs_database)
     app.include_router(documents.router, dependencies=needs_database)
     app.include_router(chats.router, dependencies=needs_database)
+    app.include_router(search.router, dependencies=needs_database)
     app.include_router(health.router)
     return app
 

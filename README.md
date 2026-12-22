@@ -16,9 +16,14 @@ features are not in this version and come back with the agent (see "What is comi
   passage, between sentences. A table is never mixed with text. A large one is split between rows,
   and every piece repeats its caption and header row. A source from a table is named
   ("paper.pdf, page 8, Table 3") and its passage is shown as a table.
-- Ask a question. The program searches your documents by meaning, gives the best passages to a
-  language model and shows its answer with the file and page of each source it cites. If the documents
+- Ask a question. The program searches your documents by meaning and by keywords, merges the two
+  lists, lets a small reranking model on your computer order the best 20, and gives the best 6 to a
+  language model. It shows the answer with the file and page of each source it cites. If the documents
   do not contain the answer, it says so.
+- `POST /search` on the API (signed in) searches without a language model:
+  `{"query": "...", "mode": "hybrid_rerank", "limit": 6}`, optionally with `document_ids`. It returns
+  the passages with their place after each stage and their score, and how long each stage took. The
+  modes are `keyword`, `meaning`, `hybrid` and `hybrid_rerank`.
 - The language model is Groq (put a `GROQ_API_KEY` in `.env`) or a local Ollama with `qwen3:8b`.
 - Everything is stored in Postgres and Qdrant on your own computer.
 - People create an account with an email and a password (at least 10 characters) and sign in. Each
@@ -161,9 +166,9 @@ uv run pytest tests/smoke --compose       # builds and starts everything with Do
 
 ## What is coming
 
-Search that mixes keywords and meaning with reranking, and a published benchmark of it; an agent that
-brings back web search and Python with plots; streamed answers and a saved chat list; summaries of whole
-documents; a sandbox for the Python tool; a finished screen.
+A published benchmark of the search; an agent that brings back web search and Python with plots;
+streamed answers and a saved chat list; summaries of whole documents; a sandbox for the Python tool; a
+finished screen.
 
 ## Licence
 

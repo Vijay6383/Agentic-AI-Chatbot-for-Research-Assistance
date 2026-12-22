@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from research_assistant.jobs.handlers import Services
     from research_assistant.search.embedder import Embedder
     from research_assistant.search.index import ChunkIndex
+    from research_assistant.search.reranker import Reranker
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -293,6 +294,15 @@ def embedder() -> "Embedder":
     return Embedder(settings.embed_model, settings.models_dir)
 
 
+@pytest.fixture(scope="session")
+def reranker() -> "Reranker":
+    """The reranking model, loaded once per test session."""
+    from research_assistant.search.reranker import Reranker
+
+    settings = Settings()
+    return Reranker(settings.rerank_model, settings.models_dir)
+
+
 @pytest.fixture
 def index(qdrant: QdrantClient, embedder: "Embedder") -> Iterator["ChunkIndex"]:
     """An index on empty test collections; they are deleted afterwards."""
@@ -412,11 +422,18 @@ def make_app(
     files_dir: Path,
     qdrant: QdrantClient,
     embedder: "Embedder",
+    reranker: "Reranker",
     monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator["Callable[[BaseChatModel | None], FastAPI]"]:
     """Build the API on the test database and test Qdrant collections, with the given model."""
     from research_assistant.api.app import create_app
-    from research_assistant.api.deps import get_embedder, get_index, get_llm, get_qdrant
+    from research_assistant.api.deps import (
+        get_embedder,
+        get_index,
+        get_llm,
+        get_qdrant,
+        get_reranker,
+    )
     from research_assistant.search.index import ChunkIndex
 
     monkeypatch.setenv("LLM_PROVIDER", "scripted")  # no warm-up call, no look at Ollama
@@ -432,6 +449,7 @@ def make_app(
                 get_qdrant: lambda: qdrant,
                 get_embedder: lambda: embedder,
                 get_index: lambda: index,
+                get_reranker: lambda: reranker,
                 get_llm: lambda: llm,
             }
         )

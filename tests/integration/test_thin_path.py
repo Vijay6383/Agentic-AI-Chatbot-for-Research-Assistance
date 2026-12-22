@@ -55,7 +55,7 @@ def test_upload_then_ask_returns_cited_answer(
     )
     assert "dropout rate of 0.1" in body["citations"][0]["excerpt"]
     assert body["citations"][0]["filename"] == "paper.pdf"
-    assert set(body["timings"]) >= {"meaning", "model", "total"}
+    assert set(body["timings"]) >= {"embed", "search", "load", "rerank", "model", "total"}
 
 
 def test_the_answer_and_its_citations_are_saved_with_the_chat(

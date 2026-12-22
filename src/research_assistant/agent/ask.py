@@ -67,7 +67,7 @@ def answer_question(
     if llm is None:
         raise UserFacingError(no_model_message(get_settings()), status=503)
     started = time.perf_counter()
-    result = search.search(user_id, question, document_ids=document_ids, mode="meaning")
+    result = search.search(user_id, question, document_ids=document_ids)
     timings = dict(result.timings_ms)
     if not result.hits:  # nothing to read, so nothing to ask the model
         timings["total"] = _since(started)
