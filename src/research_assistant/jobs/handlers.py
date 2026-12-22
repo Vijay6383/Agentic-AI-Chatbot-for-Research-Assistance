@@ -238,9 +238,15 @@ def process(job: Job, run: Run) -> None:
     """
     try:
         _process(job, run)
-    except queue.LostJob:
-        if _document_is_gone_or_deleting(job.document_id):
-            forget_or_queue_removal(run.services, job.document_id)
+    except BaseException:
+        # Whatever ended the run (a lost job, a stop, a timeout, a permanent error): when the
+        # document is gone or being deleted, what this run wrote is removed, because a batch
+        # may have reached Qdrant even when the call that sent it raised.
+        try:
+            if _document_is_gone_or_deleting(job.document_id):
+                forget_or_queue_removal(run.services, job.document_id)
+        except Exception as error:
+            logger.warning("Could not look after a deleted document: %s", safe_reason(error))
         raise
 
 

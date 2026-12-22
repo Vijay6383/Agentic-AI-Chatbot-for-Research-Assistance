@@ -104,13 +104,18 @@ def services_for(index: object, embedder: object) -> "Services":
 
 
 def waiting_for_a_lock() -> bool:
-    """Whether some other connection waits for a row lock right now. Tests use it to know that
-    a staged request has reached the lock it is supposed to wait on."""
+    """Whether some other connection to this database waits for a lock right now. Tests use it
+    to know that a staged request has reached the lock it is supposed to wait on. Other
+    databases of the server (parts of the suite run side by side) are not looked at."""
     from research_assistant.db.session import get_engine
 
     with get_engine().connect() as connection:
         return bool(
             connection.scalar(
-                text("SELECT count(*) FROM pg_locks WHERE NOT granted AND pid <> pg_backend_pid()")
+                text(
+                    "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid "
+                    "WHERE NOT l.granted AND a.datname = current_database() "
+                    "AND l.pid <> pg_backend_pid()"
+                )
             )
         )

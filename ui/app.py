@@ -176,6 +176,7 @@ def show_documents(
     finished (with the same arguments, so the list is handed over once): it reads the list."""
     documents = handed_over.pop("first", None)
     fresh = documents is None
+    check_sign_in()
     if documents is None:
         try:
             documents = client.documents()
@@ -188,8 +189,19 @@ def show_documents(
         st.text("No documents yet.")
     for document in documents:
         show_document(client, document)
-    if fresh and waiting and not any(d.status in UNFINISHED for d in documents):
-        st.rerun()  # all finished: a whole run, which also ends the timer
+    changed = st.session_state.pop("list_changed", False)
+    if fresh and (changed or (waiting and not any(d.status in UNFINISHED for d in documents))):
+        # A whole run, for what only a whole run shows (the notice, the timer, the hint above the
+        # chat). Only here, in a run of the list alone: a whole run is never cut short, so a
+        # question that comes with it is always asked.
+        st.rerun()
+
+
+def check_sign_in() -> None:
+    """A button's callback cannot end the session itself (``st.rerun`` in a callback would drop
+    a question that comes with the run); it leaves a mark that the next run acts on."""
+    if st.session_state.get("sign_in_ended"):
+        end_session(SIGNED_OUT_NOTICE)
 
 
 def _problems() -> dict[str, str]:
@@ -199,8 +211,9 @@ def _problems() -> dict[str, str]:
 
 
 def ask_to_delete(document_id: str) -> None:
-    """Callbacks change the state before the run, so no rerun of the list has to be asked for:
-    that raises in a whole run, which Streamlit makes of a click that comes during one."""
+    """The buttons of the list do their work in callbacks, which run before the script: a whole
+    run that Streamlit makes of a click and a question reads the changed list, and nothing in
+    the script has to ask for a rerun that would drop the question."""
     _problems().pop(document_id, None)
     st.session_state["confirm_delete"] = document_id
 
@@ -210,14 +223,30 @@ def stop_asking(document_id: str) -> None:
     st.session_state.pop("confirm_delete", None)
 
 
-def confirm_delete(document_id: str) -> None:
+def do_action(document_id: str, action: Callable[[], object], notice: str | None = None) -> None:
+    """Do what a button asked. On failure keep why, to show at the document's own place until
+    the next action on it. Sets a mark that the list has changed (for a whole run)."""
     _problems().pop(document_id, None)
+    try:
+        action()
+    except ApiError as error:
+        if error.status == UNAUTHORIZED:
+            st.session_state["sign_in_ended"] = True
+        else:
+            _problems()[document_id] = str(error)
+        return
+    if notice:
+        st.session_state["notice"] = notice
+    st.session_state["list_changed"] = True
+
+
+def retry(client: ApiClient, document_id: str) -> None:
+    do_action(document_id, lambda: client.retry_document(document_id))
+
+
+def confirm_delete(client: ApiClient, document_id: str, filename: str) -> None:
     st.session_state.pop("confirm_delete", None)
-    st.session_state["delete_now"] = document_id
-
-
-def forget_problem(document_id: str) -> None:
-    _problems().pop(document_id, None)
+    do_action(document_id, lambda: client.delete_document(document_id), f"Deleting {filename}.")
 
 
 def show_document(client: ApiClient, document: Document) -> None:
@@ -228,20 +257,15 @@ def show_document(client: ApiClient, document: Document) -> None:
             st.empty() for _ in range(6)
         )
     key = document.id
-    if document.status == "failed" and retry_place.button(
-        "Try again", key=f"retry-{key}", on_click=forget_problem, args=(key,)
-    ):
-        if run_action(key, lambda: client.retry_document(key)):
-            st.rerun()  # a whole run: the document is "queued" again and must start refreshing
-    if st.session_state.get("delete_now") == key:
-        st.session_state.pop("delete_now")
-        if run_action(key, lambda: client.delete_document(key)):
-            st.session_state["notice"] = f"Deleting {document.filename}."
-            st.rerun()
+    if document.status == "failed":
+        retry_place.button("Try again", key=f"retry-{key}", on_click=retry, args=(client, key))
     if st.session_state.get("confirm_delete") == key:
         question_place.text(f"Delete {document.filename}? This cannot be undone.")
         confirm_place.button(
-            "Yes, delete it", key=f"confirm-{key}", on_click=confirm_delete, args=(key,)
+            "Yes, delete it",
+            key=f"confirm-{key}",
+            on_click=confirm_delete,
+            args=(client, key, document.filename),
         )
         cancel_place.button("Cancel", key=f"cancel-{key}", on_click=stop_asking, args=(key,))
     else:
@@ -249,19 +273,6 @@ def show_document(client: ApiClient, document: Document) -> None:
     if key in _problems():  # until the next action on this document
         with problem_place.container():
             show_error(_problems()[key])
-
-
-def run_action(document_id: str, action: Callable[[], object]) -> bool:
-    """Do what a button asked. On failure keep why, to show at the document's own place. Returns
-    whether it worked."""
-    try:
-        action()
-    except ApiError as error:
-        if error.status == UNAUTHORIZED:
-            end_session(SIGNED_OUT_NOTICE)
-        _problems()[document_id] = str(error)
-        return False
-    return True
 
 
 def add_document(client: ApiClient, name: str, data: bytes) -> str | None:
@@ -314,6 +325,7 @@ def main() -> None:
     st.set_page_config(page_title="Research Assistant", page_icon=None)
     st.title("Research Assistant")
     st.caption("Ask questions about your own documents. Each answer names the pages it uses.")
+    check_sign_in()
     hint_place = st.empty()  # above the chat, so what is added below it never moves it
     sign_in_place = st.empty()  # the form, or nothing: the same place in every run
     token = st.session_state.get("token")

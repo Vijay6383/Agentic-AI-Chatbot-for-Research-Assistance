@@ -104,7 +104,7 @@ def _fail(
 
 def _tidy(job: Job, tidy: Callable[[Job, Services], None], services: Services) -> None:
     with session_scope() as session:
-        queue.require_owner(session, job)  # a run that lost its job tidies nothing
+        queue.heartbeat(session, job)  # the same check, and the removal starts with a full lease
     try:
         tidy(job, services)
     except Exception as error:  # the document fails all the same: it cannot be searched

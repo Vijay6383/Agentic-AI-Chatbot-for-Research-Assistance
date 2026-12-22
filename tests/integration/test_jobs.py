@@ -163,14 +163,20 @@ def test_two_workers_never_claim_the_same_job(db: Session, make_user: Callable[.
 def test_a_job_that_another_worker_holds_locked_is_skipped_not_waited_for(
     db: Session, make_user: Callable[..., User]
 ):
+    from sqlalchemy import create_engine
     from sqlalchemy.orm import Session as OrmSession
+    from sqlalchemy.pool import NullPool
 
     from research_assistant.db.session import get_engine
+
+    # An engine of its own: ``claim`` commits, and a ``SET`` that is committed would stay on a
+    # pooled connection of the shared engine and reach later tests.
+    own = create_engine(get_engine().url, poolclass=NullPool)
 
     user = make_user()
     first = job_of(db, new_document(user, b"One.\n", "one.txt"))
     second = job_of(db, new_document(user, b"Two.\n", "two.txt"))
-    with OrmSession(get_engine()) as holder, OrmSession(get_engine()) as other:
+    with OrmSession(own) as holder, OrmSession(own) as other:
         # Without SKIP LOCKED the claim would wait for the lock for ever: fail instead of hang.
         other.execute(text("SET lock_timeout = '2s'"))
         held = holder.scalars(
@@ -181,6 +187,9 @@ def test_a_job_that_another_worker_holds_locked_is_skipped_not_waited_for(
         assert claimed is not None and claimed.id == second.id  # it went on to the next one
         assert queue.claim(other) is None  # and the locked one is not waited for
         holder.rollback()
+    own.dispose()
+    with get_engine().connect() as connection:  # nothing reached the shared connections
+        assert connection.scalar(text("SHOW lock_timeout")) == "0"
 
 
 def test_job_from_dead_worker_is_picked_up_after_lease(

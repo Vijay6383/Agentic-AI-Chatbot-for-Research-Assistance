@@ -6,13 +6,14 @@ import threading
 from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 from qdrant_client import QdrantClient
 from service_support import FrozenTime, drain_jobs, waiting_for_a_lock
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 from test_job_worker import WAIT, Block, join_job_threads, take_over, wait_for
 from test_jobs import (
@@ -35,7 +36,7 @@ from research_assistant.db.models import (
     User,
 )
 from research_assistant.db.session import get_engine, session_scope
-from research_assistant.jobs import handlers, queue
+from research_assistant.jobs import handlers, queue, worker
 from research_assistant.jobs.handlers import NO_TEXT, Services
 from research_assistant.jobs.worker import run_next
 from research_assistant.search.index import ChunkIndex
@@ -409,3 +410,166 @@ def test_asking_for_a_document_of_someone_else_does_not_wait_for_its_lock(
     holder.close()
     assert not waited, "the request waited for a lock on a document that is not the person's"
     assert [getattr(e, "status", None) for e in errors] == [404]
+
+
+# ---- 2: vectors of a deleted document, whatever error the run ends with -----------------------
+
+
+def test_a_last_attempt_that_fails_after_its_batch_arrived_leaves_no_vectors_of_a_deleted_one(
+    db: Session,
+    make_user: Callable[..., User],
+    services: Services,
+    index: ChunkIndex,
+    qdrant: QdrantClient,
+    files_dir: Any,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Third attempt: the person deletes the document, the delete job finishes completely, and
+    then the batch of the run reaches Qdrant but its answer is lost (a timeout)."""
+    monkeypatch.setattr(handlers, "EMBED_BATCH", 1)
+    user = make_user()
+    document = new_document(user, MANY_PARAGRAPHS)
+    db.execute(
+        update(Job).where(Job.document_id == document.id).values(attempts=queue.MAX_ATTEMPTS - 1)
+    )
+    db.commit()
+    real_add = ChunkIndex.add
+    calls: list[int] = []
+
+    def add(self: ChunkIndex, **kwargs: Any) -> None:
+        calls.append(1)
+        if len(calls) != 2:
+            return real_add(self, **kwargs)
+        make_service().delete(user.id, document.id)
+        assert run_next(services) is True  # another worker does the whole deletion
+        real_add(self, **kwargs)  # the batch arrives late ...
+        raise TimeoutError("the answer was lost")  # ... and its answer is lost
+
+    monkeypatch.setattr(ChunkIndex, "add", add)
+    assert run_next(services) is True
+    while run_next(services):
+        pass
+    db.expire_all()
+    assert db.get(Document, document.id) is None
+    assert points(qdrant, index, document) == 0
+
+
+def test_a_run_that_lost_its_job_and_ends_with_another_error_still_removes_what_it_wrote(
+    db: Session,
+    make_user: Callable[..., User],
+    services: Services,
+    index: ChunkIndex,
+    qdrant: QdrantClient,
+    monkeypatch: pytest.MonkeyPatch,
+    two_page_pdf_bytes: bytes,
+):
+    user = make_user()
+    document = new_document(user, two_page_pdf_bytes, "paper.pdf")
+    inside, go = threading.Event(), threading.Event()
+    real_add = ChunkIndex.add
+
+    def add_late_then_time_out(self: ChunkIndex, **kwargs: Any) -> None:
+        inside.set()
+        assert go.wait(WAIT)
+        real_add(self, **kwargs)
+        raise TimeoutError("the answer was lost")
+
+    monkeypatch.setattr(ChunkIndex, "add", add_late_then_time_out)
+    thread = run_in_thread(lambda: run_next(services, heartbeat_seconds=3600))
+    assert inside.wait(WAIT)  # attempt 1 is inside the call
+    take_over(db, document)  # attempt 2 has the job ...
+    make_service().delete(user.id, document.id)  # ... the document is deleted completely
+    monkeypatch.setattr(ChunkIndex, "add", real_add)
+    assert run_next(services) is True
+    go.set()  # attempt 1's batch arrives, and its call raises
+    thread.join(WAIT)
+    join_job_threads()
+    assert points(qdrant, index, document) == 0
+
+
+# ---- 3: the lock on cited documents is FOR KEY SHARE ------------------------------------------
+
+
+def test_answers_that_cite_the_same_document_do_not_wait_for_each_other_but_a_deletion_does(
+    db: Session, make_user: Callable[..., User], two_page_pdf_bytes: bytes
+):
+    document = new_document(make_user(), two_page_pdf_bytes, "paper.pdf")
+    first, second, other = Session(get_engine()), Session(get_engine()), Session(get_engine())
+    try:
+        for session in (first, second, other):
+            session.execute(text("SET lock_timeout = '1s'"))
+        assert chats._documents_still_there(first, {document.id}) == {document.id}
+        # a second answer is not held up, and neither is the worker writing the progress
+        assert chats._documents_still_there(second, {document.id}) == {document.id}
+        other.execute(update(Document).where(Document.id == document.id).values(progress=7))
+        other.commit()
+        # a deletion (which needs the whole row) waits for both
+        with pytest.raises(OperationalError, match="lock timeout"):
+            other.scalars(
+                select(Document).where(Document.id == document.id).with_for_update()
+            ).one()
+    finally:
+        for session in (first, second, other):
+            session.rollback()
+            session.close()
+
+
+# ---- 4: the tidy step starts with a full lease ------------------------------------------------
+
+
+def test_tidying_up_after_a_failure_starts_with_a_full_lease(
+    db: Session,
+    make_user: Callable[..., User],
+    services: Services,
+    frozen_time: FrozenTime,
+):
+    document = new_document(make_user())
+    with session_scope() as session:
+        job = queue.claim(session)
+    assert job is not None
+    frozen_time.advance(queue.LEASE_SECONDS + 1)  # the lease has run out, nobody took the job
+    tidied: list[Any] = []
+    worker._tidy(job, lambda j, s: tidied.append(job_of(db, document).lease_until), services)
+    assert tidied and tidied[0] > frozen_time()  # the removal started with a fresh lease
+
+
+# ---- 6: the lock helper looks at this database only -------------------------------------------
+
+
+def test_waiting_for_a_lock_in_another_database_is_not_seen(db: Session):
+    import psycopg
+
+    url = get_engine().url
+    name = f"{url.database}_other_{uuid4().hex[:8]}"
+    admin = url.set(database="postgres").render_as_string(hide_password=False)
+    admin = admin.replace("postgresql+psycopg", "postgresql")
+    other_url = admin.rsplit("/", 1)[0] + "/" + name
+    with psycopg.connect(admin, autocommit=True) as connection:
+        connection.execute(f'CREATE DATABASE "{name}"')
+    try:
+        with (
+            psycopg.connect(other_url, autocommit=False) as holder,
+            psycopg.connect(other_url, autocommit=False) as waiter,
+        ):
+            holder.execute("CREATE TABLE t (id int PRIMARY KEY)")
+            holder.execute("INSERT INTO t VALUES (1)")
+            holder.commit()
+            holder.execute("UPDATE t SET id = 1 WHERE id = 1")  # holds the row
+            thread = run_in_thread(lambda: waiter.execute("UPDATE t SET id = 1 WHERE id = 1"))
+            try:
+                with psycopg.connect(other_url, autocommit=True) as looker:
+                    wait_for(
+                        lambda: bool(
+                            looker.execute(
+                                "SELECT count(*) FROM pg_locks WHERE NOT granted"
+                            ).fetchone()[0]  # type: ignore[index]
+                        ),
+                        "the other database's waiter",
+                    )
+                assert waiting_for_a_lock() is False  # it is not in this database
+            finally:
+                holder.rollback()
+                thread.join(WAIT)
+    finally:
+        with psycopg.connect(admin, autocommit=True) as connection:
+            connection.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')

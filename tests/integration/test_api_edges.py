@@ -445,6 +445,24 @@ def test_a_request_that_shared_a_failed_attempt_is_answered_like_the_one_that_ma
     )
 
 
+def test_an_unexpected_answer_from_qdrant_is_logged_with_its_traceback(
+    caplog: pytest.LogCaptureFixture,
+):
+    from httpx import Headers
+    from qdrant_client.http.exceptions import UnexpectedResponse
+
+    app = create_app()
+
+    @app.get("/leader")
+    def leader() -> None:
+        raise UnexpectedResponse(503, "Error", b"Service internal error", Headers())
+
+    TestClient(app, raise_server_exceptions=False).get("/leader")
+    [record] = [r for r in caplog.records if r.getMessage() == "Qdrant did not answer"]
+    assert record.exc_info is not None and record.exc_info[2] is not None  # a traceback
+    assert isinstance(record.exc_info[1], UnexpectedResponse)  # of the error itself
+
+
 def test_an_unexpected_answer_from_qdrant_gives_the_same_503_to_the_request_that_tried():
     """The request that sets the index up gets the error itself, the ones that waited for it get
     ``IndexUnavailable``: both are answered the same way."""

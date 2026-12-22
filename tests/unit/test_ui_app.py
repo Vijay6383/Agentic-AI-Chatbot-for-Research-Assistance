@@ -545,3 +545,63 @@ def test_a_citation_without_a_passage_has_no_empty_expander(api: StubApi):
     app = ask(open_screen(), "What?")
     assert "[1] paper.pdf, pages 1-2" in texts(app) or any("[1] paper.pdf" in t for t in texts(app))
     assert not app.expander
+
+
+# ---- a click in the list that Streamlit merges with a question --------------------------------
+
+
+def questions_asked(api: StubApi) -> list[str]:
+    return [r.path for r in api.requests if r.method == "POST" and "/messages" in r.path]
+
+
+def methods(api: StubApi, method: str) -> list[str]:
+    return [r.path for r in api.requests if r.method == method and "/messages" not in r.path]
+
+
+@pytest.mark.parametrize("what", ["retry", "confirm"])
+def test_a_click_that_streamlit_merges_with_a_question_does_not_drop_the_question(
+    api: StubApi, what: str
+):
+    """A click comes while a question is being answered; Streamlit runs it together with the
+    next whole run. Staged: click without running, set the question, then one run."""
+    api.documents.append({**DOCUMENT, "status": "failed", "error": "No."})
+    app = open_screen()
+    if what == "confirm":
+        app.button(key="delete-1").click().run()
+    app.button(key=f"{what}-1").click()
+    app.chat_input[0].set_value("What was the dropout rate?")
+    app.run()
+    assert not app.exception
+    assert len(questions_asked(api)) == 1  # the question was sent
+    assert [m.name for m in app.chat_message] == ["user", "assistant"]  # and is on the screen
+    sent = methods(api, "POST" if what == "retry" else "DELETE")
+    assert [p for p in sent if p != "/chats"] == [
+        "/documents/1/retry" if what == "retry" else "/documents/1"
+    ]  # and the action happened once
+
+
+def test_a_confirmed_deletion_never_runs_again_on_a_later_action(api: StubApi):
+    api.documents.append(DOCUMENT)
+    app = open_screen()
+    app.button(key="delete-1").click().run()
+    api.route("GET", "/documents", lambda r: json_reply(500, {"message": "List is away."}))
+    app.button(key="confirm-1").click().run()  # the deletion is sent; reading the list fails
+    assert "Error: List is away." in texts(app)
+    assert methods(api, "DELETE") == ["/documents/1"]
+    api.route("GET", "/documents", lambda r: json_reply(200, [DOCUMENT]))
+    ask(app, "What was the dropout rate?")  # an unrelated action
+    assert methods(api, "DELETE") == ["/documents/1"]  # no second deletion
+    assert len(questions_asked(api)) == 1
+
+
+@pytest.mark.parametrize("what", ["retry", "confirm"])
+def test_an_ended_sign_in_in_a_click_leads_to_the_sign_in_form(api: StubApi, what: str):
+    api.documents.append({**DOCUMENT, "status": "failed", "error": "No."})
+    api.route("POST", r"/documents/[^/]+/retry", lambda r: api.ended())
+    api.route("DELETE", r"/documents/[^/]+", lambda r: api.ended())
+    app = open_screen()
+    if what == "confirm":
+        app.button(key="delete-1").click().run()
+    app.button(key=f"{what}-1").click().run()
+    assert [b.label for b in app.button] == ["Sign in", "Create account"]
+    assert texts(app) == ["Your sign-in has ended. Sign in again."]

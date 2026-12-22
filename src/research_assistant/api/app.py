@@ -60,6 +60,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     yield
 
 
+_QDRANT_DOWN = "The search index (Qdrant) is not reachable. Start it and try again."
+
+
 def _error(message: str, status: int, headers: dict[str, str] | None = None) -> JSONResponse:
     return JSONResponse(ErrorOut(message=message).model_dump(), status, headers)
 
@@ -95,13 +98,14 @@ def create_app() -> FastAPI:
     @app.exception_handler(ResponseHandlingException)
     async def qdrant_down(_: Request, error: ResponseHandlingException) -> JSONResponse:
         logger.error("Qdrant did not answer", exc_info=error)
-        return _error("The search index (Qdrant) is not reachable. Start it and try again.", 503)
+        return _error(_QDRANT_DOWN, 503)
 
     @app.exception_handler(UnexpectedResponse)
     async def qdrant_unexpected(_: Request, error: UnexpectedResponse) -> JSONResponse:
         """Qdrant answered, but not as it should (it is not ready, say): the same answer as for
         the requests that waited for the attempt that failed this way."""
-        return await qdrant_down(_, ResponseHandlingException(error))
+        logger.error("Qdrant did not answer", exc_info=error)  # the error that was raised
+        return _error(_QDRANT_DOWN, 503)
 
     @app.exception_handler(OperationalError)
     async def database_down(_: Request, error: OperationalError) -> JSONResponse:
@@ -116,8 +120,10 @@ def create_app() -> FastAPI:
     @app.exception_handler(IndexUnavailable)
     async def index_unavailable(request: Request, error: IndexUnavailable) -> JSONResponse:
         """This request waited for an attempt to set the index up, and the attempt failed."""
-        if isinstance(error.cause, ResponseHandlingException | UnexpectedResponse):
-            return await qdrant_down(request, ResponseHandlingException(error.cause))
+        if isinstance(error.cause, ResponseHandlingException):
+            return await qdrant_down(request, error.cause)
+        if isinstance(error.cause, UnexpectedResponse):
+            return await qdrant_unexpected(request, error.cause)
         return await unexpected(
             request, error.cause if isinstance(error.cause, Exception) else error
         )

@@ -54,7 +54,7 @@ def _documents_still_there(session: Session, ids: set[UUID]) -> set[UUID]:
         select(Document.id)
         .where(Document.id.in_(sorted(ids)), Document.status != DocumentStatus.DELETING)
         .order_by(Document.id)
-        .with_for_update(key_share=True)
+        .with_for_update(read=True, key_share=True)  # FOR KEY SHARE
     )
     return {row.id for row in rows}
 
