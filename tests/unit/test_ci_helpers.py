@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from service_support import failure_annotation, own_output
@@ -78,6 +79,31 @@ def test_a_node_id_cannot_break_out_of_the_annotation():
     assert "\n" not in (line or "") and "\r" not in (line or "")
 
 
+def failed_with(message: str) -> SimpleNamespace:
+    """A failed report as pytest makes it, with the message of the line that failed."""
+    longrepr = SimpleNamespace(reprcrash=SimpleNamespace(message=message))
+    return SimpleNamespace(nodeid="t.py::t", failed=True, longrepr=longrepr)
+
+
+@pytest.mark.parametrize(
+    ("message", "shown"),
+    [
+        ("AssertionError: not ready\nassert 'failed' == 'ready'", "AssertionError: not ready"),
+        ("KeyError: '100%'\r\nmore", "KeyError: '100%25'"),
+        ("ValueError: a\rb", "ValueError: a"),
+        ("E" * 299 + "%tail", "E" * 299 + "%25"),  # 300 characters, then escaped
+    ],
+)
+def test_the_annotation_says_why_with_the_first_line_of_the_message(message: str, shown: str):
+    line = failure_annotation(failed_with(message), {"GITHUB_ACTIONS": "true"})
+    assert line == f"::error title=Test failed::t.py::t: {shown}"
+
+
+def test_an_empty_message_adds_nothing_to_the_annotation():
+    line = failure_annotation(failed_with(""), {"GITHUB_ACTIONS": "true"})
+    assert line == "::error title=Test failed::t.py::t"
+
+
 INNER_TESTS = """
 import pytest
 
@@ -145,20 +171,22 @@ def run_inner(tmp_path: Path, github: str | None) -> list[str]:
     return done.stdout.splitlines()
 
 
-def test_pytest_prints_one_annotation_for_each_failed_test_and_nothing_of_its_content(
+def test_pytest_prints_one_annotation_for_each_failed_test_and_says_why(
     tmp_path: Path,
 ):
     lines = run_inner(tmp_path, "true")
     annotations = [line for line in lines if line.startswith("::error")]
     assert sorted(annotations) == [
-        "::error title=Test failed::test_inner.py::test_fails",
-        "::error title=Test failed::test_inner.py::test_fails_twice",  # body and teardown: once
-        "::error title=Test failed::test_inner.py::test_one_of_two_fails[2]",
-        "::error title=Test failed::test_inner.py::test_setup_fails",
-        "::error title=Test failed::test_inner.py::test_teardown_fails",
+        "::error title=Test failed::test_inner.py::test_fails: "
+        "AssertionError: assert 'secret-content' == 'other'",
+        # body and teardown: once
+        "::error title=Test failed::test_inner.py::test_fails_twice: AssertionError: secret-body",
+        "::error title=Test failed::test_inner.py::test_one_of_two_fails[2]: assert 2 == 1",
+        "::error title=Test failed::test_inner.py::test_setup_fails: RuntimeError: secret-setup",
+        "::error title=Test failed::test_inner.py::test_teardown_fails: "
+        "RuntimeError: secret-teardown",
         "::error title=Test file could not be loaded::test_broken.py",  # not importable
     ]
-    assert not any("secret" in line for line in annotations)
 
 
 def test_pytest_prints_no_annotation_outside_github(tmp_path: Path):

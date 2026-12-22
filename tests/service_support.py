@@ -161,10 +161,12 @@ def failure_annotation(
     seen: set[str] | None = None,
     title: str = "Test failed",
 ) -> str | None:
-    """The line that makes GitHub show an annotation naming a failed test; nothing of its content.
+    """The line that makes GitHub show an annotation naming a failed test and saying why: the
+    first line of the failure's message, cut to 300 characters, when pytest has one.
 
     Only when ``GITHUB_ACTIONS`` is ``true``. GitHub needs ``%``, a new line and a carriage return
-    written as escapes in the text of such a line, and a node id can hold them (in a parameter).
+    written as escapes in the text of such a line, and a node id (in a parameter) and a message
+    can hold them.
     With ``seen``, each node id is named once: a test that fails in its body and again in its
     teardown gets one line (GitHub shows only ten annotations for a step).
     """
@@ -174,5 +176,10 @@ def failure_annotation(
         if report.nodeid in seen:
             return None
         seen.add(report.nodeid)
-    escaped = report.nodeid.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    text = report.nodeid
+    crash = getattr(getattr(report, "longrepr", None), "reprcrash", None)
+    lines = crash.message.splitlines() if crash else []
+    if lines:
+        text += f": {lines[0][:300]}"
+    escaped = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
     return f"::error title={title}::{escaped}"
