@@ -68,8 +68,11 @@ def main() -> None:
     def bad(request: dict[str, Any], channel: TextIO) -> None:
         child._send(channel, {"result": {"nonsense": 1}})
 
+    def not_an_object(request: dict[str, Any], channel: TextIO) -> None:
+        child._send(channel, {"result": ["not", "a", "reading"]})
+
     def setup(request: dict[str, Any], channel: TextIO) -> None:
-        child._send(channel, {"error": child.SETUP, "kind": "ModelsMissing"})
+        child._send(channel, {"error": child.SETUP, "kind": "models"})
 
     def tick(request: dict[str, Any], channel: TextIO) -> None:
         child._send(channel, {"progress": 10})
@@ -87,6 +90,7 @@ def main() -> None:
     child._MODES["docling"] = {
         "hang": hang, "hang_both": hang, "slow": slow, "crash": crash, "noisy": noisy,
         "environment": environment, "broken": broken, "setup": setup, "tick": tick, "bad": bad,
+        "not_an_object": not_an_object,
     }[behavior]  # fmt: skip
     if behavior == "hang_both":
         child._MODES["plain"] = hang

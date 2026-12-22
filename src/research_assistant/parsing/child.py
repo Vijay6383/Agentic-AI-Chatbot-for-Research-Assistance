@@ -167,7 +167,9 @@ def main() -> None:
         _MODES[request["mode"]](request, channel)
     except Exception as error:  # the parent decides what happens next; the text stays here
         setup = isinstance(error, ImportError)  # Docling's own parts that are missing
-        _send_error(channel, SETUP if setup else FAILED, type(error).__name__)
+        # DoclingFailed brings the name of the error that Docling raised.
+        kind = getattr(error, "kind", type(error).__name__)
+        _send_error(channel, SETUP if setup else FAILED, str(kind))
     channel.close()
     os._exit(0)  # not a normal exit: libraries that are slow to close would only be waited for
 

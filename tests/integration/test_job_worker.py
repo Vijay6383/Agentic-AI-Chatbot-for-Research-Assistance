@@ -692,7 +692,8 @@ def test_a_worker_without_docling_or_its_models_ends_at_its_start_and_names_the_
     with pytest.raises(SystemExit) as ended:
         worker.run_worker(RecordingStop(limit=3))
     message = str(ended.value)
-    assert "download_models.py --docling" in message and str(get_settings().models_dir) in message
+    command = "uv sync --all-extras" if problem == "package" else "download_models.py --docling"
+    assert command in message and str(get_settings().models_dir) in message
     assert "\n" not in message
     assert any(r.levelname == "ERROR" for r in caplog.records)
 

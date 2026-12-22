@@ -381,7 +381,7 @@ def test_a_pdf_goes_to_the_plain_reader_when_docling_or_its_models_are_missing_a
     assert (parsed.reader, note) == ("plain", "Tables may be incomplete.")
     errors = [r for r in caplog.records if r.levelname == "ERROR"]
     assert errors and "download_models.py --docling" in errors[0].getMessage()
-    assert "ModelsMissing" in errors[0].getMessage()
+    assert "(models)" in errors[0].getMessage()
 
 
 @pytest.mark.parametrize("name", ["tables.docx", "tables.md"])
@@ -406,3 +406,13 @@ def test_a_file_that_docling_itself_cannot_read_is_still_damaged_and_logged(
     with caplog.at_level("INFO"), pytest.raises(PermanentError, match="damaged and can't"):
         reader.read_document(FIXTURES / "tables.docx", "t", WORD, max_pages=1000, on_progress=print)
     assert "KeyError" in caplog.text
+
+
+def test_a_result_that_is_not_an_object_is_a_bad_answer_with_a_fallback(
+    monkeypatch: pytest.MonkeyPatch, pid_file: Path
+):
+    use_stub(monkeypatch, "not_an_object", pid_file)
+    modes = record_modes(monkeypatch)
+    (parsed, note), _ = read_pdf()
+    assert (parsed.reader, note) == ("plain", "Tables may be incomplete.")
+    assert modes == ["probe", "docling", "plain"]

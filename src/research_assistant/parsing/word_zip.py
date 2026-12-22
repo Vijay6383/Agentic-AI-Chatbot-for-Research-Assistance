@@ -20,6 +20,10 @@ WORD_PART = "word/document.xml"
 _END_RECORD = b"PK\x05\x06"
 _END_RECORD_SIZE = 22
 _END_SEARCH = _END_RECORD_SIZE + 0xFFFF  # the record is followed by a comment of up to 64 KiB
+# The 64-bit end record and, between it and the usual one, the record that says where it is.
+_END_64 = struct.Struct("<4sQHHLLQQQQ")
+_LOCATOR = b"PK\x06\x07"
+_LOCATOR_SIZE = 20
 _CHUNK = 1024 * 1024
 # What the zip reader raises for a file that is not a good zip: a wrong signature or checksum
 # (BadZipFile), a compression it does not know (NotImplementedError), a name it cannot decode
@@ -60,11 +64,26 @@ def _directory_entries(source: BinaryIO) -> int:
     if start < 0 or len(tail) - start < _END_RECORD_SIZE:
         raise BadWordFile("no end-of-directory record")
     claimed, directory_size = struct.unpack_from("<HL", tail, start + 10)
-    if claimed == 0xFFFF or directory_size == 0xFFFFFFFF:  # the 64-bit extension
+    directory_end = tail_start + start  # the directory ends where its end records start
+    locator = directory_end - _LOCATOR_SIZE
+    if locator >= 0:
+        source.seek(locator)
+        if source.read(4) == _LOCATOR:
+            # The zip reader obeys the 64-bit record when there is one, so the limits are held
+            # against its numbers. It is looked for where the zip reader looks: right in front.
+            directory_end = locator - _END_64.size
+            if directory_end < 0:
+                raise BadWordFile("no 64-bit end record")
+            source.seek(directory_end)
+            record = _END_64.unpack(source.read(_END_64.size))
+            if record[0] != b"PK\x06\x06":
+                raise BadWordFile("no 64-bit end record")
+            claimed, directory_size = record[7], record[8]
+    if claimed == 0xFFFF or directory_size == 0xFFFFFFFF:  # no 64-bit record says how many
         raise BadWordFile("too many entries")
     if claimed * _DIRECTORY_ENTRY > directory_size:
         raise BadWordFile("the directory is too small for its entries")
-    position = tail_start + start - directory_size  # the directory ends where its record starts
+    position = directory_end - directory_size
     if position < 0:
         raise BadWordFile("the directory is outside the file")
     end = position + directory_size

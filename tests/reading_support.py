@@ -14,6 +14,7 @@ from research_assistant.parsing.model import TableData
 
 FIXTURES = Path(__file__).parent / "fixtures" / "documents"
 STUB = Path(__file__).parent / "reader_child_stub.py"
+BLOCKED_CHILD = Path(__file__).parent / "blocked_child.py"
 PDF = "application/pdf"
 WORD = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 MARKDOWN = "text/markdown"

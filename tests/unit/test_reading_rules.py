@@ -8,8 +8,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from sqlalchemy.exc import OperationalError
 
-from research_assistant.parsing import reader
+from research_assistant.db.setup import is_connection_failure
+from research_assistant.parsing import reader, setup_check
 from research_assistant.parsing.model import Block, ParsedDocument, TableData
 
 ROOT = Path(__file__).parents[2]
@@ -154,7 +156,6 @@ def test_the_check_of_the_installation_finds_a_missing_package_and_missing_model
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"x")
     assert setup_check.docling_problem(tmp_path) is None
-    assert "download_models.py --docling" in setup_check.HOW_TO_FIX
 
 
 def test_the_check_does_not_import_docling():
@@ -193,3 +194,36 @@ def test_the_readme_lists_word_files_and_what_the_first_docker_build_downloads()
     assert re.search(r"Upload a .*Word", text.split("## ")[1])
     docker = readme_section("Start it with Docker")
     assert "PyTorch" in docker and "Docling" in docker
+
+
+@pytest.mark.parametrize(
+    ("problem", "what", "has", "has_not"),
+    [
+        ("package", "The Docling package is missing", "uv sync --all-extras", "download_models"),
+        ("models", "The models of Docling are missing", "download_models.py --docling", "uv sync"),
+    ],
+)
+def test_the_message_names_only_the_step_that_is_needed_and_removes_nothing(
+    problem: str, what: str, has: str, has_not: str
+):
+    message = setup_check.message_for(problem)
+    assert what in message and has in message
+    assert has_not not in message and "--extra worker" not in message
+    assert message in " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+
+
+@pytest.mark.parametrize("sqlstate", ["57P01", "57P02", "57P03"])
+def test_a_postgres_that_shuts_down_or_starts_is_a_connection_failure(sqlstate: str):
+    class Refused(Exception):
+        pass
+
+    error = Refused()
+    error.sqlstate = sqlstate  # type: ignore[attr-defined]
+    assert is_connection_failure(OperationalError("select 1", {}, error))
+
+
+def test_a_query_that_fails_for_another_reason_is_not_a_connection_failure():
+    class Failed(Exception):
+        sqlstate = "57014"  # a query that was cancelled
+
+    assert not is_connection_failure(OperationalError("select 1", {}, Failed()))

@@ -6,14 +6,20 @@ once for the whole session. The tests that need a process of their own (the limi
 the fallback) are in ``test_reader_process.py``; a few here read through ``read_document`` for
 real, in a child process."""
 
+import importlib.util
+import sys
 import time
+import zipfile
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
+import docx
 import pytest
 from pdf_builder import build_pdf
 from reading_support import (
+    BLOCKED_CHILD,
     CAPTION,
     FIXTURES,
     MARKDOWN,
@@ -421,17 +427,12 @@ def test_formatted_words_in_a_markdown_file_are_one_sentence_and_front_matter_is
     ]  # fmt: skip
 
 
-def test_runs_without_their_own_spaces_are_joined_the_way_they_read(tmp_path: Path):
-    """Docling usually keeps the spaces of the runs; when it does not, a space goes between the
-    runs, none before . , ; : ! ? ) ] and none after ( or [."""
+def test_runs_are_joined_exactly_as_docling_keeps_them():
+    """Docling keeps the spaces of the runs, so no space between two of them means none."""
     from research_assistant.parsing.docling_reader import _join_runs
 
-    assert _join_runs(["The dose", "was", "not", "changed", "."]) == "The dose was not changed."
-    assert _join_runs(["See", "(", "the protocol", ")", ",", "then", "[", "x", "]", "!"]) == (
-        "See (the protocol), then [x]!"
-    )
+    assert _join_runs(["H", "2", "O"]) == "H2O"
     assert _join_runs(["The dose was ", "not", " changed."]) == "The dose was not changed."
-    assert _join_runs(["Speed", ": it is fast"]) == "Speed: it is fast"
     assert _join_runs(["  ", "word"]) == "word"
 
 
@@ -458,3 +459,193 @@ def test_a_word_file_with_only_a_table_that_has_one_row_has_text(tmp_path: Path)
     assert tables_of(parsed)[0].header == ["Only", ""] or tables_of(parsed)[0].rows == [
         ["Only", ""]
     ]
+
+
+# ---- words stay whole, the cause of a failure is named, nothing comes twice ----------------------
+
+
+def read_with_docling(path: Path) -> ParsedDocument:
+    from research_assistant.parsing.docling_reader import read_docling
+
+    return read_docling(path, "t", media_type(path.name), lambda percent: None)
+
+
+def markdown(tmp_path: Path, text: str) -> list[tuple[str, int | None, str]]:
+    path = tmp_path / "file.md"
+    path.write_bytes(text.encode("utf-8"))
+    return shape(read_with_docling(path))
+
+
+def word(tmp_path: Path, document: Any) -> list[tuple[str, int | None, str]]:
+    path = tmp_path / "file.docx"
+    document.save(str(path))
+    return shape(read_with_docling(path))
+
+
+def test_words_written_in_pieces_stay_whole_in_a_word_file(tmp_path: Path):
+    document = docx.Document()
+    water = document.add_paragraph("H")
+    water.add_run("2").font.subscript = True
+    water.add_run("O")
+    believable = document.add_paragraph("un")
+    believable.add_run("believ").bold = True
+    believable.add_run("able")
+    protein = document.add_paragraph("p")
+    protein.add_run("53").italic = True
+    protein.add_run("-positive")
+    heading = document.add_heading("pre", level=1)
+    heading.add_run("fix").italic = True
+    assert [text for _, _, text in word(tmp_path, document)] == [
+        "H2O",
+        "unbelievable",
+        "p53-positive",
+        "prefix",
+    ]
+
+
+def test_words_written_in_pieces_stay_whole_in_a_markdown_file(tmp_path: Path):
+    text = "H*2*O\n\nun**believ**able\n\np*53*-positive\n\n## pre**fix**\n"
+    assert [text for _, _, text in markdown(tmp_path, text)] == [
+        "H2O",
+        "unbelievable",
+        "p53-positive",
+        "prefix",
+    ]
+
+
+TWO_PARAGRAPHS = [("paragraph", None, "First part."), ("paragraph", None, "Second part.")]
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            "---\ntitle: Deep learning: a survey\n---\n\nText.\n",
+            [
+                ("heading", 2, "title: Deep learning: a survey"),
+                ("paragraph", None, "Text."),
+            ],
+            id="invalid YAML that Docling keeps",
+        ),
+        pytest.param(
+            "---\n\nFirst part.\n\nSecond part.\n\n---\n",
+            TWO_PARAGRAPHS,
+            id="a file that starts with a rule",
+        ),
+        pytest.param("---\nOne sentence.\n\n---\n", None, id="one sentence between two rules"),
+        pytest.param(
+            "---\ntitle: Dose study\n...\n\nText.\n",
+            [("paragraph", None, "title: Dose study"), ("paragraph", None, "Text.")],
+            id="front matter that ends with three dots",
+        ),
+    ],
+)
+def test_the_top_of_a_markdown_file_is_there_exactly_once(
+    tmp_path: Path, source: str, expected: list[tuple[str, int | None, str]] | None
+):
+    found = markdown(tmp_path, source)
+    if expected is None:
+        assert [text for _, _, text in found].count("One sentence.") == 1 and len(found) == 1
+    elif expected == TWO_PARAGRAPHS:
+        assert [block for block in found if block[2]] == expected
+    else:
+        assert found == expected
+
+
+def test_a_numbered_item_with_a_second_paragraph_has_its_number_once(tmp_path: Path):
+    source = "1. **First** item\n\n   Second *para* of one.\n"
+    assert markdown(tmp_path, source) == [
+        ("list_item", None, "1. First item"),
+        ("paragraph", None, "Second para of one."),
+    ]
+
+
+def test_a_table_inside_a_cell_of_a_word_table_keeps_its_text_in_that_cell(tmp_path: Path):
+    document = docx.Document()
+    outer = document.add_table(rows=2, cols=2)
+    for number, text in enumerate(["Name", "Detail", "Trial A", "Plan:"]):
+        outer.rows[number // 2].cells[number % 2].text = text
+    inner = outer.rows[1].cells[1].add_table(rows=2, cols=2)
+    for number, text in enumerate(["dose", "5 mg", "days", "14"]):
+        inner.rows[number // 2].cells[number % 2].text = text
+    path = tmp_path / "nested.docx"
+    document.save(str(path))
+    blocks = read_with_docling(path).blocks
+    assert [block.kind for block in blocks] == ["table"]
+    table = blocks[0].table
+    assert table is not None
+    cells = [cell for row in [table.header or [], *table.rows] for cell in row]
+    assert "Plan: dose 5 mg days 14" in cells
+
+
+@pytest.mark.parametrize("caption", ["above", "below", "none"])
+def test_footnotes_that_follow_a_picture_are_kept_after_it(tmp_path: Path, caption: str):
+    script = FIXTURES.parent / "make_documents.py"
+    spec = importlib.util.spec_from_file_location("make_documents", script)
+    assert spec is not None and spec.loader is not None
+    make = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(make)
+    figure = "Figure 1: Sales rose in every quarter."
+    page = make.Page()
+    page.text(72, 715, 18, "Regional results", "bold")
+    page.text(72, 690, 11, "The chart shows what was sold in each region of the country.")
+    page.image(150, 500, 240, 140, make.Picture([60, 80, 100, 120]))
+    if caption != "none":
+        page.text(150, 660 if caption == "above" else 480, 10, figure, "italic")
+    notes = [
+        "1 Measured in the second quarter only, after the change.",
+        "2 The southern region reports in another currency; see the annex.",
+    ]
+    page.text(72, 100, 8, notes[0])
+    page.text(72, 88, 8, notes[1])
+    path = tmp_path / "notes.pdf"
+    path.write_bytes(make._write_pdf([page]))
+    texts = [block.text for block in read_with_docling(path).blocks]
+    assert texts[-2:] == notes
+    assert texts.count(figure) == (0 if caption == "none" else 1)
+
+
+# ---- the real child, with something broken -------------------------------------------------------
+
+
+def block_packages(monkeypatch: pytest.MonkeyPatch, names: str) -> None:
+    monkeypatch.setattr(reader, "CHILD_COMMAND", [sys.executable, "-I", str(BLOCKED_CHILD), names])
+
+
+def test_the_log_names_the_class_of_the_error_that_docling_raised(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    path = tmp_path / "broken.docx"
+    with zipfile.ZipFile(FIXTURES / "tables.docx") as source, zipfile.ZipFile(path, "w") as out:
+        for info in source.infolist():
+            data = b"<w:document" if info.filename == "word/document.xml" else source.read(info)
+            out.writestr(info, data)
+    with caplog.at_level("INFO"), pytest.raises(PermanentError):
+        reader.read_document(path, "t", WORD, max_pages=1000, on_progress=print)
+    assert "failed (ConversionError)" in caplog.text
+    assert "DoclingFailed" not in caplog.text
+
+
+def test_a_pdf_when_torch_cannot_be_imported_is_read_plain_and_the_log_says_why(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    block_packages(monkeypatch, "torch")
+    with caplog.at_level("INFO"):
+        parsed, note = reader.read_document(
+            FIXTURES / "tables.pdf", "t", PDF, max_pages=1000, on_progress=print
+        )
+    assert (parsed.reader, note) == ("plain", "Tables may be incomplete.")
+    errors = [record.getMessage() for record in caplog.records if record.levelname == "ERROR"]
+    assert len(errors) == 1 and "ModuleNotFoundError" in errors[0]
+
+
+@pytest.mark.parametrize(("name", "package"), [("tables.md", "marko"), ("tables.docx", "docx")])
+def test_a_file_is_not_called_damaged_when_a_package_cannot_be_imported(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, name: str, package: str
+):
+    block_packages(monkeypatch, package)
+    with caplog.at_level("INFO"), pytest.raises(reader.ReaderUnavailable):
+        reader.read_document(
+            FIXTURES / name, name, media_type(name), max_pages=1000, on_progress=print
+        )
+    assert any(record.levelname == "ERROR" for record in caplog.records)

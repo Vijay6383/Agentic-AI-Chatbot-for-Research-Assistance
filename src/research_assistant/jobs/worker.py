@@ -42,7 +42,7 @@ from research_assistant.jobs.handlers import (
     Run,
     Services,
 )
-from research_assistant.parsing.setup_check import HOW_TO_FIX, docling_problem
+from research_assistant.parsing.setup_check import docling_problem, problem_and_step
 from research_assistant.search.embedder import Embedder
 from research_assistant.search.index import ChunkIndex
 from research_assistant.search.qdrant import make_qdrant_client
@@ -300,11 +300,10 @@ def _prepare(stop: threading.Event, pauses: _Pauses) -> Services | None:
         ) from None
     problem = docling_problem(settings.models_dir)
     if problem is not None:  # a reading would fail for every PDF, Word and Markdown file
-        what = "The Docling package" if problem == "package" else "The models of Docling"
-        logger.error("%s is missing. %s", what, HOW_TO_FIX)
+        what, step = problem_and_step(problem)
+        logger.error("%s. %s", what, step)
         raise SystemExit(
-            f"{what} is missing (looked in {settings.models_dir}). {HOW_TO_FIX}, "
-            "then start the worker again."
+            f"{what} (looked in {settings.models_dir}). Before you start the worker again: {step}"
         )
     while not stop.is_set():
         try:

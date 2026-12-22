@@ -87,7 +87,14 @@ second command downloads the search models and the layout and table models of Do
 into the models folder (`~/.cache/research-assistant/models` unless `MODELS_DIR` says otherwise).
 The search models would download themselves, but Docling's never do: the process that reads a file
 works offline, so that nothing in a file can make it fetch anything. Without them the worker
-refuses to start and says so.
+refuses to start and says so. The message, which is also in the log, names the one step that is
+needed:
+
+```
+The models of Docling are missing. Download them with: uv run python docker/download_models.py --docling
+The Docling package is missing. Install the packages with: uv sync --all-extras
+A package that Docling needs is missing or broken. Install the packages with: uv sync --all-extras
+```
 
 Postgres 17 and Qdrant 1.20 must be running at the addresses in `.env.example`. On Windows,
 `scripts/dev_services.ps1 start` starts both from programs unpacked in `.local/` (see the script for

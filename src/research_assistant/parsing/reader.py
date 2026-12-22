@@ -38,7 +38,7 @@ from research_assistant.errors import PermanentError, UserFacingError
 from research_assistant.parsing import child as child_codes
 from research_assistant.parsing.model import ParsedDocument
 from research_assistant.parsing.plain_reader import read_plain
-from research_assistant.parsing.setup_check import HOW_TO_FIX
+from research_assistant.parsing.setup_check import message_for
 
 logger = logging.getLogger(__name__)
 
@@ -194,7 +194,7 @@ def _log_failure(mode: str, error: ChildFailed) -> None:
     is not a problem of this program)."""
     if error.code == child_codes.SETUP:
         logger.error(
-            "Docling or its models are not usable (%s). %s", error.kind or "unknown", HOW_TO_FIX
+            "Docling can't be used (%s). %s", error.kind or "unknown", message_for(error.kind)
         )
     elif error.code in (child_codes.PASSWORD, child_codes.DAMAGED):
         logger.info("The %s child refused a file: %s", mode, error.describe())
@@ -289,7 +289,8 @@ def _converse(
         kind = str(answer.get("kind") or "")
         raise ChildFailed(str(answer["error"]), kind if _KIND.fullmatch(kind) else None)
     result = answer["result"]
-    assert isinstance(result, dict)
+    if not isinstance(result, dict):
+        raise ChildFailed("answer", type(result).__name__)
     return result
 
 

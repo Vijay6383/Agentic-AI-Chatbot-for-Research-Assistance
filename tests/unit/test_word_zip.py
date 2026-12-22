@@ -160,6 +160,40 @@ def test_a_file_with_200000_entries_that_says_it_has_one_is_refused_quickly(
     assert looks_like_word_file(path.read_bytes()) is False
 
 
+def with_a_64_bit_end_record(data: bytes, entries: int | None = None) -> bytes:
+    """The same zip with the 64-bit end record and its locator in front of the usual end record,
+    as some writers add them also when the sizes are small."""
+    end = data.rfind(b"PK\x05\x06")
+    total, size, offset = struct.unpack_from("<HLL", data, end + 10)
+    total = total if entries is None else entries
+    record = struct.pack(
+        "<4sQHHLLQQQQ", b"PK\x06\x06", 44, 45, 45, 0, 0, total, total, size, offset
+    )
+    locator = struct.pack("<4sLQL", b"PK\x06\x07", 0, end, 1)
+    return data[:end] + record + locator + data[end:]
+
+
+def test_a_word_file_with_a_64_bit_end_record_is_accepted(tmp_path: Path):
+    data = with_a_64_bit_end_record(GOOD.read_bytes())
+    check_word_file(write(tmp_path, data))
+    assert looks_like_word_file(data) is True
+
+
+@pytest.mark.parametrize("claimed", [1, 200_000])
+def test_the_limits_hold_for_a_64_bit_end_record_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, claimed: int
+):
+    def never(*args: object, **kwargs: object) -> None:
+        raise AssertionError("the zip reader was started")
+
+    monkeypatch.setattr(word_zip.zipfile, "ZipFile", never)
+    # The usual record claims one entry; the 64-bit one, which the zip reader obeys, says more.
+    data = with_a_64_bit_end_record(forged_directory(200_000, claimed=1), entries=claimed)
+    with pytest.raises(BadWordFile):
+        check_word_file(write(tmp_path, data))
+    assert looks_like_word_file(data) is False
+
+
 def test_a_directory_too_small_for_the_entries_it_claims_is_refused(tmp_path: Path):
     with pytest.raises(BadWordFile):
         check_word_file(write(tmp_path, forged_directory(1, claimed=500)))  # 500 x 46 bytes

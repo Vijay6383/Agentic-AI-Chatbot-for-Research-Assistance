@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pypdfium2
-from docling.backend import msword_backend
+from docling.backend import md_backend, msword_backend
 from docling.datamodel.accelerator_options import AcceleratorOptions
 from docling.datamodel.backend_options import MarkdownBackendOptions
 from docling.datamodel.base_models import ConversionStatus, DocumentStream, InputFormat
@@ -30,11 +30,13 @@ from docling.document_converter import (
     PdfFormatOption,
 )
 from docling.utils.model_downloader import download_models
+from docling.utils.text_decoding import decode_text
 from docling_core.types.doc.document import ContentLayer, DoclingDocument
 from docling_core.types.doc.items.code import CodeItem
 from docling_core.types.doc.items.group import InlineGroup
 from docling_core.types.doc.items.picture.picture import PictureItem
 from docling_core.types.doc.items.table.table import TableItem
+from docling_core.types.doc.items.table.table_data import RichTableCell
 from docling_core.types.doc.items.text import ListItem, SectionHeaderItem, TitleItem
 from docling_core.types.doc.labels import DocItemLabel
 
@@ -50,16 +52,18 @@ _MARKDOWN = "text/markdown"
 _DROPPED_LABELS = {DocItemLabel.PAGE_HEADER, DocItemLabel.PAGE_FOOTER}
 # The footnotes and endnotes of a Word file are in the layer of the furniture, with its headers.
 _LAYERS = {ContentLayer.BODY, ContentLayer.FURNITURE}
-_NO_SPACE_BEFORE = set(".,;:!?)]}")
-_NO_SPACE_AFTER = set("([{")
-_FRONT_MATTER = re.compile(r"\A\ufeff?---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 _TABLE_CAPTION = re.compile(r"^Table\s+\w+\s*[.:\u2013\u2014-]", re.IGNORECASE)
 
 _converters: dict[Path, DocumentConverter] = {}
 
 
 class DoclingFailed(Exception):
-    """Docling could not read the file (or only some of it). Its text is never shown."""
+    """Docling could not read the file (or only some of it). Its text is never shown; ``kind`` is
+    the name of the class of the error that Docling raised, for the log."""
+
+    def __init__(self, reason: str, kind: str = "DoclingFailed") -> None:
+        super().__init__(reason)
+        self.kind = kind
 
 
 def docling_models_dir(models_dir: Path | None = None) -> Path:
@@ -137,7 +141,8 @@ def read_docling(
 ) -> ParsedDocument:
     """Read a PDF, Word or Markdown file. ``on_progress`` gets the percent read, going up, and
     only a PDF reports before the end; the last value, 100, is the caller's to send. Raises
-    ``DoclingFailed`` when Docling cannot read the file."""
+    ``DoclingFailed`` when Docling cannot read the file, and ``ImportError`` when a package that
+    it needs cannot be imported, which is not the fault of the file."""
     try:
         if media_type == _PDF:
             return _read_pdf(path, title, on_progress, models_dir, pages_per_batch)
@@ -145,7 +150,24 @@ def read_docling(
     except DoclingFailed:
         raise
     except Exception as error:
-        raise DoclingFailed(type(error).__name__) from None
+        missing = _import_error(error)
+        if missing is not None:
+            raise missing from None
+        kind = type(error).__name__
+        raise DoclingFailed(kind, kind) from None
+
+
+def _import_error(error: BaseException) -> ImportError | None:
+    """The failed import behind an error, if there is one: Docling loads most of its parts only
+    when it first needs them, and wraps what they raise."""
+    node: BaseException | None = error
+    seen: set[int] = set()
+    while node is not None and id(node) not in seen:
+        if isinstance(node, ImportError):
+            return node
+        seen.add(id(node))
+        node = node.__cause__ or (None if node.__suppress_context__ else node.__context__)
+    return None
 
 
 def _read_pdf(
@@ -195,10 +217,13 @@ def _read_other(path: Path, title: str, media_type: str, models_dir: Path | None
 
 
 def _front_matter(path: Path) -> list[Block]:
-    """The title and authors at the top of a Markdown file, between two lines of ``---``: Docling
-    drops them, and they are text of the document, so they come first as they were written."""
-    text = path.read_bytes().decode("utf-8", errors="replace")
-    found = _FRONT_MATTER.match(text)
+    """The title and authors at the top of a Markdown file: Docling drops them, and they are text
+    of the document, so they come first as they were written, without the lines around them.
+    Docling's own function says whether it drops anything, so nothing comes twice."""
+    text = decode_text(io.BytesIO(path.read_bytes()))
+    if md_backend._strip_frontmatter(text) == text:
+        return []
+    found = md_backend._FRONTMATTER_PATTERN.match(text)
     front = clean_text(found.group(1)).strip() if found else ""
     return [Block(kind="paragraph", text=front, page=None)] if front else []
 
@@ -241,10 +266,26 @@ def _header_rows(grid: list[list[Any]]) -> int:
     return heads
 
 
+def _cell_text(cell: Any, document: DoclingDocument) -> str:
+    """The text of a cell. A table inside the cell (in Word) is not in its text, so the text of
+    that table's cells is put after it."""
+    if not isinstance(cell, RichTableCell):
+        return str(cell.text)
+    parts = [str(cell.text)]
+    nodes = [cell.ref.resolve(document)]
+    while nodes:
+        node = nodes.pop(0)
+        if isinstance(node, TableItem):
+            parts += [_cell_text(inner, document) for inner in node.data.table_cells]
+        else:
+            nodes[:0] = [child.resolve(document) for child in node.children]
+    return " ".join(parts)
+
+
 def _table(item: TableItem, document: DoclingDocument) -> TableData | None:
     grid = item.data.grid
     # A merged cell is one cell in several places of the grid, so its value repeats in each.
-    rows = [[_cell(cell.text) for cell in row] for row in grid]
+    rows = [[_cell(_cell_text(cell, document)) for cell in row] for row in grid]
     heads = _header_rows(grid)
     header: list[str] | None = None
     if heads:
@@ -265,17 +306,9 @@ def _table(item: TableItem, document: DoclingDocument) -> TableData | None:
 
 def _join_runs(runs: list[str]) -> str:
     """The runs of one sentence (bold, italic, code, a link) as the sentence reads. Docling keeps
-    the spaces of the runs, and then they are used as they are. When it does not, a space goes
-    between the runs, but none before . , ; : ! ? ) ] } and none after ( [ {."""
-    if any(run != run.strip() for run in runs):
-        text = "".join(runs)
-    else:
-        text = ""
-        for run in (run for run in runs if run):
-            if text and run[0] not in _NO_SPACE_BEFORE and text[-1] not in _NO_SPACE_AFTER:
-                text += " "
-            text += run
-    return " ".join(clean_text(text).split())
+    the spaces of a Word and a Markdown file in the runs, so two runs with no space between them
+    are one word ("H", "2", "O")."""
+    return " ".join(clean_text("".join(runs)).split())
 
 
 def _with_marker(item: Any, text: str) -> str:
@@ -301,15 +334,19 @@ def _runs_of(group: Any, document: DoclingDocument) -> tuple[list[str], int | No
     return runs, page
 
 
-def _kind_of_holder(holder: Any, text: str, page: int | None, markdown: bool) -> Block:
+def _kind_of_holder(
+    holder: Any, text: str, page: int | None, markdown: bool, numbered: set[str]
+) -> Block:
     """The block that an inline group makes, of the kind of what holds it (a heading, a list
-    item) when that has no text of its own, and a paragraph otherwise."""
+    item) when that has no text of its own, and a paragraph otherwise. A list item is made once
+    (``numbered`` holds those that were): its further paragraphs are paragraphs."""
     if not (getattr(holder, "text", "") or "").strip():
         if isinstance(holder, TitleItem):
             return Block(kind="heading", text=text, page=page, level=1)
         if isinstance(holder, SectionHeaderItem):
             return Block(kind="heading", text=text, page=page, level=_level(holder, markdown))
-        if isinstance(holder, ListItem):
+        if isinstance(holder, ListItem) and holder.self_ref not in numbered:
+            numbered.add(holder.self_ref)
             return Block(kind="list_item", text=_with_marker(holder, text), page=page)
     return Block(kind="paragraph", text=text, page=page)
 
@@ -321,8 +358,8 @@ def _level(item: Any, markdown: bool) -> int:
 
 
 def _skipped(item: Any, document: DoclingDocument, aside: set[str]) -> bool:
-    """Items that are not blocks of their own: a picture (its caption is one), the furniture of a
-    page, what a table or a group already holds, and the notes of a table (they come after it)."""
+    """Items that are not blocks of their own: a picture, the furniture of a page, what a table or
+    a group already holds, and what is put after a table or a picture (notes, captions)."""
     label = getattr(item, "label", None)
     if isinstance(item, PictureItem) or label in _DROPPED_LABELS or item.self_ref in aside:
         return True
@@ -343,35 +380,50 @@ def _skipped(item: Any, document: DoclingDocument, aside: set[str]) -> bool:
     return label != DocItemLabel.CAPTION and _inside(item, document, (PictureItem,))
 
 
+def _tied(refs: list[Any], document: DoclingDocument, page: int | None) -> list[Block]:
+    """Paragraphs for what Docling ties to a table or a picture: notes, captions of a picture."""
+    blocks = []
+    for ref in refs:
+        node = ref.resolve(document)
+        text = clean_text(getattr(node, "text", "")).strip()
+        if text:
+            blocks.append(Block(kind="paragraph", text=text, page=_page(node) or page))
+    return blocks
+
+
 def _blocks(document: DoclingDocument, *, markdown: bool) -> list[Block]:
     # The captions that Docling has tied to a table are in the table; its notes follow it.
     aside = {caption.cref for table in document.tables for caption in table.captions}
     aside |= {note.cref for table in document.tables for note in table.footnotes}
+    pictures = {
+        picture.self_ref: [*picture.captions, *picture.footnotes]
+        for picture in document.pictures
+        if picture.content_layer != ContentLayer.FURNITURE
+        and not _inside(picture, document, (TableItem,))
+    }
+    aside |= {ref.cref for refs in pictures.values() for ref in refs}
+    numbered: set[str] = set()
     blocks: list[Block] = []
     for item, _ in document.iterate_items(with_groups=True, included_content_layers=_LAYERS):
+        page = _page(item)
+        if isinstance(item, PictureItem):  # the picture stays out, its caption and notes don't
+            blocks += _tied(pictures.get(item.self_ref, []), document, page)
         if _skipped(item, document, aside):
             continue
-        page = _page(item)
         if isinstance(item, InlineGroup):
             runs, page = _runs_of(item, document)
             text = _join_runs(runs)
             if text:
                 holder = item.parent.resolve(document) if item.parent else None
-                blocks.append(_kind_of_holder(holder, text, page, markdown))
+                blocks.append(_kind_of_holder(holder, text, page, markdown, numbered))
             continue
         if isinstance(item, TableItem):
             data = _table(item, document)
             if data is not None:
                 data = _caption_from_text_before(data, blocks)
                 blocks.append(Block(kind="table", text="", page=page, table=data))
-            for note in item.footnotes:  # "* ..." under a table, after it so the table is exact
-                text = clean_text(getattr(note.resolve(document), "text", "")).strip()
-                if text:
-                    blocks.append(
-                        Block(
-                            kind="paragraph", text=text, page=_page(note.resolve(document)) or page
-                        )
-                    )
+            # "* ..." under a table, after it so that the table is exact.
+            blocks += _tied(item.footnotes, document, page)
             continue
         text = getattr(item, "text", "") or ""
         if not text.strip() and getattr(item, "label", None) == DocItemLabel.FORMULA:

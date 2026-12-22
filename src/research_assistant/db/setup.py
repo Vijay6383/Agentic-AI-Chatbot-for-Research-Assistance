@@ -33,12 +33,19 @@ class SetupFailed(Exception):
         self.cause = cause
 
 
+# No state at all, and: shut down by an administrator, crash of the server, not up yet.
+_NOT_THERE = (None, "57P01", "57P02", "57P03")
+
+
 def is_connection_failure(error: BaseException) -> bool:
     """Whether the database refused or did not answer the connection (Postgres also does this
-    while it starts up). A failed query carries an SQL state; a failed connection does not."""
+    while it starts up). A failed query carries an SQL state; a failed connection does not, and
+    nor do the states of a server that shuts down or starts, which count the same."""
     if isinstance(error, SetupFailed):
         error = error.cause
-    return isinstance(error, OperationalError) and getattr(error.orig, "sqlstate", None) is None
+    return (
+        isinstance(error, OperationalError) and getattr(error.orig, "sqlstate", None) in _NOT_THERE
+    )
 
 
 def connection_failure_reason(error: BaseException) -> str:
