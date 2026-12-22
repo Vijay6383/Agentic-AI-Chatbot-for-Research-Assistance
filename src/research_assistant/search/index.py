@@ -4,7 +4,7 @@ import logging
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import replace
-from typing import Any
+from typing import Any, Protocol
 from uuid import UUID, uuid5
 
 from qdrant_client import QdrantClient, models
@@ -63,8 +63,19 @@ class IndexMismatchError(RuntimeError):
     """The collection on disk was made for other vectors than the embedder produces."""
 
 
-def indexed_text(title: str, chunk: Chunk) -> str:
-    """What is keyword-indexed: title, section and search text, each on its own line."""
+class Passage(Protocol):
+    """What ``indexed_text`` needs of a chunk: one just split, or its row in Postgres."""
+
+    @property
+    def section(self) -> str | None: ...
+
+    @property
+    def search_text(self) -> str: ...
+
+
+def indexed_text(title: str, chunk: Passage) -> str:
+    """What the searches and the reranking model read of a chunk: title, section and search text,
+    each on its own line."""
     return "\n".join(part for part in (title, chunk.section, chunk.search_text) if part)
 
 

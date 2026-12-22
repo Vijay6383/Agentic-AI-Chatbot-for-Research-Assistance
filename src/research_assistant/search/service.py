@@ -15,7 +15,7 @@ from research_assistant.db.models import Chunk, ChunkKind, Document, DocumentSta
 from research_assistant.db.session import session_scope
 from research_assistant.parsing.model import ParsedDocument
 from research_assistant.search.fusion import fuse
-from research_assistant.search.index import ChunkIndex
+from research_assistant.search.index import ChunkIndex, indexed_text
 from research_assistant.search.reranker import Reranker
 
 CANDIDATES = 50  # asked of each search before the two are merged
@@ -144,7 +144,9 @@ class SearchService:
     ) -> dict[UUID, float]:
         if self._reranker is None:
             raise ValueError('The search mode "hybrid_rerank" needs a reranker')
-        scores = self._reranker.score(query, [rows[chunk][0].search_text for chunk in ids])
+        # The file name is the title, as in the jobs that add chunks to the index.
+        read = [indexed_text(filename, row) for row, filename in (rows[chunk] for chunk in ids)]
+        scores = self._reranker.score(query, read)
         return dict(zip(ids, scores, strict=True))
 
     def expand_table(self, user_id: UUID, hit: SearchHit, max_tokens: int = 1500) -> SearchHit:

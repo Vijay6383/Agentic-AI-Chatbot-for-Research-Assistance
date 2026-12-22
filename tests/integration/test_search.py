@@ -75,16 +75,19 @@ def alice(make_user: Callable[..., User]) -> UUID:
 @pytest.fixture
 def add(db: Session, index: ChunkIndex) -> Callable[..., UUID]:
     """``add(user_id, *texts)`` stores one ready document, in Postgres and in the index.
-    ``searched`` gives a chunk a search text that differs from the text that is shown."""
+    ``searched`` gives a chunk a search text that differs from the text that is shown, and
+    ``sections`` gives the chunks their headings. The file name is the title, as in the jobs."""
 
     def add_document(
         user_id: UUID,
         *texts: str,
         status: str = "ready",
         searched: dict[int, str] | None = None,
+        sections: list[str] | None = None,
+        filename: str = "notes.txt",
     ) -> UUID:
         document = Document(
-            user_id=user_id, filename=f"{uuid4().hex}.txt", content_hash=uuid4().hex,
+            user_id=user_id, filename=filename, content_hash=uuid4().hex,
             media_type="text/plain", size_bytes=1, status=status,
         )  # fmt: skip
         db.add(document)
@@ -92,19 +95,20 @@ def add(db: Session, index: ChunkIndex) -> Callable[..., UUID]:
         chunks = []
         for ordinal, text in enumerate(texts):
             search_text = (searched or {}).get(ordinal, text)
+            section = sections[ordinal] if sections else None
             db.add(
                 Chunk(
                     id=chunk_id(document.id, index.chunker, ordinal), document_id=document.id,
                     user_id=user_id, chunker=index.chunker, ordinal=ordinal, kind="text",
                     display_text=text, search_text=search_text, page_start=1, page_end=1,
-                    token_count=5,
+                    section=section, token_count=5,
                 )
             )  # fmt: skip
             chunks.append(
-                ChunkData(ordinal, "text", text, search_text, 1, 1, None, None, None, None, 5)
+                ChunkData(ordinal, "text", text, search_text, 1, 1, section, None, None, None, 5)
             )
         db.commit()
-        index.add(user_id=user_id, document_id=document.id, title="t", chunks=chunks)
+        index.add(user_id=user_id, document_id=document.id, title=filename, chunks=chunks)
         return document.id
 
     return add_document
@@ -173,17 +177,48 @@ def test_ranks_are_reported_for_each_stage(
     scores = [hit.score for hit in reranked]
     assert scores == sorted(scores, reverse=True)
     # The model's own numbers, neither squashed nor rounded.
-    assert scores == pytest.approx(reranker.score(query, texts(reranked)), abs=1e-4)
+    read = [f"notes.txt\n{text}" for text in texts(reranked)]  # no section here
+    assert scores == pytest.approx(reranker.score(query, read), abs=1e-4)
 
 
-def test_the_reranker_reads_the_search_text(
+def test_the_reranker_reads_what_the_searches_read(
     index: ChunkIndex, add: Callable[..., UUID], alice: UUID
 ):
-    add(alice, "shown to the person", searched={0: "what is searched"})
+    """Title, section and search text, each on its own line; a missing section adds no line."""
+    add(
+        alice,
+        "shown to the person",
+        searched={0: "what is searched"},
+        sections=["Methods > Setup"],
+        filename="paper.pdf",
+    )
+    add(alice, "searched without a heading", filename="memo.txt")
     fake = FakeReranker()
     hits = SearchService(index, fake).search(alice, "searched").hits  # type: ignore[arg-type]
-    assert fake.asked == [["what is searched"]]
-    assert texts(hits) == ["shown to the person"]
+    assert sorted(fake.asked[0]) == [
+        "memo.txt\nsearched without a heading",
+        "paper.pdf\nMethods > Setup\nwhat is searched",
+    ]
+    assert sorted(texts(hits)) == ["searched without a heading", "shown to the person"]
+
+
+def test_a_code_that_stands_only_in_the_heading_is_put_first(
+    search: SearchService, add: Callable[..., UUID], alice: UUID
+):
+    codes = [f"XK-{4500 + 7 * n}-{'ABCDEFGH'[n % 8]}" for n in range(40)]
+    weeks = ("one", "two", "three", "four", "five")
+    bodies = [
+        f"This spare part is kept in the main warehouse and ships within {weeks[n % 5]} weeks. "
+        "Fit it with the standard tools and check the seal afterwards."
+        for n in range(len(codes))
+    ]
+    add(alice, *bodies, sections=[f"Part {code}" for code in codes], filename="catalogue.pdf")
+    wanted = [codes[n] for n in (3, 11, 18, 26, 37)]
+    first = {
+        code: search.search(alice, f"When does part {code} ship?").hits[0].section
+        for code in wanted
+    }
+    assert first == {code: f"Part {code}" for code in wanted}
 
 
 def test_the_reranker_decides_the_order_and_equal_scores_keep_the_fused_one(
@@ -223,7 +258,7 @@ def test_chunks_postgres_does_not_confirm_take_no_place_in_the_reranking(
     fake = FakeReranker()
     result = SearchService(index, fake).search(alice, "entry of the list", limit=20)  # type: ignore[arg-type]
     assert [len(asked) for asked in fake.asked] == [20]
-    assert all(text.startswith("Entry number") for text in fake.asked[0])
+    assert all(text.startswith("notes.txt\nEntry number") for text in fake.asked[0])
     assert [hit.ranks.final for hit in result.hits] == list(range(1, 21))
 
 
