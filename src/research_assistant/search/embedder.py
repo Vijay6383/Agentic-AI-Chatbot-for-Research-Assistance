@@ -2,14 +2,10 @@
 
 import logging
 import os
-import sys
-import threading
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from pathlib import Path
 
 import huggingface_hub.constants
-import loguru
 from fastembed import TextEmbedding
 from tokenizers import Tokenizer
 
@@ -87,37 +83,7 @@ def load_offline_first[Model](
         if not str(error).startswith("Could not load model"):
             raise
         logger.warning("Model %s is not complete in %s; downloading it", model_name, models_dir)
-    with _errors_fastembed_logs() as logged:
-        try:
-            return kind(model_name, cache_dir=cache_dir)
-        except Exception as error:  # no network, mostly; a full disk, a missing permission
-            raise ModelUnavailable(model_name) from (logged[0] if logged else error)
-
-
-@contextmanager
-def _errors_fastembed_logs() -> Iterator[list[BaseException]]:
-    """The errors FastEmbed logs in this thread while the block runs, first one first.
-
-    It catches what stops a download (also a full disk or a missing permission), logs it and
-    raises a ValueError that does not say what it was. Its log call runs inside the ``except``
-    block, so the error can be taken from there, for our log to name its kind.
-    """
-    errors: list[BaseException] = []
-    thread = threading.get_ident()
-
-    def note(message: object) -> None:
-        error = sys.exception()
-        if error is not None:
-            errors.append(error)
-
-    sink = loguru.logger.add(
-        note,
-        level="ERROR",
-        filter=lambda record: (
-            record["thread"].id == thread and str(record["name"]).startswith("fastembed")
-        ),
-    )
     try:
-        yield errors
-    finally:
-        loguru.logger.remove(sink)
+        return kind(model_name, cache_dir=cache_dir)
+    except Exception as error:  # FastEmbed's own log lines above ours name the cause
+        raise ModelUnavailable(model_name) from error

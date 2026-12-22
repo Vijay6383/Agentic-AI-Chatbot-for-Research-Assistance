@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
+import loguru
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -23,7 +24,7 @@ from research_assistant.agent.llm import ScriptedLLM
 from research_assistant.api import deps
 from research_assistant.api.app import create_app
 from research_assistant.chunking.model import Chunk as ChunkData
-from research_assistant.config import Settings, get_settings
+from research_assistant.config import Settings
 from research_assistant.db.models import Chunk, Document, Message, User
 from research_assistant.errors import ModelUnavailable
 from research_assistant.search import embedder as embedder_module
@@ -614,37 +615,27 @@ def test_a_model_that_cannot_be_downloaded_is_named(
     assert isinstance(raised.value.__cause__, OSError)  # for the log
 
 
-@pytest.mark.parametrize(
-    "stopped_by",
-    [PermissionError(13, "denied"), OSError(28, "No space left"), ConnectionError("no route")],
-)
-def test_the_log_names_what_stopped_the_download(
-    stopped_by: OSError,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-):
-    """The real FastEmbed: it catches such an error itself and raises a ValueError instead."""
+def test_fastembed_logs_what_stopped_a_download(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """It raises a ValueError that does not say, so its own log line is where a person finds the
+    cause (a full disk, say)."""
 
     def stopped(*args: Any, **kwargs: Any) -> None:
         if kwargs.get("local_files_only"):
             raise ValueError("not there")
-        raise stopped_by
+        raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(ModelManagement, "download_files_from_huggingface", stopped)
     monkeypatch.setattr(time, "sleep", lambda seconds: None)  # FastEmbed's 3 and 9 seconds
-    monkeypatch.setenv("MODELS_DIR", str(tmp_path))
     monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
-    get_settings.cache_clear()
-    deps.reset()
+    logged: list[str] = []
+    sink = loguru.logger.add(logged.append, level="ERROR", format="{message}")
     try:
         with pytest.raises(ModelUnavailable):
-            deps.get_reranker()
+            Reranker(Settings().rerank_model, tmp_path)
     finally:
-        deps.reset()
-    said = "The reranking model cannot be loaded: ModelUnavailable caused by "
-    named = said + type(stopped_by).__name__
-    assert named in caplog.text
+        loguru.logger.remove(sink)
+    named = "Could not download model from HuggingFace: [Errno 28] No space left on device"
+    assert any(named in line for line in logged)
 
 
 def test_without_the_reranking_model_only_what_needs_it_fails(
