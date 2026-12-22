@@ -18,6 +18,7 @@ from service_support import (
     FrozenTime,
     delete_test_qdrant_objects,
     empty_all_tables,
+    failure_annotation,
 )
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL, make_url
@@ -45,6 +46,15 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=False,
         help="run the smoke tests (tests/smoke), which start the whole app with Docker Compose",
     )
+
+
+def pytest_runtest_logreport(report: pytest.TestReport) -> None:
+    """On GitHub, name every failed test (also one that failed in setup or teardown) in an
+    annotation, which everyone can read; the log itself needs a sign-in."""
+    line = failure_annotation(report, os.environ)
+    if line:
+        # GitHub reads a command only at the start of a line; pytest's progress dots have none.
+        print("\n" + line, flush=True)
 
 
 # Read before any fixture clears the environment: CI sets these for integration tests.
@@ -147,9 +157,14 @@ def _cheap_password_hashing(monkeypatch: pytest.MonkeyPatch) -> None:
     The real settings are slow on purpose (tests/unit/test_auth.py checks them), and a test that
     signs up would otherwise wait a fraction of a second for each password.
     """
-    from argon2 import PasswordHasher
+    try:
+        from argon2 import PasswordHasher
 
-    from research_assistant.auth import passwords
+        from research_assistant.auth import passwords
+    except ModuleNotFoundError as error:
+        if error.name != "argon2":
+            raise
+        return  # the smoke job installs only the ``ui`` extra; no test there hashes a password
 
     cheap = PasswordHasher(time_cost=1, memory_cost=8, parallelism=1)
     monkeypatch.setattr(passwords, "HASHER", cheap)

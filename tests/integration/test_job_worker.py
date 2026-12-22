@@ -38,11 +38,12 @@ from research_assistant.parsing.plain_reader import read_plain
 from research_assistant.search.index import ChunkIndex
 
 WAIT = 30  # the longest a test waits for something it has staged to happen
+START_WAIT = 180  # a worker process that imports the program and loads the model, on a slow machine
 
 
-def wait_for(condition: Callable[[], bool], what: str) -> None:
+def wait_for(condition: Callable[[], bool], what: str, limit: float = WAIT) -> None:
     """Wait for the thing itself, with a deadline. Nothing here sleeps for a fixed time."""
-    deadline = time.monotonic() + WAIT
+    deadline = time.monotonic() + limit
     while not condition():
         assert time.monotonic() < deadline, f"timed out waiting for {what}"
         time.sleep(0.01)
@@ -580,7 +581,11 @@ def test_a_worker_process_killed_in_the_middle_of_a_job_leaves_the_job_for_anoth
             stderr=subprocess.STDOUT,
         )
     try:
-        wait_for(lambda: marker.exists() or process.poll() is not None, "the worker to start a job")
+        wait_for(
+            lambda: marker.exists() or process.poll() is not None,
+            "the worker to start a job",
+            limit=START_WAIT,
+        )
         assert process.poll() is None, log.read_text(errors="replace")
         assert job_of(db, document).status == "running"
         process.kill()  # no chance to give anything back

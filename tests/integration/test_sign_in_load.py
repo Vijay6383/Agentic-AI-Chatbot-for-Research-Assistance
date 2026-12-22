@@ -60,8 +60,10 @@ def test_many_sign_ins_at_once_do_not_block_other_routes(
     for thread in crowd:
         thread.join(timeout=60)
 
-    assert live[0] == 200 and live[1] < 0.5, live
-    assert documents[0] == 200 and documents[1] < 0.5, documents
+    # Free routes answer in milliseconds; a blocked API would make them wait for the crowd, about
+    # 4 s. The limit is far from both, so a slow machine does not fail it.
+    assert live[0] == 200 and live[1] < 1.5, live
+    assert documents[0] == 200 and documents[1] < 1.5, documents
     assert codes == [401] * 80
 
 

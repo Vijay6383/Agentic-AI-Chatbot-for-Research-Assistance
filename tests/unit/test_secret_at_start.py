@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from service_support import own_output
 
 ROOT = Path(__file__).parents[2]
 
@@ -62,7 +63,7 @@ def test_a_bad_address_ends_the_api_start_with_only_a_message_naming_the_setting
     name: str, command: list[str], tmp_path: Path
 ):
     done = start(command, {name: BAD[name], **REAL_LOOKING}, tmp_path)
-    assert done.stderr.strip() == (
+    assert own_output(done.stderr).strip() == (
         f"{name} is not a valid address. Special characters in the user name or password must "
         "be percent-encoded, for example %2F for / and %40 for @."
     )
@@ -87,7 +88,7 @@ def test_a_bad_address_ends_the_migration_with_only_the_message(tmp_path: Path):
         {"DATABASE_URL": BAD["DATABASE_URL"], **REAL_LOOKING},
         tmp_path,
     )
-    assert done.stderr.startswith("DATABASE_URL is not a valid address.")
+    assert own_output(done.stderr).startswith("DATABASE_URL is not a valid address.")
 
 
 def test_other_wrong_settings_name_the_setting_and_never_show_a_value(tmp_path: Path):

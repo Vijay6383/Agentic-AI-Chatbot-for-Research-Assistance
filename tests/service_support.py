@@ -1,8 +1,10 @@
 """Helpers that tests share. They live here and not in conftest.py, because there are several
 files of that name and ``from conftest import`` gets whichever one was imported first."""
 
+import re
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from qdrant_client import QdrantClient, models
 from sqlalchemy import Engine, text
@@ -119,3 +121,47 @@ def waiting_for_a_lock() -> bool:
                 )
             )
         )
+
+
+# ---- what a program started by a test may write besides its own message ----------------------
+
+# ONNX Runtime logs to stderr on its own when it is loaded, for example on a Linux machine
+# without a graphics card: "2026-12-21 20:01:25.914096000 [W:onnxruntime:Default,
+# device_discovery.cc:211 DiscoverDevicesForPlatform] GPU device discovery failed: ...". It may be
+# wrapped in a colour code. Nothing else matches: a line of ours never has this shape.
+_ONNXRUNTIME_LINE = re.compile(
+    r"^(?:\x1b\[[0-9;]*m)?"  # colour on
+    r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+ "  # time stamp
+    r"\[[VIWEF]:onnxruntime:[^\]\n]*\] [^\n]*$"  # [W:onnxruntime:Default, file.cc:1 Function] text
+)
+
+
+def own_output(text: str) -> str:
+    """The text of a program without the lines ONNX Runtime writes itself; the rest is untouched.
+
+    Use it where a test checks that a program wrote exactly its message: whether ONNX Runtime
+    writes a line depends on the machine, and it is not the program's line.
+    """
+    return "\n".join(
+        line for line in text.split("\n") if not _ONNXRUNTIME_LINE.fullmatch(line.rstrip("\r"))
+    )
+
+
+# ---- the name of a failed test, readable on GitHub without signing in -----------------------
+
+
+class _Report(Protocol):
+    failed: bool
+    nodeid: str
+
+
+def failure_annotation(report: _Report, environment: Mapping[str, str]) -> str | None:
+    """The line that makes GitHub show an annotation naming a failed test; nothing of its content.
+
+    Only when ``GITHUB_ACTIONS`` is ``true``. GitHub needs ``%``, a new line and a carriage return
+    written as escapes in the text of such a line, and a node id can hold them (in a parameter).
+    """
+    if environment.get("GITHUB_ACTIONS") != "true" or not report.failed:
+        return None
+    escaped = report.nodeid.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    return f"::error title=Test failed::{escaped}"
