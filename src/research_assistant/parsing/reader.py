@@ -8,15 +8,21 @@ When Docling fails, crashes or runs out of time on a PDF, the plain reader takes
 child) and the person is told that tables may be incomplete. Plain text is read in this process.
 
 Both ``on_progress`` (the percent read: it only goes up, and 100 comes last) and ``watch`` (called
-several times a second) run in the caller's thread. When ``watch`` raises, the child and all it
-started are ended at once and the error goes on to the caller: that is how a stop of the worker,
-a lost job or a deleted document reach a reading that takes minutes.
+several times a second) run in the caller's thread. When one of them raises, the child and all it
+started are ended at once and the error goes on to the caller, unchanged and with no second child:
+that is how a stop of the worker, a lost job or a deleted document reach a reading that takes
+minutes. Only a bad answer of the child itself leads to the plain reader.
+
+Every failure of a child is logged with its code and the name of the class of its error, never
+its text and never any text of the document.
 """
 
 import json
 import logging
 import os
 import queue
+import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -28,10 +34,11 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from research_assistant.config import get_settings
-from research_assistant.errors import PermanentError, UserFacingError, safe_reason
+from research_assistant.errors import PermanentError, UserFacingError
 from research_assistant.parsing import child as child_codes
 from research_assistant.parsing.model import ParsedDocument
 from research_assistant.parsing.plain_reader import read_plain
+from research_assistant.parsing.setup_check import HOW_TO_FIX
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +53,8 @@ SECONDS_PER_PAGE = 3
 SCANNED_BELOW = 20  # characters a page, on average
 PAGES_PER_BATCH = 20  # a PDF is read this many pages at a time
 TICK = 0.2  # how often the parent looks at the child, at the deadline and at ``watch``
-_END_WAIT = 5.0  # how long a child that has answered may take to end by itself
+
+_WINDOWS = sys.platform == "win32"
 
 # How a child is started. Tests replace it with a child that hangs, crashes or is stopped.
 CHILD_COMMAND = [sys.executable, "-I", "-m", "research_assistant.parsing.child"]
@@ -64,11 +72,25 @@ _KEPT_VARIABLES = (
 
 class ChildFailed(Exception):
     """The child did not answer: it crashed, ran out of time, or sent a code. ``code`` is one of
-    the codes of ``child.py``, ``"timeout"`` or ``"crash"``."""
+    the codes of ``child.py``, ``"timeout"``, ``"crash"`` or ``"answer"`` (a result that is not a
+    document). ``kind`` is the name of the class of the error the child had, when it said."""
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, kind: str | None = None) -> None:
         super().__init__(code)
         self.code = code
+        self.kind = kind
+
+    def describe(self) -> str:
+        """For the log: the code, and the kind of error in brackets."""
+        return f"{self.code} ({self.kind})" if self.kind else self.code
+
+
+class ReaderUnavailable(Exception):
+    """Docling or its models are not there, so a Word or Markdown file cannot be read now. The
+    file is not at fault: the job is tried again, and the person is told to try again."""
+
+
+_KIND = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,79}")  # a class name, and nothing else
 
 
 # ---- the child process -----------------------------------------------------------------------
@@ -96,27 +118,33 @@ def _environment(scratch: str, models_dir: Path) -> dict[str, str]:
 
 def _group_options() -> dict[str, Any]:
     """So that the child and everything it starts can be ended together."""
-    if sys.platform == "win32":
+    if _WINDOWS:
         return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
     return {"start_new_session": True}
 
 
 def _end(process: subprocess.Popen[bytes]) -> None:
     """End the child and everything it started, and wait until it is gone."""
-    if process.poll() is None:
-        try:
-            if sys.platform == "win32":
+    if _WINDOWS:
+        if process.poll() is None:
+            try:
                 subprocess.run(
                     ["taskkill", "/PID", str(process.pid), "/T", "/F"],
                     capture_output=True,
                     check=False,
                     timeout=30,
                 )
-            else:
-                os.killpg(process.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, subprocess.TimeoutExpired):
+            except subprocess.TimeoutExpired:
+                pass
+    else:
+        # The group first, also when the child has ended itself (what it started may still run).
+        # Nobody has waited for the child yet, so its number is not free for another group.
+        try:
+            kill_group = os.killpg  # type: ignore[attr-defined,unused-ignore]
+            kill_group(process.pid, signal.SIGKILL)  # type: ignore[attr-defined,unused-ignore]
+        except (ProcessLookupError, PermissionError):
             pass
-        process.kill()  # also when the group was not there
+    process.kill()  # also when the group was not there
     process.wait()
 
 
@@ -154,13 +182,41 @@ def run_child(
         "models_dir": str(settings.models_dir.expanduser()),
         "parent_pid": os.getpid(),  # the child ends when this process is gone
     }
-    with tempfile.TemporaryDirectory(prefix="reading-", ignore_cleanup_errors=True) as scratch:
+    try:
+        return _run_in_scratch(request, limit, settings.models_dir, on_progress, watch)
+    except ChildFailed as error:
+        _log_failure(str(request["mode"]), error)
+        raise
+
+
+def _log_failure(mode: str, error: ChildFailed) -> None:
+    """The code and the kind of error, so that the reason is in the log (a file that is at fault
+    is not a problem of this program)."""
+    if error.code == child_codes.SETUP:
+        logger.error(
+            "Docling or its models are not usable (%s). %s", error.kind or "unknown", HOW_TO_FIX
+        )
+    elif error.code in (child_codes.PASSWORD, child_codes.DAMAGED):
+        logger.info("The %s child refused a file: %s", mode, error.describe())
+    else:
+        logger.warning("The %s child failed: %s", mode, error.describe())
+
+
+def _run_in_scratch(
+    request: dict[str, Any],
+    limit: float,
+    models_dir: Path,
+    on_progress: Callable[[int], None] | None,
+    watch: Callable[[], None] | None,
+) -> dict[str, Any]:
+    scratch = tempfile.mkdtemp(prefix="reading-")
+    try:
         process = subprocess.Popen(
             CHILD_COMMAND,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            env=_environment(scratch, settings.models_dir.expanduser()),
+            env=_environment(scratch, models_dir.expanduser()),
             cwd=scratch,
             **_group_options(),
         )
@@ -178,6 +234,23 @@ def run_child(
                     stream.close()
                 except OSError:
                     pass
+    finally:
+        _remove_folder(scratch)
+
+
+def _remove_folder(path: str, *, attempts: int = 40, pause: float = 0.25) -> None:
+    """Remove the scratch folder of a reading. On Windows it cannot go for a moment after the
+    process that had it as its folder has ended, so it is tried again for some seconds."""
+    for attempt in range(attempts):
+        try:
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            if attempt + 1 < attempts:
+                time.sleep(pause)
+    logger.warning("A temporary folder of a reading could not be removed")
 
 
 def _converse(
@@ -213,7 +286,8 @@ def _converse(
         if answer is None and time.monotonic() > deadline:
             raise ChildFailed("timeout")
     if "error" in answer:
-        raise ChildFailed(str(answer["error"]))
+        kind = str(answer.get("kind") or "")
+        raise ChildFailed(str(answer["error"]), kind if _KIND.fullmatch(kind) else None)
     result = answer["result"]
     assert isinstance(result, dict)
     return result
@@ -237,10 +311,18 @@ class _Rising:
 
 
 def _has_text(parsed: ParsedDocument) -> bool:
-    return any(
-        block.text.strip() or (block.table is not None and any(any(r) for r in block.table.rows))
-        for block in parsed.blocks
-    )
+    """Whether there is anything to read: a table counts with its header, rows or caption."""
+    for block in parsed.blocks:
+        if block.text.strip():
+            return True
+        table = block.table
+        if table is not None and (
+            any(any(row) for row in table.rows)
+            or any(table.header or [])
+            or (table.caption or "").strip()
+        ):
+            return True
+    return False
 
 
 def _child_error(error: ChildFailed) -> PermanentError | None:
@@ -298,7 +380,12 @@ def _read_with_docling(
     try:
         return _docling(path, title, media_type, pages, progress, watch)
     except ChildFailed as error:
-        raise _child_error(error) or PermanentError(DAMAGED) from None
+        known = _child_error(error)
+        if known is not None:
+            raise known from None
+        if error.code == child_codes.SETUP:  # Docling is not there: not the fault of the file
+            raise ReaderUnavailable("Docling or its models are not available") from None
+        raise PermanentError(DAMAGED) from None
 
 
 def _docling(
@@ -317,7 +404,10 @@ def _docling(
         "pages_per_batch": PAGES_PER_BATCH,
     }
     result = run_child(request, time_limit(pages), on_progress=progress, watch=watch)
-    return ParsedDocument.from_json(result)
+    try:
+        return ParsedDocument.from_json(result)
+    except Exception as error:  # a result that is no document: a bad answer, like a crash
+        raise ChildFailed("answer", type(error).__name__) from None
 
 
 def _read_pdf(
@@ -347,15 +437,14 @@ def _read_pdf(
         raise PermanentError(SCANNED)
     try:
         parsed = _docling(path, title, _PDF, pages, progress, watch)
+    except ChildFailed as error:  # nothing else: what a callback raises goes on to the caller
+        logger.warning(
+            "Docling could not read a PDF (%s); the plain reader takes over", error.describe()
+        )
+    else:
         if _has_text(parsed):
             return parsed, None
         logger.warning("Docling found no text in a PDF that has text; the plain reader takes over")
-    except ChildFailed as error:
-        logger.warning("Docling could not read a PDF (%s); the plain reader takes over", error.code)
-    except PermanentError:
-        raise
-    except Exception as error:  # a bad answer of the child: the plain reader is still there
-        logger.warning("Docling gave an unusable answer (%s)", safe_reason(error))
     try:
         result = run_child(
             {"mode": "plain", "path": path_text, "title": title}, time_limit(pages), watch=watch

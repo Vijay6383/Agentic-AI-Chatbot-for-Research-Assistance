@@ -8,17 +8,20 @@ import sys
 from pathlib import Path
 
 import pytest
+from service_support import own_output
 
 SRC = Path(__file__).parents[2] / "src" / "research_assistant"
 HEAVY = ("docling", "docling_core", "torch", "torchvision", "rapidocr")
 
 
 def run(code: str) -> str:
+    """Run code in a clean Python (``-I``; the source folder is put on its path)."""
+    code = f"import sys; sys.path.insert(0, {str(SRC.parent)!r})\n" + code
     done = subprocess.run(
         [sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=120
     )
     assert done.returncode == 0, done.stderr[-2000:]
-    return done.stdout.strip()
+    return own_output(done.stdout).strip()
 
 
 @pytest.mark.parametrize(

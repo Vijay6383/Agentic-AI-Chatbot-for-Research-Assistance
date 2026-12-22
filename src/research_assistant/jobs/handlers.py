@@ -33,6 +33,7 @@ from research_assistant.db.models import (
     JobStatus,
 )
 from research_assistant.db.session import session_scope
+from research_assistant.db.setup import is_connection_failure
 from research_assistant.documents.storage import FileStore
 from research_assistant.errors import PermanentError, safe_reason
 from research_assistant.jobs import queue
@@ -73,6 +74,7 @@ class Run:
         self.services = services
         self._lost = lost
         self._stop = stop
+        self.reading = False  # a child process is reading a file for this run
 
     def check(self) -> None:
         """Called between the steps. Raises ``LostJob`` when the job belongs to someone else now
@@ -184,12 +186,29 @@ def _read(
     whether the run must end (a stop, a lost job) and every second at whether the document was
     deleted: then the child is ended at once."""
     last_look = time.monotonic()
+    said: list[bool] = []
+
+    def database_is_away(error: Exception) -> bool:
+        """A reading takes minutes and needs the database at its end only: while it does not
+        answer, the reading goes on (said once for the reading). Anything else is raised."""
+        if not is_connection_failure(error):
+            return False
+        if not said:
+            said.append(True)
+            logger.warning("The database did not answer during a reading; the reading goes on")
+        return True
 
     def show(percent: int) -> None:
         bar = PROGRESS_STARTED + (PROGRESS_READ - PROGRESS_STARTED) * percent // 100
-        with session_scope() as session:
-            queue.heartbeat(session, job)  # a long file must not lose its job
-        if not _set_progress(job, bar):
+        try:
+            with session_scope() as session:
+                queue.heartbeat(session, job)  # a long file must not lose its job
+            shown = _set_progress(job, bar)
+        except Exception as error:
+            if database_is_away(error):
+                return
+            raise
+        if not shown:
             raise _DocumentGone
 
     def watch() -> None:
@@ -197,17 +216,27 @@ def _read(
         run.check()
         if time.monotonic() - last_look >= LOOK_AT_DOCUMENT_EVERY:
             last_look = time.monotonic()
-            if _document_is_gone_or_deleting(job.document_id):
+            try:
+                gone = _document_is_gone_or_deleting(job.document_id)
+            except Exception as error:
+                if database_is_away(error):
+                    return
+                raise
+            if gone:
                 raise _DocumentGone
 
-    return read_document(
-        path,
-        filename,
-        media_type,
-        max_pages=run.services.settings.max_pages,
-        on_progress=show,
-        watch=watch,
-    )
+    run.reading = True  # the worker waits a moment for the end of a reading when it stops
+    try:
+        return read_document(
+            path,
+            filename,
+            media_type,
+            max_pages=run.services.settings.max_pages,
+            on_progress=show,
+            watch=watch,
+        )
+    finally:
+        run.reading = False
 
 
 def _replace_chunks(job: Job, user_id: UUID, chunker: str, chunks: list[ChunkData]) -> None:

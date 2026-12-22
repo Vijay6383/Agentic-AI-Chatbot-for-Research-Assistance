@@ -130,6 +130,41 @@ def test_the_size_counts_what_really_comes_out_and_not_what_the_entry_says(
         check_word_file(write(tmp_path, bomb))
 
 
+def forged_directory(entries: int, claimed: int) -> bytes:
+    """A zip made of a central directory of ``entries`` entries that says it has ``claimed``."""
+    entry = struct.pack(
+        "<4sHHHHHHLLLHHHHHLL", b"PK\x01\x02", 20, 20, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0
+    )
+    entry += b"a"
+    directory = entry * entries
+    end = struct.pack("<4sHHHHLLH", b"PK\x05\x06", 0, 0, claimed, claimed, len(directory), 0, 0)
+    return directory + end
+
+
+def test_a_file_with_200000_entries_that_says_it_has_one_is_refused_quickly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The zip reader would list every entry (seconds, hundreds of MB). The directory is
+    compared with the number it claims before that, so the claim cannot hide the size."""
+    import time
+
+    def never(*args: object, **kwargs: object) -> None:
+        raise AssertionError("the zip reader was started")
+
+    monkeypatch.setattr(word_zip.zipfile, "ZipFile", never)
+    path = write(tmp_path, forged_directory(200_000, claimed=1))
+    started = time.monotonic()
+    with pytest.raises(BadWordFile):
+        check_word_file(path)
+    assert time.monotonic() - started < 1.0
+    assert looks_like_word_file(path.read_bytes()) is False
+
+
+def test_a_directory_too_small_for_the_entries_it_claims_is_refused(tmp_path: Path):
+    with pytest.raises(BadWordFile):
+        check_word_file(write(tmp_path, forged_directory(1, claimed=500)))  # 500 x 46 bytes
+
+
 def test_the_limits_are_the_agreed_ones():
     assert word_zip.MAX_ENTRIES == 10_000
     assert word_zip.MAX_UNPACKED_BYTES == 500 * 1024 * 1024

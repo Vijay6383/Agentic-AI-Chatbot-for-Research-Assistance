@@ -73,6 +73,19 @@ def test_the_integration_job_waits_for_qdrant_and_keeps_the_models_in_the_cache(
     )
 
 
+def test_the_models_in_the_cache_are_looked_up_again_when_what_decides_the_download_changes():
+    steps = WORKFLOW["jobs"]["integration"]["steps"]
+    cache = next(step for step in steps if "actions/cache@" in step.get("uses", ""))
+    key = cache["with"]["key"]
+    for what in (
+        "docker/download_models.py",
+        "src/research_assistant/config.py",
+        "src/research_assistant/parsing/docling_reader.py",
+        "uv.lock",
+    ):
+        assert f"'{what}'" in key, what
+
+
 def test_docling_and_pytorch_are_installed_only_where_a_test_reads_files_with_them():
     """The checks job (lint and unit tests) does not need them: tests that read with Docling are
     in tests/integration. They need the models too, downloaded with --docling."""

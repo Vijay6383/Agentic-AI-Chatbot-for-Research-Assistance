@@ -3,7 +3,8 @@
     python -I -m research_assistant.parsing.child
 
 It reads one JSON request from its input, and sends back lines of JSON on a channel of its own:
-``{"progress": n}`` while it works, then ``{"result": ...}`` or ``{"error": "<code>"}``. A library
+``{"progress": n}`` while it works, then ``{"result": ...}`` or ``{"error": "<code>", "kind":
+"<name of the class of the error>"}`` (the name, never the text of an error). A library
 that prints (to the normal output) cannot break the channel, because the normal output is
 pointed at the error output, which the parent throws away: no text of a document is ever logged.
 
@@ -23,17 +24,24 @@ import pypdfium2
 from research_assistant.errors import UserFacingError
 from research_assistant.parsing.model import ParsedDocument, clean_text
 from research_assistant.parsing.plain_reader import read_plain
+from research_assistant.parsing.setup_check import docling_problem
 from research_assistant.parsing.word_zip import BadWordFile, check_word_file
 
 # The codes that go back to the parent.
 PASSWORD = "password"
 DAMAGED = "damaged"
 FAILED = "failed"  # Docling could not read it: the parent may try the plain reader
+SETUP = "setup"  # Docling or its models are not there: nothing is wrong with the file
 
 
 def _send(channel: TextIO, message: dict[str, Any]) -> None:
     channel.write(json.dumps(message, ensure_ascii=True) + "\n")
     channel.flush()
+
+
+def _send_error(channel: TextIO, code: str, kind: str) -> None:
+    """The code, and the name of the class of the error (never its text) for the log."""
+    _send(channel, {"error": code, "kind": kind})
 
 
 def _pdf_error(error: pypdfium2.PdfiumError) -> str:
@@ -47,7 +55,7 @@ def _probe(request: dict[str, Any], channel: TextIO) -> None:
     try:
         pdf = pypdfium2.PdfDocument(request["path"])
     except pypdfium2.PdfiumError as error:
-        _send(channel, {"error": _pdf_error(error)})
+        _send_error(channel, _pdf_error(error), type(error).__name__)
         return
     try:
         pages = len(pdf)
@@ -73,13 +81,21 @@ def _probe(request: dict[str, Any], channel: TextIO) -> None:
 def _docling(request: dict[str, Any], channel: TextIO) -> None:
     from pathlib import Path
 
+    problem = docling_problem(Path(request["models_dir"]))
+    if problem is not None:  # not the fault of the file: it is not even looked at
+        _send_error(channel, SETUP, problem)
+        return
     if request["media_type"].endswith("wordprocessingml.document"):
         try:
             check_word_file(Path(request["path"]))
-        except BadWordFile:
-            _send(channel, {"error": DAMAGED})
+        except BadWordFile as error:
+            _send_error(channel, DAMAGED, type(error).__name__)
             return
-    from research_assistant.parsing.docling_reader import read_docling
+    try:
+        from research_assistant.parsing.docling_reader import read_docling
+    except ImportError as error:  # a package of Docling that is missing or broken
+        _send_error(channel, SETUP, type(error).__name__)
+        return
 
     parsed = read_docling(
         Path(request["path"]),
@@ -98,10 +114,10 @@ def _plain(request: dict[str, Any], channel: TextIO) -> None:
     try:
         parsed: ParsedDocument = read_plain(Path(request["path"]), request["title"])
     except pypdfium2.PdfiumError as error:
-        _send(channel, {"error": _pdf_error(error)})
+        _send_error(channel, _pdf_error(error), type(error).__name__)
         return
-    except UserFacingError:
-        _send(channel, {"error": DAMAGED})
+    except UserFacingError as error:
+        _send_error(channel, DAMAGED, type(error).__name__)
         return
     _send(channel, {"result": parsed.to_json()})
 
@@ -150,8 +166,8 @@ def main() -> None:
     try:
         _MODES[request["mode"]](request, channel)
     except Exception as error:  # the parent decides what happens next; the text stays here
-        print(type(error).__name__, file=sys.stderr)
-        _send(channel, {"error": FAILED})
+        setup = isinstance(error, ImportError)  # Docling's own parts that are missing
+        _send_error(channel, SETUP if setup else FAILED, type(error).__name__)
     channel.close()
     os._exit(0)  # not a normal exit: libraries that are slow to close would only be waited for
 

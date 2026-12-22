@@ -5,6 +5,7 @@ import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -60,6 +61,19 @@ def read_pids(pid_file: Path) -> list[int]:
 def use_stub(monkeypatch: pytest.MonkeyPatch, behavior: str, pid_file: Path) -> None:
     """From now on the reading child is the stub (see ``stub_command``)."""
     monkeypatch.setattr(reader, "CHILD_COMMAND", stub_command(behavior, pid_file))
+
+
+def record_modes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The modes of the children that are started from now on, in order (probe, docling, plain)."""
+    modes: list[str] = []
+    real = reader.run_child
+
+    def recording(request: dict[str, Any], limit: float, **options: Any) -> dict[str, Any]:
+        modes.append(request["mode"])
+        return real(request, limit, **options)
+
+    monkeypatch.setattr(reader, "run_child", recording)
+    return modes
 
 
 def alive(pid: int) -> bool:

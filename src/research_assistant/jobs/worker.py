@@ -42,6 +42,7 @@ from research_assistant.jobs.handlers import (
     Run,
     Services,
 )
+from research_assistant.parsing.setup_check import HOW_TO_FIX, docling_problem
 from research_assistant.search.embedder import Embedder
 from research_assistant.search.index import ChunkIndex
 from research_assistant.search.qdrant import make_qdrant_client
@@ -51,6 +52,7 @@ logger = logging.getLogger(__name__)
 IDLE_PAUSE = 1.0  # between two looks at an empty queue
 FIRST_PAUSE = 1.0  # waiting for Postgres or Qdrant: the first pause, doubled each time ...
 LONGEST_PAUSE = 30.0  # ... up to this
+STOP_WAIT_FOR_READING = 3.0  # how long a stop waits for a reading to end its child process
 STOP_LOOK = 0.1  # how often the worker looks at the stop request while a handler runs
 
 
@@ -154,10 +156,11 @@ def execute(
         return
     lost, finished, done = threading.Event(), threading.Event(), threading.Event()
     outcome: list[BaseException] = []
+    run = Run(services, lost, stop)
 
     def work() -> None:
         try:
-            handler.run(job, Run(services, lost, stop))
+            handler.run(job, run)
         except BaseException as error:
             outcome.append(error)
         finally:
@@ -171,6 +174,10 @@ def execute(
         while not done.wait(STOP_LOOK):
             if stop.is_set():
                 break
+        if run.reading:
+            # A reading ends its child process, and what that started, when it is told to stop;
+            # a worker that went away first would leave them running. It needs a moment.
+            done.wait(STOP_WAIT_FOR_READING)
         if not done.is_set():  # stopping while a step cannot be interrupted: do not wait for it
             outcome.append(queue.LostJob("the worker is stopping"))
     finally:
@@ -291,6 +298,14 @@ def _prepare(stop: threading.Event, pauses: _Pauses) -> Services | None:
             f"{settings.models_dir}. Download the models (docker/download_models.py), "
             "then start the worker again."
         ) from None
+    problem = docling_problem(settings.models_dir)
+    if problem is not None:  # a reading would fail for every PDF, Word and Markdown file
+        what = "The Docling package" if problem == "package" else "The models of Docling"
+        logger.error("%s is missing. %s", what, HOW_TO_FIX)
+        raise SystemExit(
+            f"{what} is missing (looked in {settings.models_dir}). {HOW_TO_FIX}, "
+            "then start the worker again."
+        )
     while not stop.is_set():
         try:
             services.index.ensure()

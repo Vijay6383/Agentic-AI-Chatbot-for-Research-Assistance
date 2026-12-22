@@ -682,6 +682,21 @@ def test_a_model_that_cannot_be_loaded_ends_the_worker_with_one_plain_sentence(
     assert "\n" not in message and "Qdrant is not available" not in caplog.text
 
 
+@pytest.mark.parametrize("problem", ["package", "models"])
+def test_a_worker_without_docling_or_its_models_ends_at_its_start_and_names_the_command(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, problem: str
+):
+    monkeypatch.setattr(worker.DatabaseSetup, "ensure", lambda self: None)
+    monkeypatch.setattr(worker, "build_services", lambda settings: None)
+    monkeypatch.setattr(worker, "docling_problem", lambda models_dir: problem)
+    with pytest.raises(SystemExit) as ended:
+        worker.run_worker(RecordingStop(limit=3))
+    message = str(ended.value)
+    assert "download_models.py --docling" in message and str(get_settings().models_dir) in message
+    assert "\n" not in message
+    assert any(r.levelname == "ERROR" for r in caplog.records)
+
+
 def test_the_worker_log_shows_only_the_worker(monkeypatch: pytest.MonkeyPatch):
     import logging
 

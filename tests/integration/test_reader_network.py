@@ -3,6 +3,9 @@ not followed, the models are only ever read from disk, and a missing model is no
 A server on this computer counts every request it gets."""
 
 import http.server
+import os
+import stat
+import sys
 import threading
 from collections.abc import Iterator
 from pathlib import Path
@@ -96,7 +99,11 @@ def test_a_markdown_file_that_points_at_a_server_does_not_reach_it(
     )
     parsed, _ = reader.read_document(path, "linked.md", MARKDOWN, max_pages=1000, on_progress=print)
     assert [b.text for b in parsed.blocks if b.kind == "heading"] == ["Linked"]
-    assert any("Read" in b.text for b in parsed.blocks)  # it was read
+    assert [(b.kind, b.text) for b in parsed.blocks if b.kind != "heading"] == [
+        ("paragraph", "A picture follows."),
+        ("paragraph", "logo"),  # the picture is dropped, its description is text as a caption is
+        ("paragraph", "Read more later."),  # the link is text; it is not followed
+    ]
     assert server.requests == []
 
 
@@ -109,7 +116,9 @@ def test_a_word_file_that_points_at_a_server_does_not_reach_it(
     assert server.requests == []
 
 
-def test_a_model_that_is_missing_is_not_downloaded(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+def test_a_model_that_is_missing_is_not_downloaded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
     """No layout and table models in the folder: Docling fails, the plain reader takes over, and
     nothing is fetched (the folder stays empty)."""
     empty = tmp_path / "models"
@@ -118,8 +127,69 @@ def test_a_model_that_is_missing_is_not_downloaded(monkeypatch: pytest.MonkeyPat
     from research_assistant.config import get_settings
 
     get_settings.cache_clear()
-    parsed, note = reader.read_document(
-        FIXTURES / "tables.pdf", "tables.pdf", PDF, max_pages=1000, on_progress=print
-    )
+    with caplog.at_level("INFO"):
+        parsed, note = reader.read_document(
+            FIXTURES / "tables.pdf", "tables.pdf", PDF, max_pages=1000, on_progress=print
+        )
     assert (parsed.reader, note) == ("plain", "Tables may be incomplete.")
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert errors and "download_models.py --docling" in errors[0]  # the log says what is wrong
     assert [path for path in empty.rglob("*") if path.is_file()] == []
+
+
+def test_a_word_file_is_not_called_damaged_when_the_models_are_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    empty = tmp_path / "models"
+    empty.mkdir()
+    monkeypatch.setenv("MODELS_DIR", str(empty))
+    from research_assistant.config import get_settings
+
+    get_settings.cache_clear()
+    with caplog.at_level("INFO"), pytest.raises(reader.ReaderUnavailable):
+        reader.read_document(
+            FIXTURES / "tables.docx", "tables.docx", WORD, max_pages=1000, on_progress=print
+        )
+    assert any(r.levelname == "ERROR" for r in caplog.records)
+
+
+SHAPE = (
+    '<w:r xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:drawing>'
+    '<wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">'
+    '<wp:extent cx="914400" cy="914400"/><wp:docPr id="{n}" name="shape"/>'
+    '<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+    '<a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">'
+    '<wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">'
+    '<wps:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr><wps:bodyPr/></wps:wsp>'
+    "</a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"
+)
+
+
+def test_a_word_file_with_a_shape_never_starts_another_program(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """Docling would start LibreOffice (``soffice``) to draw a shape, if it were on the PATH. A
+    stand-in that writes a line each time it is started is put on the PATH."""
+    office = tmp_path / "office"
+    office.mkdir()
+    started = office / "started.txt"
+    if sys.platform == "win32":
+        (office / "soffice.bat").write_text(
+            f'@echo off\r\necho started>> "{started}"\r\nexit /b 1\r\n'
+        )
+    else:
+        script = office / "soffice"
+        script.write_text(f'#!/bin/sh\necho started >> "{started}"\nexit 1\n')
+        script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", str(office) + os.pathsep + os.environ["PATH"])
+    document = docx.Document()
+    document.add_heading("Plan", 1)
+    document.add_paragraph("Before the drawing.")
+    for number in range(3):
+        document.add_paragraph()._p.append(parse_xml(SHAPE.format(n=number + 1)))
+    document.add_paragraph("After the drawing.")
+    path = tmp_path / "drawing.docx"
+    document.save(str(path))
+    parsed, _ = reader.read_document(path, "drawing.docx", WORD, max_pages=1000, on_progress=print)
+    assert [b.text for b in parsed.blocks] == ["Plan", "Before the drawing.", "After the drawing."]
+    assert not started.exists(), started.read_text()  # not once

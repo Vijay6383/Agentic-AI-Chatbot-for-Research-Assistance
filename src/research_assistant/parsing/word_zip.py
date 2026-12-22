@@ -1,8 +1,9 @@
 """Looking inside a Word file (a zip) from a stranger before anything opens it for real.
 
 A zip can lie about its size, hold millions of entries, or be encrypted. Two checks cover it: the
-number of entries is read from the end of the file, before the zip reader builds a list of them,
-and the size counts the bytes that really come out of each entry, not what the entry claims.
+entries are counted by walking through the central directory (at most ``MAX_ENTRIES`` + 1 steps,
+before the zip reader builds a list of them), and the size counts the bytes that really come out
+of each entry, not what the entry claims.
 """
 
 import io
@@ -43,24 +44,48 @@ class BadWordFile(Exception):
     """The file is not a Word file that can be opened safely. Nothing here is shown to a person."""
 
 
-def _entry_count(source: BinaryIO) -> int:
-    """How many entries the zip says it has, from its end-of-directory record."""
+_DIRECTORY_ENTRY = 46  # the bytes of an entry of the central directory, before its name
+
+
+def _directory_entries(source: BinaryIO) -> int:
+    """How many entries the central directory really has, counted by walking through it, never
+    past ``MAX_ENTRIES`` + 1 and without keeping any of them. The count the zip claims is checked
+    against what the directory can hold, so that a claim of one entry cannot hide a million."""
     source.seek(0, io.SEEK_END)
     size = source.tell()
-    source.seek(max(0, size - _END_SEARCH))
+    tail_start = max(0, size - _END_SEARCH)
+    source.seek(tail_start)
     tail = source.read()
     start = tail.rfind(_END_RECORD)
     if start < 0 or len(tail) - start < _END_RECORD_SIZE:
         raise BadWordFile("no end-of-directory record")
-    total = struct.unpack_from("<H", tail, start + 10)[0]
-    if total == 0xFFFF:  # the 64-bit extension: no Word file is made like that
+    claimed, directory_size = struct.unpack_from("<HL", tail, start + 10)
+    if claimed == 0xFFFF or directory_size == 0xFFFFFFFF:  # the 64-bit extension
         raise BadWordFile("too many entries")
-    return int(total)
+    if claimed * _DIRECTORY_ENTRY > directory_size:
+        raise BadWordFile("the directory is too small for its entries")
+    position = tail_start + start - directory_size  # the directory ends where its record starts
+    if position < 0:
+        raise BadWordFile("the directory is outside the file")
+    end = position + directory_size
+    counted = 0
+    while position < end:
+        if counted >= MAX_ENTRIES + 1:
+            raise BadWordFile("too many entries")
+        source.seek(position)
+        header = source.read(_DIRECTORY_ENTRY)
+        if len(header) < _DIRECTORY_ENTRY or header[:4] != b"PK\x01\x02":
+            raise BadWordFile("a bad entry in the directory")
+        name, extra, comment = struct.unpack_from("<HHH", header, 28)
+        position += _DIRECTORY_ENTRY + name + extra + comment
+        counted += 1
+    if counted != claimed:
+        raise BadWordFile("the entries are not the number that is claimed")
+    return counted
 
 
 def _open(source: BinaryIO) -> zipfile.ZipFile:
-    if _entry_count(source) > MAX_ENTRIES:
-        raise BadWordFile("too many entries")
+    _directory_entries(source)
     source.seek(0)
     archive = zipfile.ZipFile(source)
     if len(archive.infolist()) > MAX_ENTRIES:

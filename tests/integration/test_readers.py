@@ -20,6 +20,7 @@ from reading_support import (
     PDF,
     SALES_TABLE,
     STAFF_TABLE,
+    WORD,
     media_type,
 )
 
@@ -34,6 +35,7 @@ pytestmark = [
 ]
 
 FORMATS = ["tables.pdf", "tables.docx", "tables.md"]
+LONG_ROWS = [[f"Item {n:02d}", f"Group {n % 3 + 1}", str(n * 7 % 50 + 10)] for n in range(1, 31)]
 INTRO = "This report sums up sales and staffing for the year. All figures are invented."
 Reader = Callable[[str], tuple[ParsedDocument, list[int]]]
 
@@ -155,11 +157,11 @@ def test_a_table_without_a_header_row_keeps_every_row_and_has_no_header(
 
 
 def test_a_table_that_continues_on_the_next_page_stays_two_tables(read_in_process: Reader):
-    parsed, _ = read_in_process("tables.pdf")
-    assert [b.page for b in parsed.blocks if b.kind == "table"] == [
-        1,
-        2,
-    ]  # one per page, never merged
+    parsed, _ = read_in_process("furniture.pdf")  # a list of 30 rows, 15 on page 2 and 15 on page 3
+    _, first, second = tables_of(parsed)
+    assert [b.page for b in parsed.blocks if b.kind == "table"] == [1, 2, 3]
+    assert [first.header, *first.rows] == LONG_ROWS[:15]  # every cell, none lost or merged
+    assert [second.header, *second.rows] == LONG_ROWS[15:]
 
 
 # ---- headings and pages -------------------------------------------------------------------------
@@ -200,10 +202,36 @@ def test_markdown_lists_and_code_keep_their_shape(tmp_path: Path, read_in_proces
     ]  # fmt: skip
 
 
-def test_pictures_and_page_furniture_are_dropped(read_in_process: Reader):
+def test_page_headers_and_footers_are_dropped_and_the_picture_with_it_but_not_its_caption(
+    read_in_process: Reader,
+):
+    parsed, _ = read_in_process("furniture.pdf")  # a header and a footer on each of 3 pages
+    assert [(b.kind, b.page, b.text) for b in parsed.blocks] == [
+        ("heading", 1, "Trends and results"),
+        ("paragraph", 1, "The chart shows what was sold, and the table how the models did."),
+        ("paragraph", 1, "Figure 1: Sales rose in every quarter."),  # the picture itself is not
+        ("heading", 1, "Results"),
+        ("table", 1, ""),
+        ("paragraph", 1, "* Trained for twice as many steps as the other models."),
+        ("heading", 2, "Inventory"),
+        ("paragraph", 2, "The list goes on over two pages."),
+        ("table", 2, ""),
+        ("table", 3, ""),
+    ]  # fmt: skip
     for name in FORMATS:
-        parsed, _ = read_in_process(name)
-        assert all(b.kind in ("heading", "paragraph", "table") for b in parsed.blocks)
+        other, _ = read_in_process(name)
+        assert all(b.kind in ("heading", "paragraph", "table") for b in other.blocks)
+
+
+def test_a_table_with_an_empty_corner_cell_has_its_header_row(read_in_process: Reader):
+    parsed, _ = read_in_process("furniture.pdf")
+    results = tables_of(parsed)[0]
+    assert results == TableData(
+        header=["", "Accuracy", "Recall", "F1"],
+        rows=[["Baseline", "0.71", "0.65", "0.68"], ["Large*", "0.84", "0.80", "0.82"],
+              ["Small", "0.77", "0.70", "0.73"]],
+        caption=None,
+    )  # fmt: skip
 
 
 def test_a_pdf_is_read_in_batches_and_the_progress_goes_up(read_in_process: Reader):
@@ -334,3 +362,99 @@ def test_a_text_file_that_is_not_utf8_says_what_to_do(tmp_path: Path):
     path.write_bytes("café".encode("latin-1"))
     with pytest.raises(PermanentError, match="Save it as UTF-8 text"):
         reader.read_document(path, "latin.txt", "text/plain", max_pages=1000, on_progress=print)
+
+
+# ---- formatted words are one sentence, notes are kept, front matter is kept ---------------------
+
+DOSE = "The dose was not changed during the study."
+FOOTNOTE = "Except in week three, when it was halved."
+ENDNOTE = "All data are invented."
+FRONT_MATTER = "title: Dose study\nauthors: A. Smith"
+LIST = [
+    ("list_item", "Speed: it is fast"),
+    ("list_item", "plain item"),
+    ("list_item", "1. First step"),
+    ("list_item", "2. Repeat step 1"),
+]
+
+
+def shape(parsed: ParsedDocument) -> list[tuple[str, int | None, str]]:
+    return [(b.kind, b.level, b.text) for b in parsed.blocks]
+
+
+def test_formatted_words_in_a_word_file_are_one_sentence_and_notes_are_kept(
+    read_in_process: Reader,
+):
+    parsed, _ = read_in_process("inline.docx")
+    assert shape(parsed) == [
+        ("heading", 1, "Dose study"),
+        ("paragraph", None, DOSE),  # "not" is bold
+        ("paragraph", None, "Read the protocol first."),  # a link in the middle
+        ("heading", 2, "Using read_document in practice"),  # code in a heading
+        ("list_item", None, LIST[0][1]),  # an item that starts bold
+        ("list_item", None, LIST[1][1]),
+        ("list_item", None, LIST[2][1]),
+        ("list_item", None, LIST[3][1]),
+        ("paragraph", None, "The end."),
+        ("paragraph", None, FOOTNOTE),  # the notes come after the text
+        ("paragraph", None, ENDNOTE),
+    ]  # fmt: skip
+
+
+def test_formatted_words_in_a_markdown_file_are_one_sentence_and_front_matter_is_kept(
+    read_in_process: Reader,
+):
+    parsed, _ = read_in_process("inline.md")
+    assert shape(parsed) == [
+        ("paragraph", None, FRONT_MATTER),  # as it was written, without the --- lines
+        ("heading", 1, "Dose study"),
+        (
+            "paragraph",
+            None,
+            "The dose was not changed; see read_document, really, and the protocol.",
+        ),  # bold, code, italic and a link in one sentence
+        ("heading", 2, "Using read_document in practice"),  # code in a heading: still a heading
+        ("list_item", None, LIST[0][1]),
+        ("list_item", None, LIST[1][1]),
+        ("list_item", None, LIST[2][1]),
+        ("list_item", None, LIST[3][1]),
+    ]  # fmt: skip
+
+
+def test_runs_without_their_own_spaces_are_joined_the_way_they_read(tmp_path: Path):
+    """Docling usually keeps the spaces of the runs; when it does not, a space goes between the
+    runs, none before . , ; : ! ? ) ] and none after ( or [."""
+    from research_assistant.parsing.docling_reader import _join_runs
+
+    assert _join_runs(["The dose", "was", "not", "changed", "."]) == "The dose was not changed."
+    assert _join_runs(["See", "(", "the protocol", ")", ",", "then", "[", "x", "]", "!"]) == (
+        "See (the protocol), then [x]!"
+    )
+    assert _join_runs(["The dose was ", "not", " changed."]) == "The dose was not changed."
+    assert _join_runs(["Speed", ": it is fast"]) == "Speed: it is fast"
+    assert _join_runs(["  ", "word"]) == "word"
+
+
+def test_a_pdf_with_white_space_before_its_header_and_no_extension_is_read_with_docling(
+    tmp_path: Path, read_in_process: Reader
+):
+    read_in_process("tables.pdf")
+    from research_assistant.parsing.docling_reader import read_docling
+
+    stored = tmp_path / "stored-without-extension"  # the upload keeps no extension
+    stored.write_bytes(b"\r\n\n" + (FIXTURES / "tables.pdf").read_bytes())
+    parsed = read_docling(stored, "t", PDF, print)
+    assert parsed.reader == "docling" and tables_of(parsed)[0].header == SALES_TABLE.header
+
+
+def test_a_word_file_with_only_a_table_that_has_one_row_has_text(tmp_path: Path):
+    import docx
+
+    path = tmp_path / "one.docx"
+    document = docx.Document()
+    document.add_table(rows=1, cols=2).rows[0].cells[0].text = "Only"
+    document.save(str(path))
+    parsed, _ = reader.read_document(path, "one.docx", WORD, max_pages=1000, on_progress=print)
+    assert tables_of(parsed)[0].header == ["Only", ""] or tables_of(parsed)[0].rows == [
+        ["Only", ""]
+    ]

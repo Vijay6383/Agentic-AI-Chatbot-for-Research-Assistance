@@ -2,6 +2,7 @@
 parent dies is staged for real, with real processes. Nothing here needs Docling: the child is the
 real one, except that its "docling" mode is replaced by what ``reader_child_stub.py`` does."""
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -16,12 +17,15 @@ from reading_support import (
     WORD,
     alive,
     read_pids,
+    record_modes,
     use_stub,
     wait_until,
     wait_until_gone,
 )
+from sqlalchemy.exc import OperationalError
 
 from research_assistant.errors import PermanentError
+from research_assistant.jobs.queue import LostJob
 from research_assistant.parsing import reader
 
 psutil = pytest.importorskip("psutil")
@@ -133,7 +137,14 @@ def test_a_child_ends_by_itself_when_its_parent_dies(tmp_path: Path, pid_file: P
         "reader.run_child({'mode': 'docling'}, 600)\n"
     )
     tests_folder = str(Path(__file__).parents[1])
-    parent = subprocess.Popen([sys.executable, str(script), str(pid_file), tests_folder])
+    # A parent that is killed cannot remove the folder it made for its child. It makes it in a
+    # folder of this test (the real temporary folder would get one more each time).
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    environment = {**os.environ, "TMP": str(temp), "TEMP": str(temp), "TMPDIR": str(temp)}
+    parent = subprocess.Popen(
+        [sys.executable, str(script), str(pid_file), tests_folder], env=environment
+    )
     try:
         wait_until(
             lambda: pid_file.exists() and len(read_pids(pid_file)) == 2, "the child to start"
@@ -268,3 +279,130 @@ def test_no_text_of_a_document_is_logged_when_docling_fails(
         read_pdf()
     assert "Docling could not read a PDF (crash)" in caplog.text
     assert "Quarterly" not in caplog.text and "Alice" not in caplog.text
+
+
+# ---- what a callback raises is not a bad answer of the child -----------------------------------
+
+CALLBACK_ERRORS = [
+    pytest.param(LostJob("the worker is stopping"), id="lost job"),
+    pytest.param(Stopped("the document was deleted"), id="deleted document"),
+    pytest.param(OperationalError("select 1", {}, Exception("connection refused")), id="database"),
+]
+
+
+@pytest.mark.parametrize("where", ["watch", "on_progress"])
+@pytest.mark.parametrize("error", CALLBACK_ERRORS)
+def test_what_a_callback_raises_once_leaves_the_reading_at_once_and_starts_no_second_child(
+    monkeypatch: pytest.MonkeyPatch,
+    pid_file: Path,
+    scratch_root: Path,
+    error: Exception,
+    where: str,
+):
+    use_stub(monkeypatch, "slow", pid_file)
+    modes = record_modes(monkeypatch)
+    raised: list[int] = []
+
+    def once(*_: Any) -> None:
+        # once, in the reading itself, and when the stub runs its own process (one that is still
+        # being started when the child is ended is not in the tree that is ended)
+        started = pid_file.exists() and len(pid_file.read_text().split()) >= 2
+        if "docling" in modes and started and not raised:
+            raised.append(1)
+            raise error
+
+    options = {"watch": once} if where == "watch" else {}
+    with pytest.raises(type(error)):
+        reader.read_document(
+            FIXTURES / "tables.pdf", "t", PDF, max_pages=1000,
+            on_progress=once if where == "on_progress" else print, **options,
+        )  # fmt: skip
+    assert modes == ["probe", "docling"]  # no plain reader: the fallback is for bad answers only
+    wait_until_gone(pid_file)  # the stub's own process is ended too
+    assert list(scratch_root.iterdir()) == []
+
+
+def test_an_answer_of_the_child_that_is_not_a_document_is_a_bad_answer_with_a_fallback(
+    monkeypatch: pytest.MonkeyPatch, pid_file: Path, caplog: pytest.LogCaptureFixture
+):
+    """The one thing that goes to the plain reader besides a failure of the child itself."""
+    use_stub(monkeypatch, "bad", pid_file)
+    modes = record_modes(monkeypatch)
+    with caplog.at_level("INFO"):
+        (parsed, note), _ = read_pdf()
+    assert (parsed.reader, note) == ("plain", "Tables may be incomplete.")
+    assert modes == ["probe", "docling", "plain"]
+    assert "KeyError" in caplog.text
+
+
+# ---- the log says why a reading failed (the kind of error, never its text) ----------------------
+
+
+@pytest.mark.parametrize(
+    ("behavior", "expected"), [("broken", "failed (KeyError)"), ("crash", "crash")]
+)
+def test_the_log_has_the_code_and_the_kind_of_every_failure_of_a_child(
+    monkeypatch: pytest.MonkeyPatch,
+    pid_file: Path,
+    caplog: pytest.LogCaptureFixture,
+    behavior: str,
+    expected: str,
+):
+    use_stub(monkeypatch, behavior, pid_file)
+    with caplog.at_level("INFO"):
+        read_pdf()
+    child_lines = [r.getMessage() for r in caplog.records if "docling" in r.getMessage().lower()]
+    assert any(expected in line for line in child_lines), caplog.text
+
+
+def test_a_timeout_is_logged_as_a_timeout(
+    monkeypatch: pytest.MonkeyPatch, pid_file: Path, caplog: pytest.LogCaptureFixture
+):
+    use_stub(monkeypatch, "hang", pid_file)
+    monkeypatch.setattr(reader, "BASE_SECONDS", 2)
+    monkeypatch.setattr(reader, "SECONDS_PER_PAGE", 0)
+    with caplog.at_level("INFO"):
+        read_pdf()
+    assert "timeout" in caplog.text
+
+
+def test_the_first_look_at_a_pdf_is_logged_when_it_fails(caplog: pytest.LogCaptureFixture):
+    with caplog.at_level("INFO"), pytest.raises(PermanentError):
+        reader.read_document(FIXTURES / "damaged.pdf", "d", PDF, max_pages=1000, on_progress=print)
+    assert "probe" in caplog.text and "damaged" in caplog.text
+
+
+def test_a_pdf_goes_to_the_plain_reader_when_docling_or_its_models_are_missing_and_the_log_says_so(
+    monkeypatch: pytest.MonkeyPatch, pid_file: Path, caplog: pytest.LogCaptureFixture
+):
+    use_stub(monkeypatch, "setup", pid_file)
+    with caplog.at_level("INFO"):
+        (parsed, note), _ = read_pdf()
+    assert (parsed.reader, note) == ("plain", "Tables may be incomplete.")
+    errors = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert errors and "download_models.py --docling" in errors[0].getMessage()
+    assert "ModelsMissing" in errors[0].getMessage()
+
+
+@pytest.mark.parametrize("name", ["tables.docx", "tables.md"])
+def test_a_word_or_markdown_file_is_not_called_damaged_when_docling_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    pid_file: Path,
+    caplog: pytest.LogCaptureFixture,
+    name: str,
+):
+    use_stub(monkeypatch, "setup", pid_file)
+    media = WORD if name.endswith("docx") else "text/markdown"
+    with caplog.at_level("INFO"), pytest.raises(reader.ReaderUnavailable) as error:
+        reader.read_document(FIXTURES / name, name, media, max_pages=1000, on_progress=print)
+    assert not isinstance(error.value, PermanentError)  # the worker tries again, says "try again"
+    assert any(r.levelname == "ERROR" for r in caplog.records)
+
+
+def test_a_file_that_docling_itself_cannot_read_is_still_damaged_and_logged(
+    monkeypatch: pytest.MonkeyPatch, pid_file: Path, caplog: pytest.LogCaptureFixture
+):
+    use_stub(monkeypatch, "broken", pid_file)
+    with caplog.at_level("INFO"), pytest.raises(PermanentError, match="damaged and can't"):
+        reader.read_document(FIXTURES / "tables.docx", "t", WORD, max_pages=1000, on_progress=print)
+    assert "KeyError" in caplog.text

@@ -14,6 +14,7 @@ import io
 import struct
 import zipfile
 from pathlib import Path
+from typing import Any
 
 import docx
 
@@ -58,6 +59,7 @@ class Page:
 
     def __init__(self) -> None:
         self.ops: list[str] = []
+        self.images: list[tuple[int, int, bytes]] = []  # width, height, RGB bytes
 
     def text(self, x: float, y: float, size: float, text: str, style: str = "regular") -> None:
         font = {"regular": "F1", "bold": "F2", "italic": "F3"}[style]
@@ -66,11 +68,32 @@ class Page:
     def line(self, x1: float, y1: float, x2: float, y2: float) -> None:
         self.ops.append(f"0.7 w {x1} {y1} m {x2} {y2} l S")
 
+    def image(self, x: float, y: float, width: float, height: float, picture: "Picture") -> None:
+        """A picture (raw RGB pixels) drawn in the box that starts at x, y."""
+        self.images.append((picture.width, picture.height, picture.pixels))
+        self.ops.append(f"q {width} 0 0 {height} {x} {y} cm /Im{len(self.images) - 1} Do Q")
+
     def box(self, x: float, y: float, width: float, height: float, grey: float) -> None:
         self.ops.append(f"{grey} g {x} {y} {width} {height} re f 0 g")
 
     def stream(self) -> bytes:
         return "\n".join(self.ops).encode("latin-1")
+
+
+class Picture:
+    """A small chart-like picture (bars on white), made from numbers only."""
+
+    def __init__(self, bars: list[int]) -> None:
+        self.width, self.height = 240, 140
+        rows = []
+        for y in range(self.height):
+            row = bytearray(b"\xff" * (self.width * 3))
+            for number, bar in enumerate(bars):
+                if self.height - y < bar:
+                    for x in range(20 + number * 50, 60 + number * 50):
+                        row[x * 3 : x * 3 + 3] = bytes((40, 90 + 30 * number, 160))
+            rows.append(bytes(row))
+        self.pixels = b"".join(rows)
 
 
 def _rc4(key: bytes, data: bytes) -> bytes:
@@ -114,6 +137,25 @@ def _write_pdf(pages: list[Page], password: str | None = None) -> bytes:
         )
         objects.append(b"")  # the content, filled in below
     streams = {7 + 2 * n: page.stream() for n, page in enumerate(pages)}
+    # Pictures follow the pages and their content.
+    picture_objects: dict[int, tuple[int, int, bytes]] = {}
+    for number, page in enumerate(pages):
+        names = []
+        for index, picture in enumerate(page.images):
+            object_number = 6 + 2 * count + len(picture_objects)
+            picture_objects[object_number] = picture
+            names.append(f"/Im{index} {object_number} 0 R")
+        if names:
+            objects[5 + 2 * number] = objects[5 + 2 * number].replace(
+                b"/Resources << ", f"/Resources << /XObject << {' '.join(names)} >> ".encode()
+            )
+    for width, height, pixels in picture_objects.values():
+        header = (
+            f"<< /Type /XObject /Subtype /Image /Width {width} /Height {height} "
+            "/ColorSpace /DeviceRGB /BitsPerComponent 8 "
+        )
+        objects.append(header.encode() + b"/Length %d >>\nstream\n" % len(pixels) + pixels
+                       + b"\nendstream")  # fmt: skip
 
     file_id = hashlib.md5(b"research-assistant test documents").digest()
     key = b""
@@ -200,6 +242,60 @@ def report_pages() -> list[Page]:
     return [first, second]
 
 
+FURNITURE_HEADER = "Quarterly Report - internal draft"
+FURNITURE_TITLE = "Trends and results"
+FIGURE_CAPTION = "Figure 1: Sales rose in every quarter."
+RESULTS = [
+    ["", "Accuracy", "Recall", "F1"],
+    ["Baseline", "0.71", "0.65", "0.68"],
+    ["Large*", "0.84", "0.80", "0.82"],
+    ["Small", "0.77", "0.70", "0.73"],
+]
+RESULTS_NOTE = "* Trained for twice as many steps as the other models."
+LONG_ROWS = [[f"Item {n:02d}", f"Group {n % 3 + 1}", str(n * 7 % 50 + 10)] for n in range(1, 31)]
+
+
+def _ruled_table(
+    page: Page, rows: list[list[str]], top: float, left: float, width: float, height: float
+) -> float:
+    """Draw a table with lines; returns where its bottom is."""
+    columns = len(rows[0])
+    for row, cells in enumerate(rows):
+        for column, cell in enumerate(cells):
+            page.text(
+                left + column * width + 8, top - (row + 1) * height + 8, 11, cell,
+                "bold" if row == 0 else "regular",
+            )  # fmt: skip
+    bottom = top - len(rows) * height
+    for row in range(len(rows) + 1):
+        page.line(left, top - row * height, left + columns * width, top - row * height)
+    for column in range(columns + 1):
+        page.line(left + column * width, top, left + column * width, bottom)
+    return bottom
+
+
+def furniture_pages() -> list[Page]:
+    """Three pages with a header and a footer on each, a picture with its caption, a table with
+    an empty corner cell and a note under it, and a table that goes on over the next page."""
+    pages = [Page(), Page(), Page()]
+    for number, page in enumerate(pages, start=1):
+        page.text(72, 760, 9, FURNITURE_HEADER, "italic")
+        page.text(260, 30, 9, f"Page {number} of 3")
+    first, second, third = pages
+    first.text(72, 715, 18, FURNITURE_TITLE, "bold")
+    first.text(72, 690, 11, "The chart shows what was sold, and the table how the models did.")
+    first.image(150, 520, 240, 140, Picture([60, 80, 100, 120]))
+    first.text(150, 500, 10, FIGURE_CAPTION, "italic")
+    first.text(72, 460, 14, "Results", "bold")
+    bottom = _ruled_table(first, RESULTS, 440, 72, 110, 24)
+    first.text(72, bottom - 22, 9, RESULTS_NOTE)
+    second.text(72, 720, 14, "Inventory", "bold")
+    second.text(72, 700, 11, "The list goes on over two pages.")
+    _ruled_table(second, LONG_ROWS[:15], 680, 72, 120, 24)  # to the bottom of the page
+    _ruled_table(third, LONG_ROWS[15:], 730, 72, 120, 24)
+    return pages
+
+
 def scanned_pages() -> list[Page]:
     """Pages that are only grey boxes, as a scan would be: no text to read at all."""
     pages = []
@@ -270,6 +366,75 @@ def merged_docx() -> bytes:
     return _save(document)
 
 
+FOOTNOTE = "Except in week three, when it was halved."
+ENDNOTE = "All data are invented."
+_NOTES = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    '<w:{kind}s xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+    '<w:{kind} w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:{kind}>'
+    '<w:{kind} w:type="continuationSeparator" w:id="0">'
+    "<w:p><w:r><w:continuationSeparator/></w:r></w:p></w:{kind}>"
+    '<w:{kind} w:id="1"><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:{kind}></w:{kind}s>'
+)
+
+
+def _add_note(document: "docx.document.Document", paragraph: Any, kind: str, text: str) -> None:
+    """A footnote or endnote: its text goes in a part of its own, as Word does it."""
+    from docx.opc.constants import RELATIONSHIP_TYPE as RT
+    from docx.opc.packuri import PackURI
+    from docx.opc.part import Part
+    from docx.oxml import parse_xml
+
+    relationship = RT.FOOTNOTES if kind == "footnote" else RT.ENDNOTES
+    content_type = f"application/vnd.openxmlformats-officedocument.wordprocessingml.{kind}s+xml"
+    xml = _NOTES.format(kind=kind, text=text).encode()
+    part = Part(PackURI(f"/word/{kind}s.xml"), content_type, xml, document.part.package)
+    document.part.relate_to(part, relationship)
+    run = parse_xml(
+        '<w:r xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f'<w:{kind}Reference w:id="1"/></w:r>'
+    )
+    paragraph._p.append(run)
+
+
+def inline_docx() -> bytes:
+    """Words in bold, a link, code in a heading, a list item that starts bold, and notes."""
+    from docx.opc.constants import RELATIONSHIP_TYPE as RT
+    from docx.oxml import parse_xml
+
+    document = docx.Document()
+    document.add_heading("Dose study", level=1)
+    paragraph = document.add_paragraph("The dose was ")
+    paragraph.add_run("not").bold = True
+    paragraph.add_run(" changed during the study.")
+    _add_note(document, paragraph, "footnote", FOOTNOTE)
+    paragraph = document.add_paragraph("Read ")
+    link = document.part.relate_to(
+        "https://example.invalid/protocol", RT.HYPERLINK, is_external=True
+    )
+    paragraph._p.append(
+        parse_xml(
+            '<w:hyperlink xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+            f'r:id="{link}">'
+            "<w:r><w:t>the protocol</w:t></w:r></w:hyperlink>"
+        )
+    )
+    paragraph.add_run(" first.")
+    heading = document.add_heading("Using ", level=2)
+    heading.add_run("read_document").font.name = "Courier New"
+    heading.add_run(" in practice")
+    item = document.add_paragraph("", style="List Bullet")
+    item.add_run("Speed").bold = True
+    item.add_run(": it is fast")
+    document.add_paragraph("plain item", style="List Bullet")
+    document.add_paragraph("First step", style="List Number")
+    document.add_paragraph("Repeat step 1", style="List Number")
+    closing = document.add_paragraph("The end.")
+    _add_note(document, closing, "endnote", ENDNOTE)
+    return _save(document)
+
+
 def empty_docx() -> bytes:
     document = docx.Document()
     document.add_paragraph("   ")
@@ -290,6 +455,20 @@ def report_markdown() -> str:
     )
 
 
+FRONT_MATTER = "title: Dose study\nauthors: A. Smith"
+
+
+def inline_markdown() -> str:
+    return (
+        f"---\n{FRONT_MATTER}\n---\n\n# Dose study\n\n"
+        "The dose was **not** changed; see `read_document`, *really*, and "
+        "[the protocol](https://example.invalid/protocol).\n\n"
+        "## Using `read_document` in practice\n\n"
+        "- **Speed**: it is fast\n- plain item\n\n"
+        "1. First step\n2. Repeat step 1\n"
+    )
+
+
 def with_links_markdown(address: str) -> str:
     """Markdown that points at ``address`` (a picture and a link): nothing may be fetched."""
     return (
@@ -307,6 +486,9 @@ def make_all(out: Path = OUT) -> None:
     (out / "tables.pdf").write_bytes(report)
     (out / "tables.docx").write_bytes(report_docx())
     (out / "tables.md").write_text(report_markdown(), encoding="utf-8", newline="\n")
+    (out / "furniture.pdf").write_bytes(_write_pdf(furniture_pages()))
+    (out / "inline.docx").write_bytes(inline_docx())
+    (out / "inline.md").write_text(inline_markdown(), encoding="utf-8", newline="\n")
     (out / "merged.docx").write_bytes(merged_docx())
     # One file for each kind of bad file.
     (out / "scanned.pdf").write_bytes(_write_pdf(scanned_pages()))

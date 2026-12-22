@@ -2,3 +2,5 @@
 compose.yaml text eol=lf
 docker/* text eol=lf
 .dockerignore text eol=lf
+# The test documents are read byte for byte: no line ending of a PDF or a Word file may change.
+tests/fixtures/documents/* binary

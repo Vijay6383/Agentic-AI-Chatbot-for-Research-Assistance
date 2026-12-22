@@ -7,7 +7,8 @@ features are not in this version and come back with the agent (see "What is comi
 
 ## What works now
 
-- Upload a text PDF, a Markdown file or a plain text file (up to 50 MB) through a Streamlit screen.
+- Upload a text PDF, a Word file (.docx), a Markdown file or a plain text file (up to 50 MB) through a
+  Streamlit screen.
   A background worker reads and indexes it: the screen shows "Waiting to be processed", then the
   progress, then "ready". A file that failed has a "Try again" button; deleting asks first. A job is
   tried three times (after 30 s and 120 s) before the document is marked failed.
@@ -49,9 +50,11 @@ You need Docker with Compose. No `.env` file is needed.
 docker compose up --build
 ```
 
-Open <http://127.0.0.1:8501>. The first build downloads the packages and the search models, which can
-take a few minutes. This starts the screen (8501), the API (8000), the worker (it processes the files; `docker compose logs worker`; started again after a crash), Postgres and Qdrant; only the screen
-and the API are published, and only on `127.0.0.1`.
+Open <http://127.0.0.1:8501>. The first build downloads the packages, the search models, PyTorch (for
+the CPU) and the layout and table models of Docling, about 0.7 GB of models, so it can take quite a
+while. This starts the screen (8501), the API (8000), the worker (it processes the files; `docker
+compose logs worker`; started again after a crash), Postgres and Qdrant; only the screen and the API
+are published, and only on `127.0.0.1`.
 
 For the language model, either copy `.env.example` to `.env` and set `GROQ_API_KEY`, or use Ollama:
 
@@ -76,9 +79,15 @@ Python 3.12 and [uv](https://docs.astral.sh/uv/) are needed. Keep the packages i
 
 ```
 uv sync --all-extras          # with UV_PROJECT_ENVIRONMENT=venv in the environment
+uv run python docker/download_models.py --docling
 ```
 
-(Today only the `api` and `ui` extras are used; `--all-extras` also installs the ones for later steps.)
+`--all-extras` also installs the `worker` extra: Docling and PyTorch, which read the files. The
+second command downloads the search models and the layout and table models of Docling (about 0.7 GB)
+into the models folder (`~/.cache/research-assistant/models` unless `MODELS_DIR` says otherwise).
+The search models would download themselves, but Docling's never do: the process that reads a file
+works offline, so that nothing in a file can make it fetch anything. Without them the worker
+refuses to start and says so.
 
 Postgres 17 and Qdrant 1.20 must be running at the addresses in `.env.example`. On Windows,
 `scripts/dev_services.ps1 start` starts both from programs unpacked in `.local/` (see the script for
@@ -98,7 +107,7 @@ the `API_URL` environment variable (default `http://127.0.0.1:8000`).
 ```
 uv run ruff check . && uv run ruff format --check . && uv run mypy src ui
 uv run pytest tests/unit                  # no services needed
-uv run pytest tests/integration tests/security   # needs Postgres and Qdrant
+uv run pytest tests/integration tests/security   # needs Postgres and Qdrant, and the models above
 uv run pytest tests/smoke --compose       # builds and starts everything with Docker
 ```
 
