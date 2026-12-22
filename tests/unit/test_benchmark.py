@@ -7,9 +7,10 @@ import platform
 import random
 from pathlib import Path
 
+import httpx
 import pytest
 
-from benchmarks import beir, run_search
+from benchmarks import beir, run_search, tune_ranking
 
 
 def made_up(questions: int = 300, documents: int = 3000) -> beir.Dataset:
@@ -153,3 +154,182 @@ def test_the_hardware_is_described_without_a_computer_or_user_name():
 def test_a_baseline_is_only_for_the_small_benchmark():
     with pytest.raises(SystemExit):
         run_search.main(["--dataset", "scifact", "--baseline", "nothing.json"])
+
+
+def failing(times: int):
+    """A download that breaks off this many times before it works."""
+    calls = []
+
+    def get(url: str, into: Path) -> None:
+        calls.append(url)
+        into.write_bytes(b"right" if len(calls) > times else b"ri")
+        if len(calls) <= times:
+            raise httpx.ReadTimeout("no answer")
+
+    return get, calls
+
+
+@pytest.mark.parametrize("times", [1, 2])
+def test_a_download_that_fails_is_tried_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, times: int
+):
+    monkeypatch.setattr(beir, "RETRY_PAUSE_SECONDS", 0)
+    get, calls = failing(times)
+    target = tmp_path / "file.tsv"
+
+    beir.fetch("https://example.invalid/f", target, hashlib.sha256(b"right").hexdigest(), get)
+
+    assert target.read_bytes() == b"right" and len(calls) == times + 1
+
+
+def test_a_download_is_given_up_after_three_attempts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(beir, "RETRY_PAUSE_SECONDS", 0)
+    get, calls = failing(3)
+
+    with pytest.raises(httpx.ReadTimeout):
+        beir.fetch("https://example.invalid/f", tmp_path / "file.tsv", "0" * 64, get)
+
+    assert len(calls) == 3 and list(tmp_path.iterdir()) == []
+
+
+def fake_files(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, judged: dict[str, list[str]]):
+    """``beir`` reads made-up files: 400 questions and documents, and per judgments file the
+    questions named in ``judged``. Returns the list of judgments files that were read."""
+    read = []
+
+    def fetch(url: str, target: Path, sha256: str) -> Path:
+        if target.suffix == ".tsv":
+            read.append(target.name)
+            path = tmp_path / target.name
+            rows = [f"{question}\td{question[1:]}\t1" for question in judged[target.name]]
+            path.write_text("query-id\tcorpus-id\tscore\n" + "\n".join(rows), "utf-8")
+            return path
+        return target
+
+    def rows(path: Path, *columns: str) -> list[tuple[str, ...]]:
+        if "title" in columns:
+            return [(f"d{n}", "title", "text") for n in range(400)]
+        return [(f"q{n}", f"question {n}") for n in range(400)]
+
+    monkeypatch.setattr(beir, "fetch", fetch)
+    monkeypatch.setattr(beir, "_parquet_rows", rows)
+    return read
+
+
+@pytest.mark.parametrize(("dataset", "file"), [("scifact", "train.tsv"), ("nfcorpus", "dev.tsv")])
+def test_practice_questions_are_300_of_the_practice_file_the_same_every_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dataset: str, file: str
+):
+    practice = [f"q{n}" for n in range(350)]
+    judged = {file: practice, "test.tsv": ["q399"]}
+    fake_files(monkeypatch, tmp_path, judged)
+    first = beir.load_practice(dataset, tmp_path)
+    judged[file] = practice[::-1]
+    again = beir.load_practice(dataset, tmp_path)
+
+    assert len(first.questions) == 300 and set(first.questions) <= set(practice)
+    assert list(first.questions) == list(again.questions)
+    assert len(first.corpus) == 400  # every document: only the questions are sampled
+
+
+def test_a_practice_question_that_is_also_a_test_question_stops_the_tuning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    fake_files(
+        monkeypatch,
+        tmp_path,
+        {"train.tsv": [f"q{n}" for n in range(350)], "test.tsv": ["q7"]},
+    )
+    with pytest.raises(ValueError, match="q7"):
+        beir.load_practice("scifact", tmp_path)
+
+
+def test_the_benchmark_itself_reads_the_test_questions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    read = fake_files(monkeypatch, tmp_path, {"test.tsv": ["q1"]})
+    assert list(beir.load("scifact", tmp_path).questions) == ["q1"]
+    assert read == ["test.tsv"]
+
+
+def test_the_variants_are_worked_out_from_the_places_of_each_stage():
+    def hit(name: str, meaning, keyword, fused, reranked) -> tune_ranking.Found:
+        return tune_ranking.Found(name, meaning, keyword, fused, reranked)
+
+    # As in the search test: both searches say a, b, c; the reranking model says b, c, a.
+    found = [hit("b", 2, 2, 2, 1), hit("a", 1, 1, 1, 3), hit("c", 3, 3, 3, 2)]
+    orders = {name: tune_ranking.order(found, variant) for name, variant in
+              tune_ranking.VARIANTS.items()}  # fmt: skip
+
+    assert orders["hybrid"] == ["a", "b", "c"]
+    assert orders["reranker alone"] == ["b", "c", "a"]
+    assert orders["vote, k = 10, reranker counts 2 times"] == ["b", "a", "c"]
+    assert len(orders) == 6 and tune_ranking.CHOSEN in orders
+
+
+def test_equal_votes_keep_the_merged_order_in_the_variants():
+    found = [
+        tune_ranking.Found("b", 2, 2, 2, 1),
+        tune_ranking.Found("a", 1, 1, 1, 2),
+    ]
+    assert tune_ranking.order(found, tune_ranking.VARIANTS[tune_ranking.CHOSEN]) == ["a", "b"]
+
+
+def test_the_paired_randomization_test():
+    # Every question better by the same amount: a mean this far from 0 needs all 12 signs
+    # alike, 2 of 4096 ways.
+    assert tune_ranking.randomization_test([0.5] * 12, [0.25] * 12) < 0.002
+    assert tune_ranking.randomization_test([0.5, 0.25] * 6, [0.25, 0.5] * 6) == 1.0
+    assert tune_ranking.randomization_test([0.3, 0.9], [0.3, 0.9]) == 1.0
+    first, second = [0.9, 0.1, 0.8, 0.4, 0.7], [0.5, 0.2, 0.6, 0.4, 0.3]
+    assert tune_ranking.randomization_test(first, second) == tune_ranking.randomization_test(
+        first, second
+    )
+
+
+def measured(ndcg: dict[str, float]) -> dict:
+    return {
+        "dataset": "small",
+        "questions": 100,
+        "documents": 1000,
+        "data": {"BeIR/scifact": "abc"},
+        "modes": {
+            mode: {"ndcg@10": value, "recall@20": 1.0, "mrr@10": 1.0, "median_ms": 1, "p95_ms": 1}
+            for mode, value in ndcg.items()
+        },
+    }
+
+
+@pytest.mark.parametrize(("expected", "code"), [(0.7, 0), (0.75, 1)])
+def test_the_exit_code_of_the_check_says_whether_it_passed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expected: float, code: int
+):
+    """What GitHub goes by. The data, the models, Qdrant and the measuring are stand-ins."""
+
+    class Client:
+        def info(self):
+            return type("Info", (), {"version": "1.0"})()
+
+        def close(self) -> None:
+            pass
+
+    result = measured({"keyword": 0.7})
+    data = beir.Dataset(
+        "small",
+        corpus={str(n): ("", "") for n in range(1000)},
+        questions={str(n): "" for n in range(100)},
+        relevant={},
+        revisions=result["data"],
+    )
+    monkeypatch.setattr(run_search.beir, "load", lambda name, folder: data)
+    monkeypatch.setattr(run_search, "Embedder", lambda name, folder: None)
+    monkeypatch.setattr(run_search, "Reranker", lambda name, folder: None)
+    monkeypatch.setattr(run_search, "make_qdrant_client", lambda url, timeout: Client())
+    monkeypatch.setattr(run_search, "measure", lambda *args: result["modes"])
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps(measured({"keyword": expected})), "utf-8")
+
+    arguments = ["--dataset", "small", "--baseline", str(baseline), "--output", str(tmp_path)]
+    assert run_search.main(arguments) == code

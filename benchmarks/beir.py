@@ -8,14 +8,18 @@ dataset cards); neither is part of this repository.
 import csv
 import hashlib
 import random
+import time
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import httpx
 
 SMALL_QUESTIONS = 100
 SMALL_DOCUMENTS = 1000
+PRACTICE_QUESTIONS = 300
+ATTEMPTS = 3  # of a download: one bad answer of the server should not fail a build
+RETRY_PAUSE_SECONDS = 2
 _SEED = 20261222  # never change it: another sample has other scores than the baseline's
 
 
@@ -62,6 +66,22 @@ DATASETS = {
     ),
 }
 
+
+def _practice(name: str, path: str, sha256: str) -> File:
+    judged = DATASETS[name][2]
+    return File(judged.repository, judged.revision, path, sha256)
+
+
+# Judgments of questions that are not test questions: to choose settings with, never to report.
+PRACTICE = {
+    "scifact": _practice(
+        "scifact", "train.tsv", "a53f2114831916c096b6c37d9e54da68cef4efdcdbd5ed46533601af972acf1d"
+    ),
+    "nfcorpus": _practice(
+        "nfcorpus", "dev.tsv", "b1d38b5e8f78c4a5820bce2b7ec2db54911d7690dc601e76811846b211180bd8"
+    ),
+}
+
 # nDCG@10 that others measured on the same test questions, to compare ours with.
 PUBLISHED = {
     "sources": {
@@ -100,15 +120,23 @@ def _download(url: str, into: Path) -> None:
 def fetch(
     url: str, target: Path, sha256: str, get: Callable[[str, Path], None] = _download
 ) -> Path:
-    """``target``, downloaded first when it is not there. Raises ``ChecksumError`` when its
-    content is not the expected one; a wrong or broken download is not kept."""
+    """``target``, downloaded first when it is not there, in up to ``ATTEMPTS`` tries. Raises
+    ``ChecksumError`` when its content is not the expected one; a wrong or broken download is
+    not kept."""
     if target.exists():
         _check(target, target, sha256)
         return target
     target.parent.mkdir(parents=True, exist_ok=True)
     part = target.with_name(f"{target.name}.part")
     try:
-        get(url, part)
+        for attempt in range(1, ATTEMPTS + 1):
+            try:
+                get(url, part)
+                break
+            except (httpx.HTTPError, OSError):
+                if attempt == ATTEMPTS:
+                    raise
+                time.sleep(RETRY_PAUSE_SECONDS)
         _check(part, target, sha256)
         part.replace(target)
     finally:
@@ -127,21 +155,47 @@ def _check(file: Path, target: Path, sha256: str) -> None:
 
 
 def load(name: str, folder: Path) -> Dataset:
-    """``scifact``, ``nfcorpus`` or ``small`` (cut from SciFact), kept under ``folder``."""
+    """``scifact``, ``nfcorpus`` or ``small`` (cut from SciFact) with their test questions, kept
+    under ``folder``."""
     if name == "small":
         return small(load("scifact", folder))
-    corpus, questions, judged = (
-        fetch(f.url, folder / f.repository / f.revision / f.path, f.sha256) for f in DATASETS[name]
+    return _read(name, folder, DATASETS[name][2])
+
+
+def load_practice(name: str, folder: Path) -> Dataset:
+    """``scifact`` or ``nfcorpus`` with 300 practice questions instead of the test questions
+    (SciFact's training and NFCorpus's development questions), drawn with a fixed seed."""
+    data = _read(name, folder, PRACTICE[name])
+    tested = {question for question, _, _ in _judgments(folder, DATASETS[name][2])}
+    if tested & set(data.questions):
+        raise ValueError(f"test questions among the practice ones: {tested & set(data.questions)}")
+    drawn = random.Random(_SEED).sample(sorted(data.questions), PRACTICE_QUESTIONS)
+    return replace(
+        data,
+        questions={q: data.questions[q] for q in sorted(drawn)},
+        relevant={q: data.relevant[q] for q in sorted(drawn)},
     )
-    with judged.open(encoding="utf-8", newline="") as file:
-        rows = csv.DictReader(file, delimiter="\t")
-        grades = [(row["query-id"], row["corpus-id"], int(row["score"])) for row in rows]
+
+
+def _fetched(folder: Path, file: File) -> Path:
+    return fetch(file.url, folder / file.repository / file.revision / file.path, file.sha256)
+
+
+def _judgments(folder: Path, file: File) -> list[tuple[str, str, int]]:
+    with _fetched(folder, file).open(encoding="utf-8", newline="") as content:
+        rows = csv.DictReader(content, delimiter="\t")
+        return [(row["query-id"], row["corpus-id"], int(row["score"])) for row in rows]
+
+
+def _read(name: str, folder: Path, judged: File) -> Dataset:
+    corpus, questions, _ = DATASETS[name]
+    files = (corpus, questions, judged)
     return build(
         name,
-        corpus=_parquet_rows(corpus, "_id", "title", "text"),
-        questions=_parquet_rows(questions, "_id", "text"),
-        judged=grades,
-        revisions={f.repository: f.revision for f in DATASETS[name]},
+        corpus=_parquet_rows(_fetched(folder, corpus), "_id", "title", "text"),
+        questions=_parquet_rows(_fetched(folder, questions), "_id", "text"),
+        judged=_judgments(folder, judged),
+        revisions={f.repository: f.revision for f in files},
     )
 
 

@@ -20,21 +20,18 @@ from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any, get_args
-from uuid import UUID, uuid4, uuid5
+from uuid import UUID, uuid5
 
 from qdrant_client import QdrantClient, models
-from sqlalchemy import create_engine, text
-from sqlalchemy.engine import make_url
-from sqlalchemy.exc import ProgrammingError
 
 from benchmarks import beir
 from benchmarks.metrics import mrr_at, ndcg_at, percentile, recall_at
+from benchmarks.scratch import scratch
 from research_assistant.chunking.model import Chunk
-from research_assistant.config import get_settings, settings_or_exit
-from research_assistant.db.migrate import upgrade_database
+from research_assistant.config import settings_or_exit
 from research_assistant.db.models import Chunk as ChunkRow
 from research_assistant.db.models import Document, DocumentStatus, User
-from research_assistant.db.session import get_engine, session_scope
+from research_assistant.db.session import session_scope
 from research_assistant.search.embedder import Embedder
 from research_assistant.search.index import ChunkIndex, chunk_id, indexed_text
 from research_assistant.search.qdrant import make_qdrant_client
@@ -56,85 +53,6 @@ ALLOWED_DROP = 0.02  # in nDCG@10, below the baseline
 CHUNKER = "abstract"
 # IDs come from the dataset's own, so equal scores (ordered by ID) fall the same way every time.
 _NAMESPACE = UUID("2d1b7c52-93d4-4b0f-8a6e-51c0f3a9e417")
-
-
-class NotOurs(Exception):
-    """A database or collection with the run's name exists already: it is someone else's."""
-
-
-@contextmanager
-def scratch(client: QdrantClient, name: str | None = None) -> Iterator[str]:
-    """A new, migrated database that the program uses inside the block, and the prefix of the
-    Qdrant names that belong to it (yielded). Both are removed afterwards, also after an error
-    or Ctrl+C. Refuses, touching nothing, when either name is taken."""
-    name = name or f"bench_{uuid4().hex[:12]}"
-    settings = get_settings()
-    prefix = f"{settings.qdrant_prefix}{name}_"
-    taken = [n for n in _qdrant_names(client) if n.startswith(prefix)]
-    if taken:
-        raise NotOurs(f"Qdrant already has {', '.join(sorted(taken))}")
-    app_url = make_url(settings.database_url)
-    database = f"{app_url.database}_{name}"
-    server = create_engine(app_url.set(database="postgres"), isolation_level="AUTOCOMMIT")
-    try:
-        try:
-            with server.connect() as connection:
-                connection.execute(text(f'CREATE DATABASE "{database}"'))
-        except ProgrammingError as error:
-            if getattr(error.orig, "sqlstate", None) != "42P04":  # duplicate_database
-                raise
-            raise NotOurs(f"the database {database} exists already") from error
-        # From here on the database and the prefix are this run's own, to use and to remove.
-        try:
-            with _database(app_url.set(database=database).render_as_string(hide_password=False)):
-                upgrade_database()
-                yield prefix
-        finally:
-            try:
-                _delete_collections(client, prefix)
-            finally:
-                with server.connect() as connection:
-                    connection.execute(text(f'DROP DATABASE "{database}" WITH (FORCE)'))
-    finally:
-        server.dispose()
-
-
-@contextmanager
-def _database(url: str) -> Iterator[None]:
-    """Point the program's own settings and engine at ``url`` for the block."""
-    before = os.environ.get("DATABASE_URL")
-
-    def forget() -> None:
-        if get_engine.cache_info().currsize:  # an engine that is only dropped stays connected
-            get_engine().dispose()
-        get_settings.cache_clear()
-        get_engine.cache_clear()
-
-    os.environ["DATABASE_URL"] = url
-    forget()
-    try:
-        yield
-    finally:
-        if before is None:
-            del os.environ["DATABASE_URL"]
-        else:
-            os.environ["DATABASE_URL"] = before
-        forget()
-
-
-def _qdrant_names(client: QdrantClient) -> list[str]:
-    collections = [c.name for c in client.get_collections().collections]
-    return collections + [a.alias_name for a in client.get_aliases().aliases]
-
-
-def _delete_collections(client: QdrantClient, prefix: str) -> None:
-    for alias in client.get_aliases().aliases:
-        if alias.alias_name.startswith(prefix):
-            delete = models.DeleteAlias(alias_name=alias.alias_name)
-            client.update_collection_aliases([models.DeleteAliasOperation(delete_alias=delete)])
-    for collection in client.get_collections().collections:
-        if collection.name.startswith(prefix):
-            client.delete_collection(collection.name)
 
 
 def _quiet(message: str) -> None:
@@ -228,6 +146,24 @@ def evaluate(
     }
 
 
+@contextmanager
+def indexed(
+    data: beir.Dataset,
+    client: QdrantClient,
+    embedder: Embedder,
+    reranker: Reranker,
+    say: Callable[[str], None] = _quiet,
+) -> Iterator[tuple[SearchService, UUID, dict[UUID, str]]]:
+    """The app's search over ``data``, on a database and collection made for this and removed:
+    the service, the user, and which document each document ID stands for."""
+    with scratch(client) as prefix:
+        index = ChunkIndex(client, embedder, CHUNKER, prefix=prefix)
+        index.ensure()
+        user_id, names = index_corpus(index, data, say)
+        _wait_until_settled(client, index.collection)
+        yield SearchService(index, reranker), user_id, names
+
+
 def measure(
     data: beir.Dataset,
     client: QdrantClient,
@@ -236,12 +172,7 @@ def measure(
     say: Callable[[str], None] = _quiet,
 ) -> dict[str, dict[str, float]]:
     """``evaluate`` for every mode, on a database and collection made for this and removed."""
-    with scratch(client) as prefix:
-        index = ChunkIndex(client, embedder, CHUNKER, prefix=prefix)
-        index.ensure()
-        user_id, names = index_corpus(index, data, say)
-        _wait_until_settled(client, index.collection)
-        service = SearchService(index, reranker)
+    with indexed(data, client, embedder, reranker, say) as (service, user_id, names):
         results: dict[str, dict[str, float]] = {}
         for mode in MODES:
             say(f"searching {len(data.questions)} questions: {MODE_NAMES[mode]}")

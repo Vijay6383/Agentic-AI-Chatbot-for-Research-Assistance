@@ -7,7 +7,8 @@ import pytest
 from qdrant_client import QdrantClient, models
 from sqlalchemy import create_engine, inspect, text
 
-from benchmarks import beir, run_search
+from benchmarks import beir, run_search, tune_ranking
+from benchmarks.scratch import NotOurs, scratch
 from research_assistant.config import get_settings
 from research_assistant.db.session import get_engine
 
@@ -54,7 +55,7 @@ def test_the_run_has_its_own_database_and_removes_what_it_made(
     app_url = get_engine().url
 
     def run() -> None:
-        with run_search.scratch(qdrant, name) as prefix:
+        with scratch(qdrant, name) as prefix:
             assert get_engine().url.database == f"{app_url.database}_{name}"
             assert inspect(get_engine()).has_table("chunks")  # migrated
             make_collection(qdrant, f"{prefix}chunks__x__y")
@@ -82,7 +83,7 @@ def test_a_database_the_run_did_not_make_is_refused_and_left_alone(qdrant: Qdran
     with admin.connect() as connection:
         connection.execute(text(f'CREATE DATABASE "{theirs}"'))
     try:
-        with pytest.raises(run_search.NotOurs, match=theirs), run_search.scratch(qdrant, name):
+        with pytest.raises(NotOurs, match=theirs), scratch(qdrant, name):
             pytest.fail("ran in a database it did not make")
         assert theirs in databases()
     finally:
@@ -98,7 +99,7 @@ def test_collections_the_run_did_not_make_are_refused_and_left_alone(
     make_collection(qdrant, theirs)
     existing = databases()
     try:
-        with pytest.raises(run_search.NotOurs, match=theirs), run_search.scratch(qdrant, name):
+        with pytest.raises(NotOurs, match=theirs), scratch(qdrant, name):
             pytest.fail("ran beside collections it did not make")
         assert theirs in collections(qdrant)
         assert databases() == existing
@@ -128,4 +129,26 @@ def test_a_run_searches_all_four_ways_through_the_app_and_leaves_nothing(
     for mode, scored in modes.items():
         assert (scored["ndcg@10"], scored["recall@20"], scored["mrr@10"]) == (1.0, 1.0, 1.0), mode
         assert 0 < scored["median_ms"] <= scored["p95_ms"]
+    assert (databases(), collections(qdrant), str(get_engine().url)) == before
+
+
+def test_the_tuning_asks_the_apps_search_and_scores_every_variant(
+    qdrant: QdrantClient, embedder, reranker, before
+):
+    data = beir.build(
+        "scifact",
+        corpus=[
+            ("1", "Glaciers in the Alps", "They have lost much of their volume."),
+            ("2", "Bread", "Flour, water and salt make a dough that yeast fills with gas."),
+            ("3", "Tides", "The pull of the Moon raises the sea twice a day."),
+        ],
+        questions=[("a", "Alps glaciers"), ("b", "What makes the sea rise and fall?")],
+        judged=[("a", "1", 1), ("b", "3", 2)],
+        revisions={},
+    )
+
+    scored = tune_ranking.tune(data, qdrant, embedder, reranker)
+
+    assert set(scored) == set(tune_ranking.VARIANTS)
+    assert all(values == [1.0, 1.0] for values in scored.values()), scored
     assert (databases(), collections(qdrant), str(get_engine().url)) == before
