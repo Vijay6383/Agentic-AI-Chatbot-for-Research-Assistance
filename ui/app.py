@@ -109,9 +109,11 @@ def describe(document: Document) -> str:
         return f"Processing: {document.progress}%"
     if document.status == "ready":
         if document.page_count is None:
-            return "ready"
-        unit = "page" if document.page_count == 1 else "pages"
-        return f"{document.page_count} {unit}, ready"
+            ready = "ready"
+        else:
+            unit = "page" if document.page_count == 1 else "pages"
+            ready = f"{document.page_count} {unit}, ready"
+        return f"{ready}. {document.note}" if document.note else ready
     if document.status == "failed":
         return f"failed: {document.error or 'it could not be read'}"
     return document.status

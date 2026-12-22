@@ -305,8 +305,8 @@ def test_a_damaged_pdf_is_permanent_and_logs_no_file_text(
     document = new_document(user, b"%PDF-1.4\nSECRETWORDS this is not a pdf at all", "x.pdf")
     run_next(services)
     assert job_of(db, document).attempts == 1
-    assert "could not be read" in (reload(db, document).error or "")
-    assert "PDF could not be read" in caplog.text and "SECRETWORDS" not in caplog.text
+    assert reload(db, document).error == "This file is damaged and can't be opened."
+    assert "SECRETWORDS" not in caplog.text
 
 
 # ---- half-finished work -----------------------------------------------------------------------

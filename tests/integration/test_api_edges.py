@@ -252,12 +252,14 @@ def test_a_file_with_no_text_fails_with_a_plain_message(client: TestClient):
     from pdf_builder import build_pdf
 
     doc = upload(client, "blank.pdf", build_pdf([[]]))
-    assert doc["status"] == "failed" and "No text could be found" in doc["error"]
+    assert doc["status"] == "failed"
+    assert doc["error"] == "This PDF is scanned, so it has no readable text."
 
 
 def test_a_damaged_pdf_fails_with_a_plain_message(client: TestClient):
     doc = upload(client, "broken.pdf", b"%PDF-1.4\nthis is not a pdf at all")
-    assert doc["status"] == "failed" and "could not be read" in doc["error"]
+    assert doc["status"] == "failed"
+    assert doc["error"] == "This file is damaged and can't be opened."
 
 
 def test_two_identical_uploads_at_the_same_time_give_one_document_and_one_job(

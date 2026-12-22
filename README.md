@@ -29,7 +29,13 @@ Limits of this version:
 - Sign-in tokens are signed with `JWT_SECRET` (at least 32 characters; see `.env.example`). Without
   one, the API makes a random secret each time it starts and everyone has to sign in again. With
   Docker, put it in `.env`; the containers read it from there.
-- Word files and scanned PDFs are refused with a message. Tables are read as plain text.
+- PDF, Word, Markdown and text files are read; a file is at most 50 MB and 1,000 pages. A PDF with
+  no text layer (a scan) is refused with a message: there is no text recognition. Headings, page
+  numbers and tables are read with Docling, in a separate process with a time limit, on the CPU.
+  Tables keep their cells. A table that continues on the next page stays two tables, and in a
+  PDF of more than 20 pages an unnumbered heading may get a different level in another batch of
+  20 pages. If Docling cannot read a PDF, the plain reader takes over and the document says
+  "Tables may be incomplete."
 - An answer comes from one search and one call to the model. The first answer from a local model can
   take over a minute, because the model has to be loaded.
 - Answers and document text are shown as plain text on the screen, so a Markdown link or image in
@@ -98,8 +104,7 @@ uv run pytest tests/smoke --compose       # builds and starts everything with Do
 
 ## What is coming
 
-Reading Word files and tables with Docling;
-search that mixes keywords and meaning with reranking, and a published benchmark of it; an agent that
+Search that mixes keywords and meaning with reranking, and a published benchmark of it; an agent that
 brings back web search and Python with plots; streamed answers and a saved chat list; summaries of whole
 documents; a sandbox for the Python tool; a finished screen.
 

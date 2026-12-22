@@ -34,6 +34,7 @@ jobs:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
     runs-on: ubuntu-latest
     needs: checks
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:17
@@ -64,15 +65,15 @@ jobs:
         with:
           version: "0.14.0"
           enable-cache: true
-      # Docling and PyTorch (the worker extra) are not installed: no test needs them yet.
-      - run: uv sync --locked --extra api --extra ui
+      # The worker extra (Docling and PyTorch for the CPU) is here for the tests that read files.
+      - run: uv sync --locked --extra api --extra ui --extra worker
       - name: Keep the models between runs
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/research-assistant/models
           key: models-${{ hashFiles('docker/download_models.py', 'src/research_assistant/config.py') }}
       - name: Download the models (nothing happens when the cache has them)
-        run: uv run python docker/download_models.py
+        run: uv run python docker/download_models.py --docling
       # The Qdrant image has no health check that a service container could use.
       - name: Wait for Qdrant
         run: curl --silent --show-error --fail --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:6333/readyz
@@ -92,6 +93,6 @@ jobs:
           version: "0.14.0"
           enable-cache: true
       - run: uv sync --locked --extra ui
-      # Builds both images, starts everything with Docker Compose (the worker too), uploads a
+      # Builds the three images, starts everything with Docker Compose (the worker too), uploads a
       # two-page PDF, waits until the worker has made it ready and asks a question with the scripted model. On a failure it prints the logs of the services.
       - run: uv run pytest tests/smoke --compose -v

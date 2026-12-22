@@ -1,0 +1,135 @@
+"""A Word file is a zip from a stranger: it is looked at before anything opens it for real, and
+every way a zip can be wrong gives the same answer ("not a Word file"), never an error."""
+
+import io
+import struct
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from research_assistant.documents.detect import detect_type
+from research_assistant.errors import UserFacingError
+from research_assistant.parsing import word_zip
+from research_assistant.parsing.word_zip import BadWordFile, check_word_file, looks_like_word_file
+
+GOOD = Path(__file__).parents[1] / "fixtures" / "documents" / "tables.docx"
+
+
+def make_zip(entries: dict[str, bytes], compression: int = zipfile.ZIP_DEFLATED) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression) as archive:
+        for name, content in entries.items():
+            archive.writestr(name, content)
+    return buffer.getvalue()
+
+
+def write(tmp_path: Path, data: bytes) -> Path:
+    path = tmp_path / "file.docx"
+    path.write_bytes(data)
+    return path
+
+
+def encrypted() -> bytes:
+    data = bytearray(make_zip({"word/document.xml": b"<w/>"}))
+    for signature, offset in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):  # the flags, twice
+        struct.pack_into("<H", data, data.index(signature) + offset, 0x1)  # "encrypted"
+    return bytes(data)
+
+
+def unknown_compression() -> bytes:
+    data = bytearray(make_zip({"word/document.xml": b"<w/>"}, zipfile.ZIP_STORED))
+    for signature, offset in ((b"PK\x03\x04", 8), (b"PK\x01\x02", 10)):  # the method, twice
+        start = data.index(signature)
+        struct.pack_into("<H", data, start + offset, 99)
+    return bytes(data)
+
+
+def bad_name() -> bytes:
+    """An entry whose name is marked as UTF-8 and is not."""
+    data = bytearray(make_zip({"word/document.xml": b"<w/>", "\u00e9\u00e9\u00e9": b"x"}))
+    while (start := data.find("\u00e9\u00e9\u00e9".encode())) != -1:
+        data[start : start + 6] = b"\xff\xfe\xfd\xfc\xfb\xfa"
+    return bytes(data)
+
+
+def many(count: int) -> bytes:
+    entries = {f"f{n}.txt": b"" for n in range(count)}
+    entries["word/document.xml"] = b"<w/>"
+    return make_zip(entries, zipfile.ZIP_STORED)
+
+
+BAD = {
+    "not a zip": b"PK\x03\x04 this is not a zip at all",
+    "cut short": GOOD.read_bytes()[:-30],
+    "no document part": make_zip({"notes.txt": b"hello"}),
+    "encrypted entry": encrypted(),
+    "unknown compression": unknown_compression(),
+    "name that is not UTF-8": bad_name(),
+    "too many entries": many(word_zip.MAX_ENTRIES + 1),
+}
+
+
+def test_a_good_word_file_passes():
+    check_word_file(GOOD)
+    assert looks_like_word_file(GOOD.read_bytes())
+
+
+@pytest.mark.parametrize("data", BAD.values(), ids=BAD.keys())
+def test_every_way_a_zip_can_be_wrong_is_one_plain_answer_when_it_is_read(
+    data: bytes, tmp_path: Path
+):
+    with pytest.raises(BadWordFile):
+        check_word_file(write(tmp_path, data))
+
+
+@pytest.mark.parametrize("data", BAD.values(), ids=BAD.keys())
+def test_an_upload_like_that_never_gives_an_error(data: bytes):
+    """Only the list of names is read at upload: an encrypted entry or an unknown compression is
+    found when the file is read. Whatever the bytes are, the answer is a type or a message."""
+    try:
+        detected = detect_type(data, "report.docx")
+    except UserFacingError:
+        return
+    assert detected in ("docx", "txt")
+
+
+@pytest.mark.parametrize(
+    "name", ["cut short", "no document part", "name that is not UTF-8", "too many entries"]
+)
+def test_an_upload_that_is_not_a_readable_zip_with_a_word_part_is_not_a_word_file(name: str):
+    assert looks_like_word_file(BAD[name]) is False
+    with pytest.raises(UserFacingError, match="not supported"):
+        detect_type(BAD[name], "report.docx")
+
+
+def test_the_number_of_entries_is_read_from_the_end_before_the_zip_is_listed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    path = write(tmp_path, many(word_zip.MAX_ENTRIES + 1))
+
+    def never(*args: object, **kwargs: object) -> None:
+        raise AssertionError("the zip reader was started for a file with too many entries")
+
+    monkeypatch.setattr(word_zip.zipfile, "ZipFile", never)
+    with pytest.raises(BadWordFile):
+        check_word_file(path)
+
+
+def test_the_limit_on_entries_allows_exactly_the_maximum(tmp_path: Path):
+    check_word_file(write(tmp_path, many(word_zip.MAX_ENTRIES - 1)))  # plus the document part
+
+
+def test_the_size_counts_what_really_comes_out_and_not_what_the_entry_says(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(word_zip, "MAX_UNPACKED_BYTES", 10_000)
+    bomb = make_zip({"word/document.xml": b"<w/>", "padding.bin": b"\x00" * 50_000})
+    assert len(bomb) < 1_000  # it is small as a file, and large unpacked
+    with pytest.raises(BadWordFile):
+        check_word_file(write(tmp_path, bomb))
+
+
+def test_the_limits_are_the_agreed_ones():
+    assert word_zip.MAX_ENTRIES == 10_000
+    assert word_zip.MAX_UNPACKED_BYTES == 500 * 1024 * 1024

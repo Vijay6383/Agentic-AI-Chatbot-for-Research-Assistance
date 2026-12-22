@@ -96,10 +96,6 @@ class DocumentService:
         if len(data) > self._settings.max_file_mb * 1024 * 1024:
             raise file_too_big(self._settings.max_file_mb)
         file_type = detect_type(data, filename)
-        if file_type == "docx":
-            raise UserFacingError(
-                "Word files can't be read yet. Save the file as a PDF or as text and upload that."
-            )
         digest = hashlib.sha256(data).hexdigest()
         saved: UUID | None = None
         try:

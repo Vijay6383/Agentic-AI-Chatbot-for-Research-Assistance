@@ -73,8 +73,14 @@ def test_the_integration_job_waits_for_qdrant_and_keeps_the_models_in_the_cache(
     )
 
 
-def test_docling_and_pytorch_are_not_installed_where_no_test_needs_them_yet():
-    assert "--all-extras" not in TEXT and "--extra worker" not in TEXT
+def test_docling_and_pytorch_are_installed_only_where_a_test_reads_files_with_them():
+    """The checks job (lint and unit tests) does not need them: tests that read with Docling are
+    in tests/integration. They need the models too, downloaded with --docling."""
+    assert "--all-extras" not in TEXT
+    with_worker = [name for name, job in WORKFLOW["jobs"].items() if "--extra worker" in str(job)]
+    assert with_worker == ["integration"]
+    runs = [step.get("run", "") for step in WORKFLOW["jobs"]["integration"]["steps"]]
+    assert any("download_models.py --docling" in run for run in runs)
 
 
 def test_the_type_check_covers_the_screen_too():

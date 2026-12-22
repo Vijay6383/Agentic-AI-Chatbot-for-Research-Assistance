@@ -75,6 +75,7 @@ explicit = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+markers = ["real_reading: reads with Docling (slow); other tests get the plain reader instead"]
 pythonpath = ["ui"]  # the screen's own modules, as `streamlit run ui/app.py` sees them
 
 [tool.ruff]

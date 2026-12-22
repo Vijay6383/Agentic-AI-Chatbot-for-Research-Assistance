@@ -12,9 +12,9 @@ from fastapi.testclient import TestClient
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from research_assistant.api import database as database_module
 from research_assistant.db import migrate as migrate_module
 from research_assistant.db import session as session_module
+from research_assistant.db import setup as database_module
 from research_assistant.db.models import Document, User
 
 

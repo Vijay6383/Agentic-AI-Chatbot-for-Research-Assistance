@@ -78,6 +78,7 @@ class DocumentOut(BaseModel):
     status: str
     progress: int
     error: str | None
+    note: str | None  # a word to the person about a document that is ready
     page_count: int | None
     created_at: datetime
 

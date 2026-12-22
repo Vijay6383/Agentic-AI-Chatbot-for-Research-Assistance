@@ -11,13 +11,13 @@ run again from the start.
 
 import logging
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
 from uuid import UUID
 
-import pypdfium2
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from research_assistant.chunking.fixed import chunk_fixed
@@ -34,24 +34,26 @@ from research_assistant.db.models import (
 )
 from research_assistant.db.session import session_scope
 from research_assistant.documents.storage import FileStore
-from research_assistant.errors import UserFacingError, safe_reason
+from research_assistant.errors import PermanentError, safe_reason
 from research_assistant.jobs import queue
 from research_assistant.parsing.model import ParsedDocument
-from research_assistant.parsing.plain_reader import read_plain
+from research_assistant.parsing.reader import read_document
 from research_assistant.search.embedder import Embedder
 from research_assistant.search.index import ChunkIndex, chunk_id
 
 logger = logging.getLogger(__name__)
 
 GENERIC_FAILURE = "Something went wrong while reading this file. You can try again."
-NO_TEXT = "No text could be found in this file. Scanned pages are not supported yet."
-BAD_PDF = "This PDF could not be read. It may be damaged or protected by a password."
+NO_TEXT = "This file has no text."  # what the reader says too; here for a file it let through
 FILE_MISSING = "The stored copy of this file is missing. Upload the file again."
 EMBED_BATCH = 32  # chunks embedded between two looks at progress and at the lease
-
-
-class PermanentError(Exception):
-    """Trying again cannot help. Its text is shown to the person, so it must be safe to show."""
+# The share of the progress bar for each step. Reading takes most of the time (Docling), so it has
+# most of the bar; the bar only goes forward.
+PROGRESS_STARTED = 5
+PROGRESS_READ = 70  # reading is done
+PROGRESS_CHUNKED = 75
+PROGRESS_EMBEDDED = 95  # all vectors are in; ready is 100
+LOOK_AT_DOCUMENT_EVERY = 1.0  # seconds, while a file is read: has it been deleted meanwhile?
 
 
 @dataclass(frozen=True)
@@ -140,9 +142,9 @@ def _document_is_gone_or_deleting(document_id: UUID) -> bool:
     return status is None or status == DocumentStatus.DELETING
 
 
-def _begin(job: Job) -> tuple[UUID, str] | None:
-    """Take the document into "processing". Returns (user, file name), or None when there is
-    nothing to do: the document is ready already, failed since, or gone."""
+def _begin(job: Job) -> tuple[UUID, str, str] | None:
+    """Take the document into "processing". Returns (user, file name, media type), or None when
+    there is nothing to do: the document is ready already, failed since, or gone."""
     with session_scope() as session:
         queue.require_owner(session, job)
         document = session.scalars(
@@ -153,8 +155,8 @@ def _begin(job: Job) -> tuple[UUID, str] | None:
         if document.status not in (DocumentStatus.QUEUED, DocumentStatus.PROCESSING):
             return None
         document.status = DocumentStatus.PROCESSING
-        document.progress = max(document.progress, 5)
-        return document.user_id, document.filename
+        document.progress = max(document.progress, PROGRESS_STARTED)
+        return document.user_id, document.filename, document.media_type
 
 
 def _set_progress(job: Job, percent: int) -> bool:
@@ -165,19 +167,47 @@ def _set_progress(job: Job, percent: int) -> bool:
         changed = session.execute(
             update(Document)
             .where(Document.id == job.document_id, Document.status == DocumentStatus.PROCESSING)
-            .values(progress=percent)
+            .values(progress=func.greatest(Document.progress, percent))  # never backwards
         ).rowcount  # type: ignore[attr-defined]
     return bool(changed)
 
 
-def _read(path: Any, title: str) -> ParsedDocument:
-    try:
-        return read_plain(path, title=title)
-    except UserFacingError as error:
-        raise PermanentError(error.message) from None
-    except pypdfium2.PdfiumError as error:
-        logger.warning("A PDF could not be read (%s)", type(error).__name__)
-        raise PermanentError(BAD_PDF) from None
+class _DocumentGone(Exception):
+    """The document was deleted while its file was read: the reading ends, and so does the run."""
+
+
+def _read(
+    job: Job, run: Run, path: Path, filename: str, media_type: str
+) -> tuple[ParsedDocument, str | None]:
+    """Read the file in a child process (see ``parsing/reader.py``), with the progress of the
+    reading on the bar, the lease extended with each step, and a look many times a second at
+    whether the run must end (a stop, a lost job) and every second at whether the document was
+    deleted: then the child is ended at once."""
+    last_look = time.monotonic()
+
+    def show(percent: int) -> None:
+        bar = PROGRESS_STARTED + (PROGRESS_READ - PROGRESS_STARTED) * percent // 100
+        with session_scope() as session:
+            queue.heartbeat(session, job)  # a long file must not lose its job
+        if not _set_progress(job, bar):
+            raise _DocumentGone
+
+    def watch() -> None:
+        nonlocal last_look
+        run.check()
+        if time.monotonic() - last_look >= LOOK_AT_DOCUMENT_EVERY:
+            last_look = time.monotonic()
+            if _document_is_gone_or_deleting(job.document_id):
+                raise _DocumentGone
+
+    return read_document(
+        path,
+        filename,
+        media_type,
+        max_pages=run.services.settings.max_pages,
+        on_progress=show,
+        watch=watch,
+    )
 
 
 def _replace_chunks(job: Job, user_id: UUID, chunker: str, chunks: list[ChunkData]) -> None:
@@ -208,7 +238,7 @@ def _replace_chunks(job: Job, user_id: UUID, chunker: str, chunks: list[ChunkDat
         )
 
 
-def _mark_ready(job: Job, services: Services, parsed: ParsedDocument) -> None:
+def _mark_ready(job: Job, services: Services, parsed: ParsedDocument, note: str | None) -> None:
     """The last step: ready, but only while this run still owns the job and the document is
     still "processing". Otherwise (it was deleted meanwhile) remove what this run wrote."""
     with session_scope() as session:
@@ -220,6 +250,7 @@ def _mark_ready(job: Job, services: Services, parsed: ParsedDocument) -> None:
                 status=DocumentStatus.READY,
                 progress=100,
                 error=None,
+                note=note,
                 parsed=parsed.to_json(),
                 page_count=parsed.page_count,
                 reader=parsed.reader,
@@ -264,13 +295,17 @@ def _process(job: Job, run: Run) -> None:
         if _document_is_gone_or_deleting(job.document_id):
             forget_or_queue_removal(services, job.document_id)  # what an earlier run left
         return
-    user_id, filename = begun
+    user_id, filename, media_type = begun
     path = services.store.path(job.document_id)
     if not path.is_file():
         raise PermanentError(FILE_MISSING)
     run.check()
-    parsed = _read(path, filename)
-    if not _set_progress(job, 15):
+    try:
+        parsed, note = _read(job, run, path, filename, media_type)
+    except _DocumentGone:
+        _document_went_away(job, services)
+        return
+    if not _set_progress(job, PROGRESS_READ):
         _document_went_away(job, services)
         return
     chunks = chunk_fixed(parsed, services.embedder.count_tokens)
@@ -278,7 +313,7 @@ def _process(job: Job, run: Run) -> None:
         raise PermanentError(NO_TEXT)
     run.check()
     _replace_chunks(job, user_id, services.settings.chunker, chunks)
-    if not _set_progress(job, 25):
+    if not _set_progress(job, PROGRESS_CHUNKED):
         _document_went_away(job, services)
         return
     for start in range(0, len(chunks), EMBED_BATCH):
@@ -290,11 +325,13 @@ def _process(job: Job, run: Run) -> None:
             chunks=chunks[start : start + EMBED_BATCH],
         )
         done = min(start + EMBED_BATCH, len(chunks))
-        if not _set_progress(job, 25 + 70 * done // len(chunks)):
+        if not _set_progress(
+            job, PROGRESS_CHUNKED + (PROGRESS_EMBEDDED - PROGRESS_CHUNKED) * done // len(chunks)
+        ):
             _document_went_away(job, services)
             return
     run.check()
-    _mark_ready(job, services, parsed)
+    _mark_ready(job, services, parsed, note)
 
 
 def _process_failed(session: Session, job: Job, message: str) -> bool:

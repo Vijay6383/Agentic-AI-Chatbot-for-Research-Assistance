@@ -197,7 +197,7 @@ def instructions(text: str) -> list[str]:
     ]
 
 
-@pytest.mark.parametrize("name", ["api", "ui"])
+@pytest.mark.parametrize("name", ["api", "ui", "worker"])
 def test_each_image_has_several_stages_a_pinned_base_and_a_user_that_is_not_root(name: str):
     lines = instructions(dockerfile(name))
     assert sum(line.startswith("FROM ") for line in lines) >= 3
@@ -209,20 +209,20 @@ def test_each_image_has_several_stages_a_pinned_base_and_a_user_that_is_not_root
     assert lines[-1].startswith("CMD [")
 
 
-@pytest.mark.parametrize(("name", "extra", "other"), [("api", "api", "ui"), ("ui", "ui", "api")])
-def test_each_image_installs_the_locked_packages_of_its_own_extra_only(
-    name: str, extra: str, other: str
-):
+EXTRAS = ("api", "ui", "worker")
+
+
+@pytest.mark.parametrize("name", EXTRAS)
+def test_each_image_installs_the_locked_packages_of_its_own_extra_only(name: str):
     syncs = [line for line in instructions(dockerfile(name)) if "uv sync" in line]
     assert syncs
     for line in syncs:
-        assert "--locked" in line and "--no-dev" in line
-        assert f"--extra {extra}" in line
-        assert f"--extra {other}" not in line and "--all-extras" not in line
-        assert "--extra worker" not in line
+        assert "--locked" in line and "--no-dev" in line and "--all-extras" not in line
+        assert f"--extra {name}" in line
+        assert not [e for e in EXTRAS if e != name and f"--extra {e}" in line]
 
 
-@pytest.mark.parametrize("name", ["api", "ui"])
+@pytest.mark.parametrize("name", ["api", "ui", "worker"])
 def test_packages_are_installed_in_a_layer_before_the_source_code_is_copied(name: str):
     lines = instructions(dockerfile(name))
     first_sync = next(i for i, line in enumerate(lines) if "uv sync" in line)
@@ -328,7 +328,7 @@ def test_the_api_runs_from_a_folder_that_only_root_can_write_to():
     assert not any("chown" in line and "/app" in line for line in lines)
 
 
-@pytest.mark.parametrize("name", ["api", "ui"])
+@pytest.mark.parametrize("name", ["api", "ui", "worker"])
 def test_the_working_folder_is_made_by_root_before_the_user_is_switched(name: str):
     """BuildKit makes a missing WORKDIR with the owner that USER names at that point."""
     lines = instructions(dockerfile(name))
@@ -339,12 +339,14 @@ def test_the_working_folder_is_made_by_root_before_the_user_is_switched(name: st
     assert workdir < user
 
 
-def test_the_worker_runs_from_the_image_of_the_api_and_comes_back_after_a_crash(
+def test_the_worker_has_an_image_of_its_own_and_comes_back_after_a_crash(
     services: dict[str, dict[str, Any]],
 ):
     worker, api = services["worker"], services["api"]
     assert worker["command"] == ["python", "-m", "research_assistant.jobs.worker"]
-    assert worker["image"] == api["image"] and "build" not in worker  # one image, one builder
+    # One image name for each service that builds (a tag is never built twice at once).
+    assert worker["build"] == {"context": ".", "dockerfile": "docker/worker.Dockerfile"}
+    assert worker["image"] == "research-assistant-worker:local" != api["image"]
     assert worker["restart"] == "unless-stopped"
     assert "ports" not in worker and "expose" not in worker
     assert worker["depends_on"] == api["depends_on"]  # waits for the databases and the migration
@@ -354,3 +356,38 @@ def test_the_worker_runs_from_the_image_of_the_api_and_comes_back_after_a_crash(
     assert worker["env_file"] == api["env_file"]
     # SIGTERM gives the job back at once; the time Docker allows is not shorter than that needs.
     assert int(str(worker["stop_grace_period"]).removesuffix("s")) >= 10
+    builders = [name for name, service in services.items() if "build" in service]
+    assert sorted(builders) == ["api", "ui", "worker"]
+    images = [services[name]["image"] for name in builders]
+    assert len(set(images)) == 3
+
+
+def test_the_worker_image_has_docling_and_its_models_inside_and_no_fastapi():
+    lines = instructions(dockerfile("worker"))
+    text = "\n".join(lines)
+    assert "python docker/download_models.py --docling" in text
+    env = env_of(lines)
+    assert env["MODELS_DIR"] == "/models" and env["HF_HUB_OFFLINE"] == "1"
+    assert "COPY --from=models /models /models" in lines
+    assert lines[-1] == 'CMD ["python", "-m", "research_assistant.jobs.worker"]'
+    assert "--extra api" not in text and "fastapi" not in text.lower()
+
+
+def test_the_worker_writes_to_the_files_volume_as_the_same_user_as_the_api():
+    def user_and_folder(name: str) -> tuple[str, str]:
+        lines = instructions(dockerfile(name))
+        add_user = next(line for line in lines if "useradd" in line)
+        return re.search(r"--uid (\d+)", add_user).group(1), env_of(lines)["FILES_DIR"]  # type: ignore[union-attr]
+
+    assert user_and_folder("worker") == user_and_folder("api") == ("10001", "/data/files")
+    lines = instructions(dockerfile("worker"))
+    assert any(re.match(r"RUN .*chown .*app.* /data/files", line) for line in lines)
+    last_stage = [i for i, line in enumerate(lines) if line.startswith("FROM ")][-1]
+    assert not any("chown" in line and "/app" in line for line in lines[last_stage:])
+
+
+def test_the_download_script_takes_docling_only_when_asked():
+    text = (ROOT / "docker" / "download_models.py").read_text(encoding="utf-8")
+    assert '"--docling" in arguments' in text
+    api_text = "\n".join(instructions(dockerfile("api")))
+    assert "download_models.py" in api_text and "--docling" not in api_text

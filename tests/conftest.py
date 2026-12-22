@@ -163,6 +163,24 @@ def _clean_environment(
 
 
 @pytest.fixture(autouse=True)
+def _no_docling_unless_asked_for(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reading a PDF with Docling takes half a minute, and most tests are about something else (a
+    job, a deletion, a search). So in a test without the mark ``real_reading`` the Docling step
+    fails at once and the plain reader takes over. Everything else of the reader is real: the
+    checks of the PDF and the reading itself still run in child processes."""
+    if request.node.get_closest_marker("real_reading") is not None:
+        return
+    from research_assistant.parsing import reader
+
+    def docling_is_not_used(*args: object, **kwargs: object) -> object:
+        raise reader.ChildFailed("failed")
+
+    monkeypatch.setattr(reader, "_docling", docling_is_not_used)
+
+
+@pytest.fixture(autouse=True)
 def _cheap_password_hashing(monkeypatch: pytest.MonkeyPatch) -> None:
     """Hash passwords with the cheapest Argon2 settings, in every test.
 

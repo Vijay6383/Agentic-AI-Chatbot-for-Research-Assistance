@@ -11,7 +11,7 @@ import pytest
 from api_client import ApiClient
 from smoke_support import wait_until
 
-READY_TIMEOUT_SECONDS = 300  # a cold worker loads the embedding model first
+READY_TIMEOUT_SECONDS = 600  # a cold worker loads the embedding and Docling's models first
 
 
 def test_the_app_starts_and_every_service_that_matters_is_ready(api_address: str):

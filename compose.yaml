@@ -102,15 +102,20 @@ services:
       retries: 30
       start_period: 30s
 
-  # Processes uploaded files (reading, embedding, indexing) and removes deleted ones. Same image as
-  # the API with another command, so it does not publish a port and builds nothing itself. It
-  # writes to the same files volume, as the same user. Task 9 gives it an image of its own.
+  # Processes uploaded files (reading with Docling, embedding, indexing) and removes deleted ones.
+  # It has an image of its own (Docling and PyTorch, which the API does not need), with the models
+  # inside. It publishes no port, and writes to the same files volume, as the same user.
   worker:
     <<: *api
+    image: research-assistant-worker:local
+    build:
+      context: .
+      dockerfile: docker/worker.Dockerfile
     command: ["python", "-m", "research_assistant.jobs.worker"]
     volumes:
       - files:/data/files
-    # It gives its job back on SIGTERM at once, so the default 10 s are enough.
+    # It gives its job back on SIGTERM at once, and a reading that is under way is ended with it,
+    # so the default 10 s are enough.
     stop_grace_period: 10s
     restart: unless-stopped
     depends_on:

@@ -202,7 +202,7 @@ def test_text_file_gives_one_block_per_paragraph_without_pages(tmp_path: Path) -
     path = tmp_path / "a.md"
     path.write_text("# Title\nline two\n\n\n  second para  \n\t\nthird\n", encoding="utf-8")
     parsed = read_plain(path, "T")
-    assert [b.text for b in parsed.blocks] == ["# Title\nline two", "second para", "third"]
+    assert [b.text for b in parsed.blocks] == ["# Title\nline two", "  second para", "third"]
     assert {b.page for b in parsed.blocks} == {None}
     assert parsed.page_count is None
     assert parsed.title == "T"
@@ -430,3 +430,40 @@ def test_a_text_file_that_mentions_the_pdf_header_is_read_as_text(tmp_path: Path
         "A PDF file starts with %PDF- and a version.",
         "Second paragraph.",
     ]
+
+
+def read_text(tmp_path: Path, text: str) -> ParsedDocument:
+    path = tmp_path / "notes.txt"
+    path.write_text(text, encoding="utf-8", newline="\n")
+    return read_plain(path, "t")
+
+
+def test_an_indented_paragraph_keeps_the_indent_of_its_first_line(tmp_path: Path):
+    parsed = read_text(tmp_path, "Intro\n\n    total = 1\n      more = 2\n\nAfter   \n")
+    assert [b.text for b in parsed.blocks] == [
+        "Intro",
+        "    total = 1\n      more = 2",
+        "After",
+    ]
+
+
+def test_a_fenced_block_stays_whole_with_its_blank_lines_and_is_code(tmp_path: Path):
+    text = "Before\n\n```python\ndef f():\n\n    return 1\n```\n\nAfter\n"
+    parsed = read_text(tmp_path, text)
+    assert [(b.kind, b.text) for b in parsed.blocks] == [
+        ("paragraph", "Before"),
+        ("code", "def f():\n\n    return 1"),
+        ("paragraph", "After"),
+    ]
+
+
+def test_a_tilde_fence_works_too_and_a_fence_that_is_never_closed_runs_to_the_end(tmp_path: Path):
+    parsed = read_text(tmp_path, "~~~\none\n\ntwo\n~~~\n\n```\nopen\n\nstill code\n")
+    assert [(b.kind, b.text) for b in parsed.blocks] == [
+        ("code", "one\n\ntwo"),
+        ("code", "open\n\nstill code"),
+    ]
+
+
+def test_a_text_with_blank_lines_only_has_no_blocks(tmp_path: Path):
+    assert read_text(tmp_path, " \n\n\t\n").blocks == []

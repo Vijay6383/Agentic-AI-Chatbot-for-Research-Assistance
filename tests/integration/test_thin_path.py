@@ -6,6 +6,7 @@ from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
+from reading_support import FIXTURES
 from service_support import drain_jobs
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -210,16 +211,33 @@ def test_a_text_file_that_mentions_the_pdf_header_is_stored_as_text(client: Test
     assert doc["page_count"] is None
 
 
-def test_word_files_are_refused_for_now(client: TestClient):
+@pytest.mark.real_reading
+def test_a_word_file_is_accepted_and_read_with_docling(client: TestClient):
+    doc = upload(client, "report.docx", (FIXTURES / "tables.docx").read_bytes())
+    assert doc["status"] == "ready" and doc["progress"] == 100 and doc["error"] is None
+    assert doc["page_count"] is None and doc["note"] is None
+    assert doc["media_type"].endswith("wordprocessingml.document")
+
+
+def test_a_word_file_that_cannot_be_read_fails_with_a_plain_message(client: TestClient):
     import io
     import zipfile
 
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
-        archive.writestr("word/document.xml", "<w/>")
-    response = client.post("/documents", files={"file": ("a.docx", buffer.getvalue())})
-    assert response.status_code == 400
-    assert "Word files can't be read yet" in response.json()["message"]
+        archive.writestr(
+            "word/document.xml", "<w/>"
+        )  # a zip with the right name, and nothing in it
+    doc = upload(client, "a.docx", buffer.getvalue())
+    assert doc["status"] == "failed"
+    assert doc["error"] == "This file is damaged and can't be opened."
+
+
+def test_a_pdf_that_docling_could_not_read_is_ready_with_a_note(
+    client: TestClient, two_page_pdf_bytes: bytes
+):
+    doc = upload(client, "paper.pdf", two_page_pdf_bytes)  # here the plain reader takes over
+    assert doc["status"] == "ready" and doc["note"] == "Tables may be incomplete."
 
 
 def test_a_zip_that_is_not_a_word_file_is_refused(client: TestClient):

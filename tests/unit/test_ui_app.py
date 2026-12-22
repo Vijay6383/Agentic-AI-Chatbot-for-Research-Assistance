@@ -85,6 +85,15 @@ def test_documents_are_listed_with_their_pages_and_state(api: StubApi):
     assert not app.info  # there are documents, so no invitation
 
 
+def test_a_note_about_a_document_that_is_ready_is_shown_with_it(api: StubApi):
+    api.documents += [
+        {**DOCUMENT, "note": "Tables may be incomplete."},
+        {**DOCUMENT, "id": "2", "filename": "plain.txt", "page_count": None, "note": None},
+    ]
+    listed = [t for t in texts(open_screen()) if not t.startswith("Signed in as")]
+    assert listed == ["paper.pdf\n2 pages, ready. Tables may be incomplete.", "plain.txt\nready"]
+
+
 def test_a_one_page_file_says_page_and_a_failure_without_a_reason_says_nothing_odd(api: StubApi):
     api.documents += [
         {**DOCUMENT, "id": "1", "filename": "one.pdf", "page_count": 1},

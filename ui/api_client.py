@@ -43,6 +43,7 @@ class Document:
     error: str | None
     size_bytes: int
     progress: int = 0
+    note: str | None = None  # about a document that is ready
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,7 @@ def _document(data: dict[str, Any]) -> Document:
         error=data.get("error"),
         size_bytes=int(data["size_bytes"]),
         progress=int(data.get("progress") or 0),
+        note=data.get("note"),
     )
 
 

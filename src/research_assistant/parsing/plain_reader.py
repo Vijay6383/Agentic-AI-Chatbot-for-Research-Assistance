@@ -1,6 +1,5 @@
 """The simple reader: PDF text from PDFium, or UTF-8 text split into paragraphs."""
 
-import re
 import threading
 from pathlib import Path
 
@@ -17,7 +16,7 @@ from research_assistant.parsing.model import (
 
 # PDFium is not thread-safe, and the API calls the readers from several threads.
 _PDFIUM_LOCK = threading.Lock()
-_BLANK_LINE = re.compile(r"\n\s*\n")
+_FENCES = ("```", "~~~")
 
 
 def read_plain(path: Path, title: str) -> ParsedDocument:
@@ -59,6 +58,50 @@ def _read_text(path: Path, title: str) -> ParsedDocument:
             "This file is not a PDF and is not UTF-8 text. "
             "Save it as UTF-8 text, or upload it as a PDF, and try again."
         ) from None
-    paragraphs = (part.strip() for part in _BLANK_LINE.split(clean_text(text)))
-    blocks = [Block(kind="paragraph", text=p, page=None) for p in paragraphs if p]
+    blocks = _text_blocks(clean_text(text))
     return ParsedDocument(title=title, blocks=blocks, page_count=None, reader="plain")
+
+
+def _fence(line: str) -> str | None:
+    """The fence (three backticks or tildes) that this line opens or closes a code block with."""
+    stripped = line.strip()
+    for fence in _FENCES:
+        if stripped.startswith(fence):
+            return fence
+    return None
+
+
+def _text_blocks(text: str) -> list[Block]:
+    """Paragraphs are separated by blank lines. A paragraph keeps the indent of its first line, so
+    code that is indented reads as it was written. A fenced block (three backticks or tildes)
+    stays whole, blank lines in it too, and is a code block without its fences."""
+    blocks: list[Block] = []
+    lines: list[str] = []
+    code: list[str] | None = None  # the lines of the fenced block being read
+    fence = ""
+
+    def end_paragraph() -> None:
+        paragraph = "\n".join(lines).rstrip()
+        if paragraph.strip():
+            blocks.append(Block(kind="paragraph", text=paragraph, page=None))
+        lines.clear()
+
+    for line in text.split("\n"):
+        if code is not None:
+            if line.strip().startswith(fence):
+                if "".join(code).strip():
+                    blocks.append(Block(kind="code", text="\n".join(code).strip("\n"), page=None))
+                code = None
+            else:
+                code.append(line.rstrip())
+        elif (opened := _fence(line)) is not None:
+            end_paragraph()
+            code, fence = [], opened
+        elif line.strip():
+            lines.append(line.rstrip())
+        else:
+            end_paragraph()
+    if code is not None and "".join(code).strip():  # a fence that is never closed
+        blocks.append(Block(kind="code", text="\n".join(code).strip("\n"), page=None))
+    end_paragraph()
+    return blocks

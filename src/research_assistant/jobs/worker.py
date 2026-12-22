@@ -24,22 +24,21 @@ from types import FrameType
 from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 from sqlalchemy.exc import OperationalError
 
-from research_assistant.api.database import (
+from research_assistant.config import Settings, get_settings, settings_or_exit
+from research_assistant.db.models import Job
+from research_assistant.db.session import get_engine, session_scope
+from research_assistant.db.setup import (
     DatabaseSetup,
     connection_failure_reason,
     is_connection_failure,
 )
-from research_assistant.config import Settings, get_settings, settings_or_exit
-from research_assistant.db.models import Job
-from research_assistant.db.session import get_engine, session_scope
 from research_assistant.documents.storage import FileStore
-from research_assistant.errors import safe_reason
+from research_assistant.errors import PermanentError, safe_reason
 from research_assistant.jobs import queue
 from research_assistant.jobs.handlers import (
     GENERIC_FAILURE,
     HANDLERS,
     JobHandler,
-    PermanentError,
     Run,
     Services,
 )

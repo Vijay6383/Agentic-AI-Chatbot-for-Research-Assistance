@@ -1,0 +1,115 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [6 0 R 8 0 R] /Count 2 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique /Encoding /WinAnsiEncoding >>
+endobj
+6 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents 7 0 R >>
+endobj
+7 0 obj
+<< /Length 1346 >>
+stream
+BT /F2 20 Tf 72 730 Td (Quarterly Report) Tj ET
+BT /F1 11 Tf 72 695 Td (This report sums up sales and staffing for the year. All figures are invented.) Tj ET
+BT /F2 14 Tf 72 640 Td (Sales by region) Tj ET
+BT /F3 10 Tf 72 612 Td (Table 1: Sales by region) Tj ET
+BT /F2 11 Tf 80 580 Td (Region) Tj ET
+BT /F2 11 Tf 180 580 Td (Q1) Tj ET
+BT /F2 11 Tf 280 580 Td (Q2) Tj ET
+BT /F2 11 Tf 380 580 Td (Total) Tj ET
+BT /F1 11 Tf 80 556 Td (North) Tj ET
+BT /F1 11 Tf 180 556 Td (120) Tj ET
+BT /F1 11 Tf 280 556 Td (135) Tj ET
+BT /F1 11 Tf 380 556 Td (255) Tj ET
+BT /F1 11 Tf 80 532 Td (South) Tj ET
+BT /F1 11 Tf 180 532 Td (98) Tj ET
+BT /F1 11 Tf 280 532 Td (110) Tj ET
+BT /F1 11 Tf 380 532 Td (208) Tj ET
+BT /F1 11 Tf 80 508 Td (East) Tj ET
+BT /F1 11 Tf 180 508 Td (143) Tj ET
+BT /F1 11 Tf 280 508 Td (150) Tj ET
+BT /F1 11 Tf 380 508 Td (293) Tj ET
+BT /F1 11 Tf 80 484 Td (West) Tj ET
+BT /F1 11 Tf 180 484 Td (87) Tj ET
+BT /F1 11 Tf 280 484 Td (92) Tj ET
+BT /F1 11 Tf 380 484 Td (179) Tj ET
+0.7 w 72 596 m 472 596 l S
+0.7 w 72 572 m 472 572 l S
+0.7 w 72 548 m 472 548 l S
+0.7 w 72 524 m 472 524 l S
+0.7 w 72 500 m 472 500 l S
+0.7 w 72 476 m 472 476 l S
+0.7 w 72 596 m 72 476 l S
+0.7 w 172 596 m 172 476 l S
+0.7 w 272 596 m 272 476 l S
+0.7 w 372 596 m 372 476 l S
+0.7 w 472 596 m 472 476 l S
+BT /F1 11 Tf 72 446 Td (Totals are in thousands of units.) Tj ET
+endstream
+endobj
+8 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents 9 0 R >>
+endobj
+9 0 obj
+<< /Length 1202 >>
+stream
+BT /F2 14 Tf 72 730 Td (Staff) Tj ET
+BT /F2 10 Tf 72 700 Td (Name) Tj ET
+BT /F2 10 Tf 192 700 Td (Role) Tj ET
+BT /F2 10 Tf 312 700 Td (Team) Tj ET
+BT /F2 10 Tf 432 700 Td (Years) Tj ET
+BT /F1 10 Tf 72 684 Td (Alice Moreau) Tj ET
+BT /F1 10 Tf 192 684 Td (Analyst) Tj ET
+BT /F1 10 Tf 312 684 Td (Finance) Tj ET
+BT /F1 10 Tf 432 684 Td (4) Tj ET
+BT /F1 10 Tf 72 668 Td (Ben Okafor) Tj ET
+BT /F1 10 Tf 192 668 Td (Engineer) Tj ET
+BT /F1 10 Tf 312 668 Td (Platform) Tj ET
+BT /F1 10 Tf 432 668 Td (7) Tj ET
+BT /F1 10 Tf 72 652 Td (Chandra Rao) Tj ET
+BT /F1 10 Tf 192 652 Td (Designer) Tj ET
+BT /F1 10 Tf 312 652 Td (Product) Tj ET
+BT /F1 10 Tf 432 652 Td (3) Tj ET
+BT /F1 10 Tf 72 636 Td (Dmitri Volkov) Tj ET
+BT /F1 10 Tf 192 636 Td (Manager) Tj ET
+BT /F1 10 Tf 312 636 Td (Operations) Tj ET
+BT /F1 10 Tf 432 636 Td (11) Tj ET
+BT /F1 10 Tf 72 620 Td (Elena Petrova) Tj ET
+BT /F1 10 Tf 192 620 Td (Analyst) Tj ET
+BT /F1 10 Tf 312 620 Td (Finance) Tj ET
+BT /F1 10 Tf 432 620 Td (2) Tj ET
+BT /F1 10 Tf 72 604 Td (Farid Haddad) Tj ET
+BT /F1 10 Tf 192 604 Td (Engineer) Tj ET
+BT /F1 10 Tf 312 604 Td (Platform) Tj ET
+BT /F1 10 Tf 432 604 Td (5) Tj ET
+BT /F1 11 Tf 72 580 Td (That is the end of the report.) Tj ET
+endstream
+endobj
+xref
+0 10
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000121 00000 n 
+0000000218 00000 n 
+0000000320 00000 n 
+0000000425 00000 n 
+0000000571 00000 n 
+0000001969 00000 n 
+0000002115 00000 n 
+trailer
+<< /Size 10 /Root 1 0 R /ID [<a960ea9701ba2a7b0b0674bb8c67d1d8> <a960ea9701ba2a7b0b0674bb8c67d1d8>] >>
+startxref
+3369
+%%EOF

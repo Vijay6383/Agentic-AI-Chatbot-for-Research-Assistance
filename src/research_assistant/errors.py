@@ -15,6 +15,11 @@ class UserFacingError(Exception):
         self.headers = headers
 
 
+class PermanentError(Exception):
+    """Reading or processing a file failed, and trying again cannot help. Its text is shown to the
+    person, so it must be safe to show: plain words that say what to do next."""
+
+
 def unauthorized(message: str) -> UserFacingError:
     """A 401, which has to say what kind of sign-in is wanted."""
     return UserFacingError(message, status=401, headers={"WWW-Authenticate": "Bearer"})
