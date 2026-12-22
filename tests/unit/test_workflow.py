@@ -96,16 +96,16 @@ def test_docling_and_pytorch_are_installed_only_where_a_test_reads_files_with_th
     assert any("download_models.py --docling" in run for run in runs)
 
 
-def test_the_type_check_covers_the_screen_too():
-    assert "uv run mypy src ui" in TEXT
+def test_the_type_check_covers_the_screen_and_the_benchmark_too():
+    assert "uv run mypy src ui benchmarks" in TEXT
 
 
 def test_the_types_are_checked_for_linux_and_for_windows():
     """mypy checks for the platform it runs on: the job runs on Linux, so Windows is named."""
     runs = [step.get("run", "") for step in WORKFLOW["jobs"]["checks"]["steps"]]
     assert WORKFLOW["jobs"]["checks"]["runs-on"] == "ubuntu-latest"
-    assert "uv run mypy src ui" in runs
-    assert "uv run mypy --platform win32 src ui" in runs
+    assert "uv run mypy src ui benchmarks" in runs
+    assert "uv run mypy --platform win32 src ui benchmarks" in runs
 
 
 def test_every_folder_of_tests_is_run_by_some_job():

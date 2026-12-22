@@ -2208,6 +2208,7 @@ api = [
 ]
 bench = [
     { name = "numpy" },
+    { name = "pyarrow" },
 ]
 ui = [
     { name = "httpx" },
@@ -2253,6 +2254,7 @@ requires-dist = [
     { name = "langgraph", marker = "extra == 'api'", specifier = ">=0.2" },
     { name = "numpy", marker = "extra == 'bench'", specifier = ">=2.0" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },
+    { name = "pyarrow", marker = "extra == 'bench'", specifier = ">=17" },
     { name = "pydantic-settings", specifier = ">=2.6" },
     { name = "pyjwt", marker = "extra == 'api'", specifier = ">=2.9" },
     { name = "pypdfium2", specifier = ">=5.15.2" },

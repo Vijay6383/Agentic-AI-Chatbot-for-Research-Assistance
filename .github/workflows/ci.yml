@@ -27,8 +27,8 @@ jobs:
       - run: uv sync --locked --extra api --extra ui
       - run: uv run ruff check .
       - run: uv run ruff format --check .
-      - run: uv run mypy src ui
-      - run: uv run mypy --platform win32 src ui
+      - run: uv run mypy src ui benchmarks
+      - run: uv run mypy --platform win32 src ui benchmarks
       - run: uv run pytest tests/unit -v
 
   integration:

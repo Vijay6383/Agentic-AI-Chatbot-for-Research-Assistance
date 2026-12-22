@@ -43,6 +43,7 @@ ui = [
 ]
 bench = [
     "numpy>=2.0",
+    "pyarrow>=17",
 ]
 
 [project.scripts]
@@ -79,7 +80,7 @@ explicit = true
 testpaths = ["tests"]
 addopts = "-ra"
 markers = ["real_reading: reads with Docling (slow); other tests get the plain reader instead"]
-pythonpath = ["ui"]  # the screen's own modules, as `streamlit run ui/app.py` sees them
+pythonpath = ["ui", "."]  # the screen's modules as `streamlit run ui/app.py` sees them; benchmarks
 
 [tool.ruff]
 line-length = 100
@@ -100,6 +101,6 @@ plugins = ["pydantic.mypy"]
 # Docling is in the "worker" extra only: the job that checks the types has no Docling, and where it
 # is installed its imports are not followed, so mypy says the same with and without it.
 [[tool.mypy.overrides]]
-module = ["pypdfium2", "pypdfium2.*", "docling.*", "docling_core.*"]
+module = ["pypdfium2", "pypdfium2.*", "docling.*", "docling_core.*", "pyarrow"]
 ignore_missing_imports = true
 follow_imports = "skip"
