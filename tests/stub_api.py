@@ -38,6 +38,7 @@ class StubApi:
         self.pages: tuple[int | None, int | None] = (2, 2)
         self.passage = "We used a dropout rate of 0.1 during training."
         self.label: str | None = None  # set for a passage of a table
+        self.section: str | None = None
         self.delay = 0.0  # seconds before every answer
         self.accounts: dict[str, str] = {}  # email -> password
         self.documents_of: dict[str, list[dict[str, Any]]] = {}  # email -> documents; else all
@@ -209,7 +210,7 @@ class StubApi:
                     "filename": self.documents[0]["filename"],
                     "page_start": self.pages[0],
                     "page_end": self.pages[1],
-                    "section": None,
+                    "section": self.section,
                     "label": self.label,
                     "excerpt": self.passage,
                 }

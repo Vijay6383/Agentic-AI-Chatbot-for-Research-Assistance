@@ -70,19 +70,23 @@ class SearchService:
         """
         if mode != "meaning":
             raise NotImplementedError(f"Search mode {mode!r} is not available yet")
-        started = time.perf_counter()
-        # Ask for more than needed: vectors that Postgres does not confirm are dropped below,
-        # and must not take the place of real results.
-        ids = self._index.meaning(user_id, query, limit * OVERFETCH, document_ids)
-        searched = time.perf_counter()
-        hits = self._load(user_id, ids)[:limit]
-        loaded = time.perf_counter()
+        searching = loading = 0.0
+        # Rows can be missing for IDs the index gave: ``reindex`` removes the old ones right
+        # after it has moved the search. So then the index is asked once more.
+        for _ in range(2):
+            started = time.perf_counter()
+            # Ask for more than needed: vectors that Postgres does not confirm are dropped
+            # below, and must not take the place of real results.
+            ids = self._index.meaning(user_id, query, limit * OVERFETCH, document_ids)
+            searched = time.perf_counter()
+            hits = self._load(user_id, ids)
+            searching += searched - started
+            loading += time.perf_counter() - searched
+            if len(hits) == len(ids):
+                break
         return SearchResult(
-            hits=hits,
-            timings_ms={
-                "meaning": round((searched - started) * 1000),
-                "load": round((loaded - searched) * 1000),
-            },
+            hits=hits[:limit],
+            timings_ms={"meaning": round(searching * 1000), "load": round(loading * 1000)},
         )
 
     def expand_table(self, user_id: UUID, hit: SearchHit, max_tokens: int = 1500) -> SearchHit:

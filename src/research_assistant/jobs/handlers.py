@@ -143,8 +143,13 @@ def forget_or_queue_removal(services: Services, document_id: UUID) -> None:
 
 def split_document(chunker: str, parsed: ParsedDocument, count: CountTokens) -> list[ChunkData]:
     """The chunks of a document, made by the chunker of that name."""
-    splitter = chunk_fixed if chunker == "fixed-v1" else chunk_structural
-    return splitter(parsed, count)
+    splitters = {"fixed-v1": chunk_fixed, "structural-v1": chunk_structural}
+    if chunker not in splitters:  # the collection was made by another version of the app
+        raise PermanentError(
+            f"This version of the app can't split files the way the search index was made "
+            f"({chunker}). Run `research-assistant reindex`, then try again."
+        )
+    return splitters[chunker](parsed, count)
 
 
 def chunk_rows(
@@ -355,13 +360,19 @@ def _process(job: Job, run: Run) -> None:
         return
     # ``reindex`` does not move the search from here until the document is ready: what is
     # written to the searched collection is there when it is looked for.
-    with advisory_lock(SPLITTING_LOCK, shared=True):
+    with advisory_lock(SPLITTING_LOCK, shared=True) as require_lock:
         run.check()  # the wait for the lock may have been long
-        _index_document(job, run, user_id, filename, parsed, note)
+        _index_document(job, run, user_id, filename, parsed, note, require_lock)
 
 
 def _index_document(
-    job: Job, run: Run, user_id: UUID, filename: str, parsed: ParsedDocument, note: str | None
+    job: Job,
+    run: Run,
+    user_id: UUID,
+    filename: str,
+    parsed: ParsedDocument,
+    note: str | None,
+    require_lock: Callable[[], None],
 ) -> None:
     """Split, save, embed and make ready, the way the searched collection was made."""
     services = run.services
@@ -389,6 +400,7 @@ def _index_document(
             remove_if_deleted(services, job.document_id)
             return
     run.check()
+    require_lock()  # without it, reindex may have removed what was written
     _mark_ready(job, services, parsed, note)
 
 

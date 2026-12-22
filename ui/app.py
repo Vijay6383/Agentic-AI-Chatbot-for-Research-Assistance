@@ -87,6 +87,20 @@ def pages(citation: Citation) -> str:
     return f", pages {start}-{end}"
 
 
+def place(citation: Citation) -> str:
+    """Where in the file a source is: the pages, or else the section; then the label of a table.
+    Nothing is said twice."""
+    where = pages(citation)
+    label = citation.label
+    if label and citation.page_start is not None:
+        if label == f"Table on page {citation.page_start}":
+            where = ""
+    elif citation.page_start is None and citation.section:
+        if label != f"Table in {citation.section}":
+            where = f", {citation.section}"
+    return where + (f", {label}" if label else "")
+
+
 def show_error(message: str) -> None:
     """A red-edged box with the message as plain text (``st.error`` would read Markdown)."""
     with st.container(border=True):
@@ -134,8 +148,7 @@ def show_passage(passage: str, is_table: bool) -> None:
 def show_citations(citations: list[Citation]) -> None:
     for citation in citations:
         source = citation.filename or "a document"
-        label = f", {citation.label}" if citation.label else ""
-        st.text(f"[{citation.marker}] {source}{pages(citation)}{label}")
+        st.text(f"[{citation.marker}] {source}{place(citation)}")
         if citation.excerpt:
             with st.expander("Show the passage"):
                 show_passage(citation.excerpt, is_table=citation.label is not None)

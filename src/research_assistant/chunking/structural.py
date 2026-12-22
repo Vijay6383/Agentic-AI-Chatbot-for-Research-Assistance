@@ -2,7 +2,8 @@
 
 A heading closes a chunk. Paragraphs, list items and code are collected until the next one would
 pass the target; only a block that is too long by itself is cut, between sentences (code between
-lines), and only those pieces overlap. A table is never mixed with text: it is one chunk, or it
+lines), and only those pieces overlap: each starts with the last words of the one before (code with
+its last lines). A table is never mixed with text: it is one chunk, or it
 is split between rows, and every piece repeats the caption and the header.
 
 A chunk "fits" when its section together with its text is at most ``target`` tokens, and the text
@@ -35,7 +36,10 @@ _ABBREVIATIONS = frozenset(
     "al approx cf dr e.g eq eqs etc fig figs i.e mr mrs ms no pp prof ref refs resp sec st tab "
     "vol vs".split()
 )
-_TABLE_NUMBER = re.compile(r"(?i:table)\s+((?:[A-Z]\.?)?\d+(?:\.\d+)*|[IVXL]+)\b")
+# "3", "3a", "3-1", "S1.2", "IV": a number ends where the word ends ("X-ray" is no number).
+_TABLE_NUMBER = re.compile(
+    r"(?i:table)\s+((?:[A-Z]\.?)?\d+(?:[.\-]\d+)*[A-Za-z]?|[IVXL]+)(?!\w|-\w)"
+)
 
 
 def table_markdown(table: TableData, rows: slice | None = None) -> str:
@@ -51,12 +55,15 @@ def table_markdown(table: TableData, rows: slice | None = None) -> str:
 
 def table_search_text(table: TableData, rows: slice | None = None) -> str:
     """One line for each row, every value with the name of its column:
-    ``Model: base; Dropout: 0.1``. A table with a header and no rows gives the names."""
+    ``Model: base; Dropout: 0.1``. Where no row holds a value, the names."""
     names = [_flat(name) for name in table.header or []]
-    if not table.rows:
-        return "; ".join(name for name in names if name)
-    lines = [_pairs(names, row) for row in table.rows[rows or slice(None)]]
-    return "\n".join(line for line in lines if line)
+    return _found(names, [_pairs(names, row) for row in table.rows[rows or slice(None)]])
+
+
+def _found(names: list[str], lines: list[str]) -> str:
+    """The lines of the rows that hold something; if none does, the names of the columns."""
+    found = "\n".join(line for line in lines if line)
+    return found or "; ".join(name for name in names if name)
 
 
 def chunk_structural(
@@ -113,6 +120,8 @@ def _captioned(caption: str, body: str) -> str:
 class _Heading:
     level: int
     text: str  # as it stands in the section path: a very long one is shortened
+    page: int | None
+    number: int  # the place of the block in the file, from 1
     covered: bool = False  # some chunk holds it
 
 
@@ -165,7 +174,9 @@ class _Splitter:
                 short = self._shortened(full)
                 if short != full:  # the path cannot hold it all: it is text of its section too
                     run = [replace(item, kind="paragraph")]
-                self._stack.append(_Heading(level, short, covered=short != full))
+                heading = _Heading(level, short, block.page, number, covered=short != full)
+                self._keep_order(heading)
+                self._stack.append(heading)
             elif block.table is not None:
                 if block.text.strip():
                     run.append(replace(item, kind="paragraph"))
@@ -189,19 +200,21 @@ class _Splitter:
             short = short[: len(short) * 3 // 4]
         return text if short == text else short.rstrip()
 
-    def _path(self) -> list[_Heading]:
-        """The headings that the section names: the innermost, and as many around it as fit."""
-        for first in range(len(self._stack)):
-            path = " > ".join(heading.text for heading in self._stack[first:])
-            if first == len(self._stack) - 1 or self._shortened(path) == path:
-                return self._stack[first:]
+    def _path(self, stack: list[_Heading]) -> list[_Heading]:
+        """The headings that a section names: the innermost, and as many around it as fit."""
+        for first in range(len(stack)):
+            path = " > ".join(heading.text for heading in stack[first:])
+            if first == len(stack) - 1 or self._shortened(path) == path:
+                return stack[first:]
         return []
 
-    def _section(self, number: int) -> str | None:
-        """The heading path; in a file without headings, the number of the paragraph."""
-        if not self._has_headings:
-            return f"Paragraph {number}"
-        return " > ".join(heading.text for heading in self._path()) or None
+    def _section(self, number: int, page: int | None) -> str | None:
+        """The heading path. A file without headings cites the number of the paragraph, and so
+        does a block without a page that stands under no heading."""
+        path = " > ".join(heading.text for heading in self._path(self._stack))
+        if path:
+            return path
+        return f"Paragraph {number}" if page is None or not self._has_headings else None
 
     def _close(self, level: int) -> None:
         """End the sections of this level and deeper. A heading that no chunk names (nothing
@@ -209,8 +222,22 @@ class _Splitter:
         while self._stack and self._stack[-1].level >= level:
             heading = self._stack.pop()
             if not heading.covered:
-                section = " > ".join(h.text for h in self._path()) or None
-                self._add("text", heading.text, heading.text, section, (None,))
+                self._heading_chunk(heading, self._stack)
+
+    def _keep_order(self, coming: _Heading) -> None:
+        """A heading that the path under ``coming`` has no room for, and that no chunk holds yet,
+        becomes a chunk now: before the text under it."""
+        stack = [*self._stack, coming]
+        for depth, heading in enumerate(stack[: len(stack) - len(self._path(stack))]):
+            if not heading.covered:
+                self._heading_chunk(heading, stack[:depth])
+
+    def _heading_chunk(self, heading: _Heading, around: list[_Heading]) -> None:
+        path = self._path(around)
+        section = " > ".join(h.text for h in path) or None
+        if section is None and heading.page is None:
+            section = f"Paragraph {heading.number}"
+        self._add("text", heading.text, heading.text, section, (heading.page,), [*path, heading])
 
     # ---- chunks ------------------------------------------------------------------------------
 
@@ -221,11 +248,12 @@ class _Splitter:
         search: str,
         section: str | None,
         pages: tuple[int | None, ...],
+        holds: list[_Heading] | None = None,  # the headings it holds; by default the path's
         label: str | None = None,
         table_index: int | None = None,
         part_index: int | None = None,
     ) -> None:
-        for heading in self._path():
+        for heading in self._path(self._stack) if holds is None else holds:
             heading.covered = True
         numbered = [page for page in pages if page is not None]
         self._chunks.append(
@@ -244,17 +272,18 @@ class _Splitter:
             )
         )
 
-    def _fits(self, section: str | None, text: str) -> bool:
+    def _fits(self, section: str | None, text: str, target: int | None = None) -> bool:
         if len(text) > self._max_characters:  # checked first: the tokenizer never sees more
             return False
-        return self._count(f"{section}\n{text}" if section else text) <= self._target
+        counted = f"{section}\n{text}" if section else text
+        return self._count(counted) <= (self._target if target is None else target)
 
     # ---- text --------------------------------------------------------------------------------
 
     def _text(self, run: list[_Item]) -> None:
         group: list[_Item] = []  # blocks that fit on their own, to be packed together
         for item in run:
-            section = self._section(item.number)
+            section = self._section(item.number, item.page)
             if self._fits(section, item.text):
                 group.append(item)
                 continue
@@ -271,7 +300,7 @@ class _Splitter:
         ends = list(accumulate((len(item.text) + 2 for item in items), initial=0))
         first = 0
         while first < len(items):
-            section = self._section(items[first].number)
+            section = self._section(items[first].number, items[first].page)
 
             def fits(last: int, first: int = first, section: str | None = section) -> bool:
                 if ends[last + 1] - ends[first] - 2 * (last - first + 1) > self._max_characters:
@@ -287,56 +316,56 @@ class _Splitter:
     def _cut(self, item: _Item, section: str | None) -> list[str]:
         """The pieces of a block that is too long, each overlapping the one before."""
         text = item.text
-        atoms = list(self._atoms(text, item.kind == "code", section))
+        code = item.kind == "code"
+        atoms = list(self._atoms(text, code, section))
 
-        def fits(first: int, last: int) -> bool:
-            start, end = atoms[first].start, atoms[last].end
+        def fits(start: int, last: int) -> bool:
+            end = atoms[last].end
             return end - start <= self._max_characters and self._fits(section, text[start:end])
 
         pieces: list[str] = []
-        first = 0
+        start, first = atoms[0].start, 0  # where the piece starts, and its first new atom
         while True:
-            last = _furthest(first, len(atoms), partial(fits, first))
-            pieces.append(text[atoms[first].start : atoms[last].end])
+            last = _furthest(first, len(atoms), partial(fits, start))
+            pieces.append(text[start : atoms[last].end])
             if last == len(atoms) - 1:
                 return pieces
-            first = self._overlapping(text, atoms, first, last, item.kind == "code", fits)
+            if code:  # whole lines only: a line is never cut for the overlap
+                places = [a.start for a in atoms[first : last + 1] if a.begins and a.start > start]
+            else:
+                words = _WORD.finditer(text, start + 1, atoms[last].end)
+                places = [w.start() for w in words if text[w.start() - 1].isspace()]
+            shared = self._overlapping(text, places, atoms[last].end, partial(fits, last=last + 1))
+            first = last + 1
+            start = atoms[first].start if shared is None else shared
 
     def _overlapping(
-        self,
-        text: str,
-        atoms: list[_Atom],
-        first: int,
-        last: int,
-        code: bool,
-        fits: Callable[[int, int], bool],
-    ) -> int:
-        """The atom the piece after ``first .. last`` starts with: the earliest sentence (line of
-        code) whose text up to ``last`` is at most the overlap, or else the earliest word. It
-        leaves room for the atom after ``last``, so every piece holds something new."""
-        end = atoms[last].end
+        self, text: str, places: list[int], end: int, fits: Callable[[int], bool]
+    ) -> int | None:
+        """Where the piece after one that ends at ``end`` starts: the first of ``places`` from
+        which the text up to ``end`` is at most the overlap, and which leaves room for what is
+        new (``fits``). None when there is no such place."""
 
-        def short_enough(index: int) -> bool:
-            start = atoms[index].start
+        def short_enough(start: int) -> bool:
             return (
                 end - start <= self._overlap * MAX_CHARACTERS_PER_TOKEN
                 and self._count(text[start:end]) <= self._overlap
-                and fits(index, last + 1)
+                and fits(start)
             )
 
-        inside = range(first + 1, last + 1)
-        earliest = first + 1 + bisect_left(inside, True, key=short_enough)
-        for index in range(earliest, last + 1):
-            if atoms[index].begins:
-                return index
-        return last + 1 if code else earliest
+        found = bisect_left(places, True, key=short_enough)
+        return places[found] if found < len(places) else None
 
     def _atoms(self, text: str, code: bool, section: str | None) -> Iterator[_Atom]:
         """Sentences, or lines of code. One that is too long by itself is cut between words, and a
-        word that is too long inside it."""
+        word that is too long inside it. A sentence counts as too long when it leaves no room for
+        the overlap in front of it."""
+        room = self._target if code else max(self._target - self._overlap, self._target // 2)
 
         def fits(start: int, end: int) -> bool:
-            return end - start <= self._max_characters and self._fits(section, text[start:end])
+            return end - start <= self._max_characters and self._fits(
+                section, text[start:end], room
+            )
 
         def with_section(piece: str) -> int:
             return self._count(f"{section}\n{piece}" if section else piece)
@@ -352,7 +381,7 @@ class _Splitter:
                     left = start  # the indent of the line stays
                 while not fits(left, right):
                     limit = min(right, left + self._max_characters)
-                    stop = cut_inside_word(text, left, limit, self._target, with_section)
+                    stop = cut_inside_word(text, left, limit, room, with_section)
                     yield _Atom(left, stop, begins)
                     left, begins = stop, False
                 yield _Atom(left, right, begins)
@@ -361,8 +390,11 @@ class _Splitter:
     # ---- tables ------------------------------------------------------------------------------
 
     def _table(self, table: TableData, page: int | None, number: int, index: int) -> None:
-        section = self._section(number)
         caption = (table.caption or "").strip()
+        cells = [*(table.header or []), *(cell for row in table.rows for cell in row)]
+        if not caption and not any(cell.strip() for cell in cells):
+            return  # nothing to read or to find
+        section = self._section(number, page)
         short = self._shortened(caption)
         label = _label(caption, page, section)
         header, rows = table.header, table.rows
@@ -385,10 +417,9 @@ class _Splitter:
         def piece(caption: str, first: int, stop: int) -> tuple[str, str]:
             """The two texts of the rows ``first`` up to ``stop``."""
             display = _captioned(caption, "\n".join([head, *lines[first:stop]]))
-            found = "\n".join(line for line in searched[first:stop] if line)
-            if not rows:
-                found = "; ".join(name for name in names if name)
-            return display, _captioned(caption, found)
+            found = _captioned(caption, _found(names, searched[first:stop]))
+            # Empty rows of a table without names or caption: found by what the table is called.
+            return display, found or label
 
         def fits(caption: str, first: int, stop: int) -> bool:
             if max(line_ends[stop] - line_ends[first], search_ends[stop] - search_ends[first]) > (
@@ -413,7 +444,16 @@ class _Splitter:
 
             stop = 1 + _furthest(first, len(rows), holds) if rows else 0
             display, search = piece(shown, first, stop)
-            self._add("table", display, search, section, (page,), label, index, part)
+            self._add(
+                "table",
+                display,
+                search,
+                section,
+                (page,),
+                label=label,
+                table_index=index,
+                part_index=part,
+            )
             first, part = stop, part + 1
             if first >= len(rows):
                 return

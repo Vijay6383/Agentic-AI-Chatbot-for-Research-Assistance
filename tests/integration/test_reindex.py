@@ -3,6 +3,7 @@ the whole table of a found piece. Each order of events is staged by holding a st
 waits on an event the test sets), never by sleeping."""
 
 import logging
+import re
 import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
@@ -13,21 +14,29 @@ import pytest
 from fastapi.testclient import TestClient
 from qdrant_client import QdrantClient, models
 from service_support import TEST_QDRANT_PREFIX, services_for, waiting_for_a_lock
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 from test_job_worker import WAIT, wait_for
-from test_jobs import make_service, points, reload
+from test_jobs import job_of, make_service, points, reload
 from test_thin_path import upload
 
 from research_assistant import cli
+from research_assistant.db.locks import SPLITTING_LOCK, LockLost
 from research_assistant.db.models import Chunk, Document, User
+from research_assistant.db.session import get_engine
 from research_assistant.jobs import handlers
-from research_assistant.jobs.handlers import Services
+from research_assistant.jobs import reindex as reindex_module
+from research_assistant.jobs.handlers import NO_TEXT, Services
 from research_assistant.jobs.reindex import ReindexRunning, reindex
 from research_assistant.jobs.worker import run_next, run_worker, work_until_idle
 from research_assistant.parsing.model import Block, ParsedDocument, TableData
 from research_assistant.search.embedder import Embedder
-from research_assistant.search.index import REINDEX_NEEDED, ChunkIndex, ReindexNeeded
+from research_assistant.search.index import (
+    REINDEX_NEEDED,
+    ChunkIndex,
+    IndexMismatchError,
+    ReindexNeeded,
+)
 from research_assistant.search.service import SearchHit, SearchService
 
 HEADER = ["Model", "Dropout", "Score"]
@@ -417,6 +426,167 @@ def test_a_collection_that_reindex_removes_does_not_break_a_deletion(
     monkeypatch.setattr(ChunkIndex, "_chunks_collections", with_one_that_is_gone)
     install.new.remove_document(document.id)
     assert points(install.qdrant, install.old, document) == 0
+
+
+# ---- what a reindex does not do by itself -----------------------------------------------------
+
+
+@pytest.mark.parametrize("problem", ["other vectors", "other payload indexes"])
+def test_deleting_the_searched_collection_and_reindexing_builds_it_again(
+    db: Session, install: Install, caplog: pytest.LogCaptureFixture, problem: str
+):
+    reindex(install.services, say=quiet)
+    first, second = install.ready("a.pdf"), install.ready("b.pdf")
+    collection = install.new.collection
+    if problem == "other vectors":
+        install.qdrant.delete_collection(collection)
+        install.qdrant.create_collection(
+            collection,
+            vectors_config=models.VectorParams(size=4, distance=models.Distance.COSINE),
+        )
+        with pytest.raises(IndexMismatchError) as error:
+            install.new.ensure()
+        message = str(error.value)
+    else:
+        install.qdrant.delete_payload_index(collection, "document_id")
+        install.qdrant.create_payload_index(
+            collection, "document_id", field_schema=models.PayloadSchemaType.UUID
+        )
+        with caplog.at_level(logging.WARNING, logger="research_assistant.search.index"):
+            install.new.ensure()
+        message = caplog.text
+    # The message says what helps, and that is what is done here.
+    assert re.search(r"stop .*delete the collection .*research-assistant reindex", message)
+    install.qdrant.delete_collection(collection)
+    reindex(install.services, say=quiet)
+    install.assert_finished(db, first, second)
+    schema = install.qdrant.get_collection(collection).payload_schema
+    assert schema["document_id"].data_type == models.PayloadSchemaType.KEYWORD
+
+
+# ---- the lock is lost ------------------------------------------------------------------------
+
+
+def end_the_lock_holder() -> None:
+    """End the database connection that holds the splitting lock, as a restart or a network
+    fault would, and wait until it is gone."""
+    with get_engine().connect() as connection:
+        ended = connection.execute(
+            text(
+                "SELECT pg_terminate_backend(pid, 10000) FROM pg_locks "
+                "WHERE locktype = 'advisory' AND granted AND objsubid = 1 "
+                "AND (classid::bigint << 32) | objid::bigint = :key "
+                "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
+            ),
+            {"key": SPLITTING_LOCK},
+        ).scalars()
+        assert list(ended) == [True]
+
+
+def test_a_worker_that_lost_the_lock_does_not_make_the_document_ready(
+    db: Session, install: Install, monkeypatch: pytest.MonkeyPatch
+):
+    real = ChunkIndex.add
+
+    def add_then_lose_the_lock(index: ChunkIndex, **kwargs: Any) -> None:
+        real(index, **kwargs)
+        end_the_lock_holder()
+
+    monkeypatch.setattr(ChunkIndex, "add", add_then_lose_the_lock)
+    document = install.add("a.pdf")
+    assert run_next(install.services)
+    job = job_of(db, document)
+    assert (reload(db, document).status, job.status, job.attempts) == ("processing", "queued", 1)
+
+
+def test_a_reindex_that_lost_the_lock_does_not_switch(
+    db: Session, install: Install, monkeypatch: pytest.MonkeyPatch
+):
+    first = install.ready("a.pdf")
+    real = reindex_module._fill
+    fillings: list[int] = []
+
+    def fill_then_lose_the_lock(services: Services, done: set[UUID]) -> None:
+        real(services, done)
+        fillings.append(len(done))
+        if len(fillings) == 2:  # the filling under the lock
+            end_the_lock_holder()
+
+    monkeypatch.setattr(reindex_module, "_fill", fill_then_lose_the_lock)
+    with pytest.raises(LockLost, match="Run `research-assistant reindex` again"):
+        reindex(install.services, say=quiet)
+    assert install.active() == install.old.collection
+    assert [hit.document_id for hit in install.search()] == [first.id]
+    reindex(install.services, say=quiet)
+    install.assert_finished(db, first)
+
+
+def test_the_command_says_plainly_that_the_lock_was_lost(
+    db: Session, install: Install, monkeypatch: pytest.MonkeyPatch
+):
+    def lose(services: Services, done: set[UUID]) -> None:
+        if fillings:
+            end_the_lock_holder()
+        fillings.append(1)
+
+    fillings: list[int] = []
+    monkeypatch.setattr(reindex_module, "_fill", lose)
+    with pytest.raises(SystemExit) as ended:
+        cli.main(["reindex"])
+    assert str(ended.value).startswith("The database connection that held the lock was lost")
+
+
+# ---- a search while reindex ends --------------------------------------------------------------
+
+
+@pytest.mark.parametrize("times", [1, 5])
+def test_a_question_asked_while_reindex_ends_still_finds_its_passages(
+    db: Session, install: Install, monkeypatch: pytest.MonkeyPatch, times: int
+):
+    """The index has given its IDs, and before the rows are read ``reindex`` removes them."""
+    first = install.ready("a.pdf")
+    real = ChunkIndex.meaning
+    asked: list[int] = []
+
+    def ids_then_reindex(index: ChunkIndex, *args: Any, **kwargs: Any) -> list[UUID]:
+        ids = real(index, *args, **kwargs)
+        asked.append(1)
+        if len(asked) == 1:
+            reindex(install.services, say=quiet)
+        return ids if times == 1 else [uuid4() for _ in ids]  # 5: rows are always missing
+
+    monkeypatch.setattr(ChunkIndex, "meaning", ids_then_reindex)
+    hits = install.search()
+    assert len(asked) == 2  # once more, and not in a loop
+    assert {hit.document_id for hit in hits} == ({first.id} if times == 1 else set())
+
+
+# ---- what is refused --------------------------------------------------------------------------
+
+
+def test_a_file_with_nothing_but_an_empty_table_has_no_text(db: Session, install: Install):
+    reindex(install.services, say=quiet)
+    empty = TableData(["", ""], [["", ""]], None)
+    nothing = ParsedDocument("x", [Block("table", "", 1, table=empty)], 1, "docling")
+    document = install.ready("a.docx", nothing)
+    assert (reload(db, document).status, reload(db, document).error) == ("failed", NO_TEXT)
+
+
+def test_an_unknown_splitting_of_the_searched_collection_is_refused_plainly(
+    db: Session, install: Install, embedder: Embedder
+):
+    made = ChunkIndex(install.qdrant, embedder, "structural-v9")
+    made.renew()
+    made.switch()
+    document = install.ready("a.pdf")
+    shown = reload(db, document)
+    assert shown.status == "failed"
+    assert "structural-v9" in shown.error and "research-assistant reindex" in shown.error
+    assert install.chunkers(db, document) == set() and points(install.qdrant, made, document) == 0
+    reindex(install.services, say=quiet)
+    make_service().retry(install.user.id, document.id)
+    assert run_next(install.services)
+    install.assert_finished(db, document)
 
 
 # ---- another embedding model ------------------------------------------------------------------

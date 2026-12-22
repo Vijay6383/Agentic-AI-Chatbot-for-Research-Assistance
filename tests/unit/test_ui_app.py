@@ -294,6 +294,39 @@ def test_the_citation_names_the_pages_and_nothing_for_a_file_without_pages(
     assert line in texts(ask(open_screen(), "Q?"))
 
 
+@pytest.mark.parametrize(
+    ("pages", "section", "label", "line"),
+    [
+        ((8, 8), "Results", "Table 3", "[1] paper.pdf, page 8, Table 3"),
+        ((None, None), "Results > Sales", "Table 3", "[1] paper.pdf, Results > Sales, Table 3"),
+        ((None, None), "Paragraph 12", None, "[1] paper.pdf, Paragraph 12"),
+        ((None, None), "Results", "Table in Results", "[1] paper.pdf, Table in Results"),
+        ((None, None), "1", "Table 1", "[1] paper.pdf, 1, Table 1"),
+        ((8, 8), "Results", "Table on page 8", "[1] paper.pdf, Table on page 8"),
+        ((8, 8), "Results", None, "[1] paper.pdf, page 8"),
+        ((None, None), None, "Table", "[1] paper.pdf, Table"),
+        (
+            (None, None),
+            "![x](http://evil.example)",
+            None,
+            "[1] paper.pdf, ![x](http://evil.example)",
+        ),
+    ],
+)
+def test_a_source_names_its_place_once_and_as_plain_text(
+    api: StubApi,
+    pages: tuple[int | None, int | None],
+    section: str | None,
+    label: str | None,
+    line: str,
+):
+    api.documents.append(DOCUMENT)
+    api.pages, api.section, api.label = pages, section, label
+    app = ask(open_screen(), "Where?")
+    assert line in texts(app)
+    assert not [m for m in markdown_texts(app) if "evil" in m]
+
+
 # ---- a passage of a table --------------------------------------------------------------------
 
 TABLE_PASSAGE = (

@@ -16,13 +16,14 @@ from research_assistant.errors import safe_reason
 def _reindex() -> None:
     settings = settings_or_exit()
     # Loading the model takes seconds: not needed to show the help.
+    from research_assistant.db.locks import LockLost
     from research_assistant.jobs.reindex import ReindexRunning, reindex
     from research_assistant.jobs.worker import build_services
 
     try:
         upgrade_database_locked()
         reindex(build_services(settings))
-    except ReindexRunning as error:
+    except (ReindexRunning, LockLost) as error:
         raise SystemExit(str(error)) from None
     except Exception as error:
         reason = (

@@ -126,7 +126,8 @@ class ChunkIndex:
         Safe to call on every start, also by several programs at once. An existing
         collection made for other vectors raises ``IndexMismatchError``; payload indexes with
         other settings are logged and kept; an alias that already points to another
-        collection is left alone. Only ``reindex`` rebuilds or moves anything.
+        collection is left alone. Only ``reindex`` moves the alias, and it builds only a
+        collection that is not searched: a searched one has to be deleted first.
         """
         self._ensure_collection()
         self._ensure_alias()
@@ -143,11 +144,12 @@ class ChunkIndex:
             elif _index_settings(existing.params) != _index_settings(wanted):
                 logger.warning(
                     "Payload index %s of %s has settings %s, expected %s; keeping it. "
-                    "Results can differ until reindex rebuilds the collection",
+                    "Results can differ. To build it again, %s",
                     field,
                     self.collection,
                     _index_settings(existing.params),
                     _index_settings(wanted),
+                    self._how_to_build_again(),
                 )
 
     def active_collection(self) -> str | None:
@@ -223,8 +225,17 @@ class ChunkIndex:
             raise IndexMismatchError(
                 f"Collection {self.collection} was made for other vectors than "
                 f"{self._embedder.model_name} produces ({self._embedder.dimension} numbers, "
-                f"cosine distance): it has {vectors!r}. Run reindex to rebuild it"
+                f"cosine distance): it has {vectors!r}. To build it again, "
+                f"{self._how_to_build_again()}"
             )
+
+    def _how_to_build_again(self) -> str:
+        """``reindex`` leaves a searched collection as it is, so it has to go first. The app is
+        stopped for it: at a start, or a request, it would make an empty one instead."""
+        return (
+            f"stop the API and the worker, delete the collection {self.collection} in Qdrant, "
+            "run `research-assistant reindex`, and start them again"
+        )
 
     @staticmethod
     def _payload_indexes() -> dict[str, models.KeywordIndexParams | models.TextIndexParams]:

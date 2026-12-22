@@ -48,8 +48,9 @@ def reindex(services: Services, say: Callable[[str], None] = print) -> None:
             done: set[UUID] = set()
             _fill(services, done)
             # Workers hold this lock while they write: with it alone, nothing gets ready.
-            with advisory_lock(SPLITTING_LOCK):
+            with advisory_lock(SPLITTING_LOCK) as require_lock:
                 _fill(services, done)  # what got ready while the collection was filled
+                require_lock()  # without it, something may be getting ready elsewhere
                 index.switch()
             count = len(done)
             say(f"Searches use the new index now: {count} document{'' if count == 1 else 's'}.")

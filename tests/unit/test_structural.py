@@ -211,6 +211,10 @@ def test_a_long_caption_is_shortened_in_the_pieces_and_kept_once_in_full():
         ("TABLE IV. Results", 8, "Table IV"),
         ("Table S1.2 Results", None, "Table S1.2"),
         ("Table of results", 8, "Table on page 8"),
+        ("Table 3a: Results", 8, "Table 3a"),
+        ("Table 3-1. Results", 8, "Table 3-1"),
+        ("Table X-ray results", 8, "Table on page 8"),
+        ("Table 3D results", 8, "Table 3D"),
         (None, 8, "Table on page 8"),
         ("Results (see Table 3)", None, "Table in 2 Method"),
     ],
@@ -226,6 +230,32 @@ def test_tables_are_numbered_by_position():
     chunks = chunk_structural(doc(table(RESULTS), paragraph("between"), table(RESULTS)), count)
     assert [c.table_index for c in chunks] == [0, None, 1]
     assert [c.ordinal for c in chunks] == [0, 1, 2]
+
+
+def test_a_table_of_empty_cells_makes_no_chunk():
+    empty = table([["", " "], ["", ""]], ["", ""])
+    assert chunk_structural(doc(empty), count) == []
+    chunks = chunk_structural(doc(empty, table(RESULTS)), count)
+    assert [c.table_index for c in chunks] == [1]  # still numbered by position
+    (captioned,) = chunk_structural(doc(table([["", ""]], None, CAPTION)), count)
+    assert captioned.search_text == CAPTION
+
+
+def test_a_table_with_a_header_and_only_empty_rows_is_found_by_its_column_names():
+    empty = TableData(["w1", "w2"], [["", ""], [" ", ""]], None)
+    assert table_search_text(empty) == "w1; w2"
+    (chunk,) = chunk_structural(doc(Block("table", "", None, table=empty)), count)
+    assert chunk.search_text == "w1; w2"
+    assert data_lines(chunk) == ["|  |  |", "|   |  |"]
+
+
+@pytest.mark.parametrize("header", [["Model", "Score"], None])
+def test_no_piece_of_a_table_has_an_empty_search_text(header: list[str] | None):
+    rows = [["alpha", "1"], *[["", ""]] * 100, ["omega", "2"]]
+    pieces = chunk_structural(doc(table(rows, header)), count, target=60, overlap=10)
+    assert len(pieces) > 3 and all(p.search_text.strip() and within(p, 60) for p in pieces)
+    shown = sum(len(data_lines(p)) for p in pieces)
+    assert shown == len(rows)  # every row is still there, the empty ones too
 
 
 def test_text_and_table_never_share_a_chunk():
@@ -279,15 +309,60 @@ def test_heading_levels_that_jump_still_give_a_path():
     assert [c.section for c in chunks] == ["Deep", "Top > Third", "Top > Second"]
 
 
-def test_a_heading_with_nothing_under_it_is_not_lost():
+def test_a_heading_with_nothing_under_it_is_not_lost_and_keeps_its_page():
     chunks = chunk_structural(
-        doc(heading("A Title"), heading("Abstract"), paragraph("Body."), heading("Appendix")), count
+        doc(
+            heading("A Title", page=1),
+            heading("Abstract", page=2),
+            paragraph("Body.", page=2),
+            heading("Appendix", page=7),
+        ),
+        count,
     )
-    assert [(c.section, c.display_text) for c in chunks] == [
-        (None, "A Title"),
-        ("Abstract", "Body."),
-        (None, "Appendix"),
+    assert [(c.section, c.display_text, c.page_start, c.page_end) for c in chunks] == [
+        (None, "A Title", 1, 1),
+        ("Abstract", "Body.", 2, 2),
+        (None, "Appendix", 7, 7),
     ]
+
+
+def test_without_pages_what_stands_under_no_heading_has_a_paragraph_number():
+    chunks = chunk_structural(
+        doc(
+            paragraph("Before any heading."),
+            table(RESULTS),
+            heading("A Title"),
+            heading("Abstract"),
+            paragraph("Body."),
+        ),
+        count,
+    )
+    assert [c.section for c in chunks] == ["Paragraph 1", "Paragraph 2", "Paragraph 3", "Abstract"]
+    assert chunks[1].label == "Table in Paragraph 2"
+
+
+def test_with_pages_what_stands_before_the_first_heading_has_no_section():
+    chunks = chunk_structural(
+        doc(paragraph("Before.", page=1), heading("A"), paragraph("Body.", page=1)), count
+    )
+    assert [c.section for c in chunks] == [None, "A"]
+
+
+@pytest.mark.parametrize("levels", [(1, 2), (1, 2, 3)])
+def test_a_heading_left_out_of_a_long_path_stands_before_the_text_under_it(levels: tuple):
+    names = [f"Heading {level} " + "about the long study " * 7 + "end" for level in levels]
+    chunks = chunk_structural(
+        doc(
+            *(heading(name, level) for name, level in zip(names, levels, strict=True)),
+            paragraph("Body."),
+            heading("Next"),
+            paragraph("More."),
+        ),
+        count,
+    )
+    assert [c.display_text for c in chunks] == [*names[:-1], "Body.", "More."]
+    assert [c.ordinal for c in chunks] == list(range(len(chunks)))
+    assert chunks[-2].section == names[-1]
 
 
 def test_a_very_long_heading_is_shortened_and_kept_in_full_as_text():
@@ -351,22 +426,59 @@ def test_overlap_only_inside_a_cut_passage():
     for before, after in zip(said, said[1:], strict=False):
         assert set(before) & set(after)  # the pieces overlap ...
         assert int(after[-1]) > int(before[-1])  # ... and go forward
-    assert all(p.startswith("Sentence ") and p.split("\n\n")[0].endswith(".") for p in pieces)
+    assert all(p.split("\n\n")[0].endswith(".") for p in pieces)  # cut between sentences
     assert sorted({int(n) for group in said for n in group}) == list(range(60))
 
 
-def test_sentences_longer_than_the_overlap_still_overlap_by_words():
-    long = " ".join(f"w{n}" for n in range(40)) + "."
-    chunks = chunk_structural(doc(paragraph(f"{long} {long} {long}")), count, target=60, overlap=10)
-    assert len(chunks) >= 2
+def numbered_sentences(lengths: list[int]) -> str:
+    """Sentences of that many words; every word is there once, so what two chunks have in common
+    was really repeated."""
+    number = iter(range(1_000_000))
+    return " ".join(" ".join(f"w{next(number)}" for _ in range(n)) + "." for n in lengths)
+
+
+def shared_words(before: Chunk, after: Chunk) -> list[str]:
+    """The end of ``before`` that ``after`` starts with."""
+    first, second = before.display_text.split(), after.display_text.split()
+    return next((first[i:] for i in range(len(first)) if second[: len(first) - i] == first[i:]), [])
+
+
+@pytest.mark.parametrize(
+    ("lengths", "target", "overlap"),
+    [
+        pytest.param([49, 55, 60] * 8, 350, 50, id="a little longer than the overlap"),
+        pytest.param([40] * 20, 60, 10, id="many times the overlap"),
+        pytest.param([300, 320, 345, 30] * 3, 350, 50, id="nearly as long as a chunk"),
+        pytest.param([random.Random(1).randint(1, 90) for _ in range(300)], 350, 50, id="random"),
+        pytest.param([random.Random(2).randint(1, 200) for _ in range(200)], 350, 50, id="wider"),
+        pytest.param([3, 80, 2, 90, 1] * 20, 100, 30, id="short and long in turns"),
+        pytest.param([50, 70] * 10, 100, 90, id="a large overlap"),
+    ],
+)
+def test_every_cut_inside_a_passage_shares_about_the_overlap(
+    lengths: list[int], target: int, overlap: int
+):
+    text = numbered_sentences(lengths)
+    chunks = chunk_structural(doc(paragraph(text)), count, target, overlap)
+    assert len(chunks) > 2 and all(within(c, target) for c in chunks)
+    said = chunks[0].display_text.split()
     for before, after in zip(chunks, chunks[1:], strict=False):
-        assert after.display_text.split()[0] in before.display_text.split()
+        shared = shared_words(before, after)
+        # a word and its full stop count two
+        assert overlap - 3 <= count(" ".join(shared)) <= overlap
+        new = after.display_text.split()[len(shared) :]
+        assert new  # every piece goes on
+        said += new
+    assert said == text.split()
 
 
 @pytest.mark.parametrize("short", ["e.g.", "i.e.", "et al.", "Fig.", "0.", "J."])
 def test_a_passage_is_not_cut_after_an_abbreviation_or_a_number(short: str):
-    sentence = f"The values of one two three four five six {short} seven eight nine ten."
-    chunks = chunk_structural(doc(paragraph(" ".join([sentence] * 30))), count, 60, 0)
+    head = f"The values of one two three four five six {short}"
+    sentence = f"{head} seven eight nine ten."
+    # Room for a sentence and the next one up to the abbreviation: a cut there would be taken.
+    target = count(f"Paragraph 1\n{sentence} {head}")
+    chunks = chunk_structural(doc(paragraph(" ".join([sentence] * 30))), count, target, 0)
     assert len(chunks) > 3
     assert all(
         c.display_text.startswith("The values") and c.display_text.endswith("ten.") for c in chunks
@@ -381,6 +493,21 @@ def test_a_long_code_block_is_cut_between_lines_and_keeps_its_indents():
     assert all(line in lines for line in got)  # never a part of a line, indents kept
     assert list(dict.fromkeys(got)) == lines
     assert all(within(c, 100) for c in chunks)
+
+
+def test_the_overlap_of_code_leaves_room_for_the_next_line():
+    short = [f"a{n} = {n}" for n in range(12)]
+    long = " ".join(f"b{n}" for n in range(92))  # nearly a chunk by itself
+    chunks = chunk_structural(doc(code("\n".join([*short, long, *short]))), count, 100, 40)
+    assert all(within(c, 100) for c in chunks)
+    assert any(long in c.display_text for c in chunks)
+
+
+def test_a_line_of_code_that_is_too_long_keeps_its_indent():
+    line = "        " + " ".join(f"word{n}" for n in range(200))
+    full = " ".join(f"s{n}" for n in range(56))  # the piece after it starts the long line
+    chunks = chunk_structural(doc(code(f"{full}\n{line}")), count, target=60, overlap=0)
+    assert any(c.display_text.startswith("        word0 ") for c in chunks)
 
 
 def test_a_word_too_long_for_a_chunk_is_cut_inside_it():
@@ -461,6 +588,8 @@ def test_nothing_is_lost_repeated_or_reordered(seed: int):
             texts = [t.caption or "", *(t.header or []), *(cell for row in t.rows for cell in row)]
         for text in texts:
             assert all(word in everything for word in text.split())
+
+    assert all(chunk.search_text.strip() for chunk in chunks)
 
     # Table rows exactly once, in order.
     wanted_rows = [
