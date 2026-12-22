@@ -51,6 +51,10 @@ Limits of this version:
 - Answers and document text are shown as plain text on the screen, so a Markdown link or image in
   them is never made into a link or an image.
 
+How well the search finds the right passage, measured on two public collections, is in
+[benchmarks/README.md](benchmarks/README.md): merging the two searches helps, reranking does not
+always.
+
 ## Start it with Docker
 
 You need Docker with Compose. No `.env` file is needed.
@@ -166,7 +170,7 @@ uv run pytest tests/smoke --compose       # builds and starts everything with Do
 
 ## What is coming
 
-A published benchmark of the search; an agent that brings back web search and Python with plots;
+An agent that brings back web search and Python with plots;
 streamed answers and a saved chat list; summaries of whole documents; a sandbox for the Python tool; a
 finished screen.
 

@@ -67,7 +67,7 @@ jobs:
           version: "0.14.0"
           enable-cache: true
       # The worker extra (Docling and PyTorch for the CPU) is here for the tests that read files.
-      - run: uv sync --locked --extra api --extra ui --extra worker
+      - run: uv sync --locked --extra api --extra ui --extra worker --extra bench
       - name: Keep the models between runs
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -79,6 +79,14 @@ jobs:
       - name: Wait for Qdrant
         run: curl --silent --show-error --fail --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:6333/readyz
       - run: uv run pytest tests/integration tests/security -v
+      # The datasets are pinned to revisions in benchmarks/beir.py and checked there by checksum.
+      - name: Keep the benchmark data between runs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/research-assistant/datasets
+          key: datasets-${{ hashFiles('benchmarks/beir.py') }}
+      - name: Search quality (the small search benchmark)
+        run: uv run python -m benchmarks.run_search --dataset small --baseline benchmarks/baseline_small.json
 
   smoke:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.fork

@@ -86,6 +86,19 @@ def test_the_models_in_the_cache_are_looked_up_again_when_what_decides_the_downl
         assert f"'{what}'" in key, what
 
 
+def test_a_small_search_benchmark_is_compared_with_its_baseline_on_cached_data():
+    steps = WORKFLOW["jobs"]["integration"]["steps"]
+    runs = [step.get("run", "") for step in steps]
+    assert (
+        "uv run python -m benchmarks.run_search --dataset small "
+        "--baseline benchmarks/baseline_small.json" in runs
+    )
+    assert (Path(__file__).parents[2] / "benchmarks" / "baseline_small.json").is_file()
+    cached = [s["with"] for s in steps if s.get("uses", "").startswith("actions/cache@")]
+    [data] = [c for c in cached if c["path"].endswith("/datasets")]
+    assert "'benchmarks/beir.py'" in data["key"]  # the pinned revisions are written there
+
+
 def test_docling_and_pytorch_are_installed_only_where_a_test_reads_files_with_them():
     """The checks job (lint and unit tests) does not need them: tests that read with Docling are
     in tests/integration. They need the models too, downloaded with --docling."""

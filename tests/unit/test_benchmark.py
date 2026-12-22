@@ -133,6 +133,13 @@ def test_the_check_fails_when_a_mode_is_missing_or_the_data_is_not_the_baselines
     assert any("documents" in p for p in run_search.below_baseline(other, baseline))
 
 
+@pytest.mark.parametrize("dataset", ["scifact", "nfcorpus"])
+def test_the_readme_shows_the_tables_of_the_committed_results(dataset: str):
+    folder = Path(__file__).parents[2] / "benchmarks"
+    result = json.loads((folder / "results" / f"{dataset}.json").read_text("utf-8"))
+    assert run_search.markdown_table(result) in (folder / "README.md").read_text("utf-8")
+
+
 def test_the_hardware_is_described_without_a_computer_or_user_name():
     hardware = run_search.hardware()
 

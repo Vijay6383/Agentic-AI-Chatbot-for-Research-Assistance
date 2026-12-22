@@ -1,0 +1,68 @@
+{
+  "dataset": "nfcorpus",
+  "date": "2026-12-22T22:38Z",
+  "commit": "29f7aa868542eed6c8be42a2e72ec48776dd8ab3",
+  "questions": 323,
+  "documents": 3633,
+  "results_per_search": 20,
+  "data": {
+    "BeIR/nfcorpus": "b5026a0e96e8a7ac4f95f482a596389289d46269",
+    "BeIR/nfcorpus-qrels": "a451b3b26d3ae1358f259c1a3a4dd61fcea35a65"
+  },
+  "models": {
+    "embedding": "BAAI/bge-small-en-v1.5",
+    "reranking": "Xenova/ms-marco-MiniLM-L-6-v2",
+    "keyword": "BM25 of Qdrant, English stop words and stemmer"
+  },
+  "versions": {
+    "qdrant": "1.20.4",
+    "fastembed": "0.10.0"
+  },
+  "hardware": {
+    "processor": "Intel(R) Xeon(R) Gold 6254 CPU @ 3.10GHz",
+    "logical_cores": 8,
+    "memory_gb": 32.0,
+    "system": "Windows 2022Server"
+  },
+  "modes": {
+    "keyword": {
+      "ndcg@10": 0.3272,
+      "recall@20": 0.1805,
+      "mrr@10": 0.5297,
+      "median_ms": 10.5,
+      "p95_ms": 12.9
+    },
+    "meaning": {
+      "ndcg@10": 0.343,
+      "recall@20": 0.2015,
+      "mrr@10": 0.5256,
+      "median_ms": 24.6,
+      "p95_ms": 36.5
+    },
+    "hybrid": {
+      "ndcg@10": 0.3632,
+      "recall@20": 0.2138,
+      "mrr@10": 0.5658,
+      "median_ms": 27.2,
+      "p95_ms": 35.9
+    },
+    "hybrid_rerank": {
+      "ndcg@10": 0.364,
+      "recall@20": 0.2138,
+      "mrr@10": 0.5867,
+      "median_ms": 661.6,
+      "p95_ms": 830.9
+    }
+  },
+  "published_ndcg@10": {
+    "sources": {
+      "BM25": "Kamalloo et al., Resources for Brewing BEIR, arXiv 2306.07471, Table 3 ('flat': title and text in one field, as here; 'multifield': two fields, also Table 2)",
+      "bge-small-en-v1.5": "MTEB results in the model card of BAAI/bge-small-en-v1.5 on Hugging Face"
+    },
+    "values": {
+      "BM25 flat": 0.322,
+      "BM25 multifield": 0.325,
+      "bge-small-en-v1.5": 0.343
+    }
+  }
+}

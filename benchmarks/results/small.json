@@ -1,0 +1,57 @@
+{
+  "dataset": "small",
+  "date": "2026-12-22T22:14Z",
+  "commit": "29f7aa868542eed6c8be42a2e72ec48776dd8ab3",
+  "questions": 100,
+  "documents": 1000,
+  "results_per_search": 20,
+  "data": {
+    "BeIR/scifact": "b3b5335604bf5ee3c4447671af975ea25143d4f5",
+    "BeIR/scifact-qrels": "2938d17dc3b09882fdb8c12bbbe2e2dc0e75a029"
+  },
+  "models": {
+    "embedding": "BAAI/bge-small-en-v1.5",
+    "reranking": "Xenova/ms-marco-MiniLM-L-6-v2",
+    "keyword": "BM25 of Qdrant, English stop words and stemmer"
+  },
+  "versions": {
+    "qdrant": "1.20.4",
+    "fastembed": "0.10.0"
+  },
+  "hardware": {
+    "processor": "Intel(R) Xeon(R) Gold 6254 CPU @ 3.10GHz",
+    "logical_cores": 8,
+    "memory_gb": 32.0,
+    "system": "Windows 2022Server"
+  },
+  "modes": {
+    "keyword": {
+      "ndcg@10": 0.7607,
+      "recall@20": 0.89,
+      "mrr@10": 0.7385,
+      "median_ms": 9.8,
+      "p95_ms": 12.4
+    },
+    "meaning": {
+      "ndcg@10": 0.8048,
+      "recall@20": 0.94,
+      "mrr@10": 0.7757,
+      "median_ms": 27.2,
+      "p95_ms": 47.0
+    },
+    "hybrid": {
+      "ndcg@10": 0.8137,
+      "recall@20": 0.93,
+      "mrr@10": 0.7818,
+      "median_ms": 31.1,
+      "p95_ms": 47.8
+    },
+    "hybrid_rerank": {
+      "ndcg@10": 0.8026,
+      "recall@20": 0.93,
+      "mrr@10": 0.784,
+      "median_ms": 663.4,
+      "p95_ms": 884.8
+    }
+  }
+}
