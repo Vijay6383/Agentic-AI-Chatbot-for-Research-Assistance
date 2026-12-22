@@ -2,6 +2,7 @@
 every way a zip can be wrong gives the same answer ("not a Word file"), never an error."""
 
 import io
+import random
 import struct
 import zipfile
 from pathlib import Path
@@ -192,6 +193,85 @@ def test_the_limits_hold_for_a_64_bit_end_record_too(
     with pytest.raises(BadWordFile):
         check_word_file(write(tmp_path, data))
     assert looks_like_word_file(data) is False
+
+
+def record_64(entries: int, size: int, offset: int, extra: int = 0) -> bytes:
+    """A 64-bit end record; ``extra`` bytes of "extensible data" follow it and belong to it."""
+    return struct.pack(
+        "<4sQHHLLQQQQ", b"PK\x06\x06", 44 + extra, 45, 45, 0, 0, entries, entries, size, offset
+    )
+
+
+def with_a_locator_that_names_another_record(entries: int) -> bytes:
+    """A large directory, then its 64-bit record, which the locator names and the zip reader
+    obeys. Hidden in that record's extensible data is a directory of one entry with a record of
+    its own, which is the one that stands right in front of the locator."""
+    large = forged_directory(entries, claimed=1)[:-22]
+    small = forged_directory(1, claimed=1)[:-22]
+    named_at = len(large)
+    small_at = named_at + 56
+    hidden = small + record_64(1, len(small), small_at)
+    locator = struct.pack("<4sLQL", b"PK\x06\x07", 0, named_at, 1)
+    end = struct.pack("<4sHHHHLLH", b"PK\x05\x06", 0, 0, 1, 1, len(small), small_at, 0)
+    return large + record_64(entries, len(large), 0, extra=len(hidden)) + hidden + locator + end
+
+
+def test_a_locator_that_names_another_record_is_refused_before_the_zip_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    data = with_a_locator_that_names_another_record(20_000)
+    # The file does what it is meant to do: the zip reader would list the large directory.
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        assert len(archive.infolist()) == 20_000
+
+    def never(*args: object, **kwargs: object) -> None:
+        raise AssertionError("the zip reader was started")
+
+    path = write(tmp_path, data)
+    monkeypatch.setattr(word_zip.zipfile, "ZipFile", never)
+    with pytest.raises(BadWordFile):
+        check_word_file(path)
+    assert looks_like_word_file(data) is False
+
+
+def test_what_is_counted_is_what_the_zip_reader_reads_or_the_file_is_refused():
+    """Damaged and doctored files: whenever the count is accepted, the zip reader must list that
+    many entries (or refuse the file itself)."""
+    good = make_zip({"word/document.xml": b"<a/>", "b": b"two"})
+    end = good[-22:]
+    zip_64 = with_a_64_bit_end_record(good)
+    cases = [
+        good,
+        zip_64,
+        b"prefix" * 9 + good,
+        b"prefix" * 9 + zip_64,
+        good[:-2] + struct.pack("<H", len(end)) + end,  # an end record inside the comment
+        zip_64[:-2] + struct.pack("<H", len(end)) + end,
+        good + b"trailing bytes",
+        with_a_locator_that_names_another_record(3),
+    ]
+    pick = random.Random(1)
+    for base in (good, zip_64):
+        for _ in range(1500):
+            data = bytearray(base)
+            for _ in range(pick.randint(1, 3)):
+                at = pick.randrange(max(0, len(data) - 130), len(data))
+                data[at] = pick.choice([0, 1, 0x2C, 0xFF, pick.randrange(256)])
+            cases.append(bytes(data))
+    accepted = 0
+    for data in cases:
+        try:
+            counted = word_zip._directory_entries(io.BytesIO(data))
+        except word_zip._ZIP_ERRORS + (BadWordFile,):
+            continue
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                listed = len(archive.infolist())
+        except word_zip._ZIP_ERRORS:
+            continue
+        assert counted == listed, data.hex()
+        accepted += 1
+    assert accepted > 100  # the comparison was made, not only refusals
 
 
 def test_a_directory_too_small_for_the_entries_it_claims_is_refused(tmp_path: Path):

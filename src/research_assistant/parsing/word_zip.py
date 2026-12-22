@@ -17,13 +17,9 @@ MAX_ENTRIES = 10_000
 MAX_UNPACKED_BYTES = 500 * 1024 * 1024
 WORD_PART = "word/document.xml"
 
-_END_RECORD = b"PK\x05\x06"
-_END_RECORD_SIZE = 22
-_END_SEARCH = _END_RECORD_SIZE + 0xFFFF  # the record is followed by a comment of up to 64 KiB
-# The 64-bit end record and, between it and the usual one, the record that says where it is.
-_END_64 = struct.Struct("<4sQHHLLQQQQ")
-_LOCATOR = b"PK\x06\x07"
-_LOCATOR_SIZE = 20
+_END_64 = b"PK\x06\x06"  # the 64-bit end record; its locator stands between it and the usual one
+_END_64_SIZE = 56
+_LOCATOR = struct.Struct("<4sLQL")  # signature, disk, offset of the 64-bit record, disks
 _CHUNK = 1024 * 1024
 # What the zip reader raises for a file that is not a good zip: a wrong signature or checksum
 # (BadZipFile), a compression it does not know (NotImplementedError), a name it cannot decode
@@ -53,37 +49,25 @@ _DIRECTORY_ENTRY = 46  # the bytes of an entry of the central directory, before 
 
 def _directory_entries(source: BinaryIO) -> int:
     """How many entries the central directory really has, counted by walking through it, never
-    past ``MAX_ENTRIES`` + 1 and without keeping any of them. The count the zip claims is checked
-    against what the directory can hold, so that a claim of one entry cannot hide a million."""
-    source.seek(0, io.SEEK_END)
-    size = source.tell()
-    tail_start = max(0, size - _END_SEARCH)
-    source.seek(tail_start)
-    tail = source.read()
-    start = tail.rfind(_END_RECORD)
-    if start < 0 or len(tail) - start < _END_RECORD_SIZE:
+    past ``MAX_ENTRIES`` + 1 and without keeping any of them.
+
+    Where the directory is, is asked of the zip reader's own function for the end records, so
+    that what is counted is what it will read: it looks at the end of the file, at a comment, at
+    the 64-bit records and at data in front of the zip in ways of its own."""
+    record = zipfile._EndRecData(source)  # type: ignore[attr-defined,unused-ignore]
+    if record is None:
         raise BadWordFile("no end-of-directory record")
-    claimed, directory_size = struct.unpack_from("<HL", tail, start + 10)
-    directory_end = tail_start + start  # the directory ends where its end records start
-    locator = directory_end - _LOCATOR_SIZE
-    if locator >= 0:
-        source.seek(locator)
-        if source.read(4) == _LOCATOR:
-            # The zip reader obeys the 64-bit record when there is one, so the limits are held
-            # against its numbers. It is looked for where the zip reader looks: right in front.
-            directory_end = locator - _END_64.size
-            if directory_end < 0:
-                raise BadWordFile("no 64-bit end record")
-            source.seek(directory_end)
-            record = _END_64.unpack(source.read(_END_64.size))
-            if record[0] != b"PK\x06\x06":
-                raise BadWordFile("no 64-bit end record")
-            claimed, directory_size = record[7], record[8]
-    if claimed == 0xFFFF or directory_size == 0xFFFFFFFF:  # no 64-bit record says how many
-        raise BadWordFile("too many entries")
+    signature, claimed, directory_size, location = record[0], record[4], record[5], record[9]
+    if signature == _END_64:
+        # The record that is obeyed is the one that the locator names, or the one in front of
+        # the locator. Only a file in which they are the same place is accepted.
+        source.seek(location + _END_64_SIZE)
+        locator = source.read(_LOCATOR.size)
+        if len(locator) < _LOCATOR.size or _LOCATOR.unpack(locator)[2] != location:
+            raise BadWordFile("the 64-bit end record is not in front of its locator")
     if claimed * _DIRECTORY_ENTRY > directory_size:
         raise BadWordFile("the directory is too small for its entries")
-    position = directory_end - directory_size
+    position = location - directory_size  # the directory ends where its end records start
     if position < 0:
         raise BadWordFile("the directory is outside the file")
     end = position + directory_size

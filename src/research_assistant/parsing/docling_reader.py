@@ -206,26 +206,37 @@ def _read_other(path: Path, title: str, media_type: str, models_dir: Path | None
         raise DoclingFailed("unsupported type")
     # The stored file has no extension, and Docling tells Word from Markdown by the name.
     name = "document.md" if markdown else "document.docx"
-    source = DocumentStream(name=name, stream=io.BytesIO(path.read_bytes()))
+    data = path.read_bytes()
+    front: list[Block] = []
+    if markdown:
+        front, data = _front_matter(data)
+    source = DocumentStream(name=name, stream=io.BytesIO(data))
     result = _converter(models_dir).convert(source)
     if result.status != ConversionStatus.SUCCESS:
         raise DoclingFailed(f"status {result.status.value}")
-    blocks = _blocks(result.document, markdown=markdown)
-    if markdown:
-        blocks = _front_matter(path) + blocks
+    blocks = front + _blocks(result.document, markdown=markdown)
     return ParsedDocument(title=title, blocks=blocks, page_count=None, reader="docling")
 
 
-def _front_matter(path: Path) -> list[Block]:
-    """The title and authors at the top of a Markdown file: Docling drops them, and they are text
-    of the document, so they come first as they were written, without the lines around them.
-    Docling's own function says whether it drops anything, so nothing comes twice."""
-    text = decode_text(io.BytesIO(path.read_bytes()))
-    if md_backend._strip_frontmatter(text) == text:
-        return []
+def _front_matter(data: bytes) -> tuple[list[Block], bytes]:
+    """The title and authors at the top of a Markdown file, and what Docling is given to read.
+
+    Docling drops them, and they are text of the document, so they come first as they were
+    written, without the lines around them. Docling's own function says whether it drops
+    anything, so nothing comes twice. It also fails on a value that YAML refuses (a date that
+    does not exist), and the file would be called damaged: then the top is taken off here, with
+    an empty line in its place so that nothing after it is taken for a second top."""
+    text = decode_text(io.BytesIO(data))
     found = md_backend._FRONTMATTER_PATTERN.match(text)
-    front = clean_text(found.group(1)).strip() if found else ""
-    return [Block(kind="paragraph", text=front, page=None)] if front else []
+    if found is None:
+        return [], data
+    try:
+        if md_backend._strip_frontmatter(text) == text:
+            return [], data
+    except Exception:
+        data = ("\n" + text[found.end() :]).encode("utf-8")
+    front = clean_text(found.group(1)).strip()
+    return ([Block(kind="paragraph", text=front, page=None)] if front else []), data
 
 
 # ---- from Docling's document to blocks -----------------------------------------------------
@@ -267,19 +278,39 @@ def _header_rows(grid: list[list[Any]]) -> int:
 
 
 def _cell_text(cell: Any, document: DoclingDocument) -> str:
-    """The text of a cell. A table inside the cell (in Word) is not in its text, so the text of
-    that table's cells is put after it."""
+    """The text of a cell. A cell with more than plain text in it (Docling: a rich cell) has a
+    group of what it holds, and its text can lack some of it: a table inside it, the text of a
+    box (a table of one cell, which Docling takes apart), a content control. It can also hold an
+    inner table's text already (HTML). So when there is a table, or the group holds other text
+    than the cell's, the text is taken from the group, once and in its order."""
     if not isinstance(cell, RichTableCell):
         return str(cell.text)
-    parts = [str(cell.text)]
-    nodes = [cell.ref.resolve(document)]
-    while nodes:
-        node = nodes.pop(0)
-        if isinstance(node, TableItem):
-            parts += [_cell_text(inner, document) for inner in node.data.table_cells]
-        else:
-            nodes[:0] = [child.resolve(document) for child in node.children]
+    parts, has_table = _texts_in(cell.ref.resolve(document), document)
+    if not has_table and _bare("".join(parts)) == _bare(cell.text):
+        return str(cell.text)
     return " ".join(parts)
+
+
+def _bare(text: str) -> str:
+    """Without white space and the "$" around an equation, to compare what two texts say."""
+    return "".join(text.split()).replace("$", "")
+
+
+def _texts_in(node: Any, document: DoclingDocument) -> tuple[list[str], bool]:
+    """The texts of a node and of all that is in it, in order, and whether a table is there."""
+    if isinstance(node, TableItem):
+        return [_cell_text(cell, document) for cell in node.data.table_cells], True
+    if isinstance(node, InlineGroup):
+        return [_join_runs(_runs_of(node, document)[0])], False
+    text = getattr(node, "text", "") or ""
+    if not text.strip() and getattr(node, "label", None) == DocItemLabel.FORMULA:
+        text = getattr(node, "orig", "") or ""
+    parts, has_table = [text] if text.strip() else [], False
+    for child in node.children:
+        inner, inner_table = _texts_in(child.resolve(document), document)
+        parts += inner
+        has_table = has_table or inner_table
+    return parts, has_table
 
 
 def _table(item: TableItem, document: DoclingDocument) -> TableData | None:

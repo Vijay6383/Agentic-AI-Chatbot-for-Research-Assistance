@@ -649,3 +649,147 @@ def test_a_file_is_not_called_damaged_when_a_package_cannot_be_imported(
             FIXTURES / name, name, media_type(name), max_pages=1000, on_progress=print
         )
     assert any(record.levelname == "ERROR" for record in caplog.records)
+
+
+@pytest.mark.parametrize("name", ["tables.md", "tables.docx"])
+def test_a_library_that_cannot_be_loaded_is_a_broken_installation(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, name: str
+):
+    block_packages(monkeypatch, "torch:OSError")
+    with caplog.at_level("INFO"), pytest.raises(reader.ReaderUnavailable):
+        reader.read_document(
+            FIXTURES / name, name, media_type(name), max_pages=1000, on_progress=print
+        )
+    errors = [record.getMessage() for record in caplog.records if record.levelname == "ERROR"]
+    assert len(errors) == 1 and "OSError" in errors[0]
+
+
+@pytest.mark.parametrize("value", ["2024-00-00", "2024-13-45"])
+def test_front_matter_with_an_impossible_date_is_kept_and_the_file_is_read(
+    tmp_path: Path, value: str
+):
+    source = f"---\ndate: {value}\n---\n\nText.\n"
+    assert markdown(tmp_path, source) == [
+        ("paragraph", None, f"date: {value}"),
+        ("paragraph", None, "Text."),
+    ]
+
+
+def test_only_the_first_block_is_front_matter_when_its_date_is_impossible(tmp_path: Path):
+    source = "---\ndate: 2024-00-00\n---\n---\nnote: kept\n---\n\nText.\n"
+    texts = [text for _, _, text in markdown(tmp_path, source)]
+    assert texts[0] == "date: 2024-00-00" and texts[-1] == "Text."
+    assert sum("note: kept" in text for text in texts) == 1
+
+
+# ---- tables inside the cells of a table ----------------------------------------------------------
+
+
+def a_table(cell: Any, *texts: str) -> Any:
+    """A table of one row in a cell of a Word table."""
+    table = cell.add_table(rows=1, cols=len(texts))
+    for number, text in enumerate(texts):
+        table.rows[0].cells[number].text = text
+    return table
+
+
+def one_cell(cell: Any) -> None:
+    cell.text = "Plan:"
+    a_table(cell, "only cell text")
+    cell.add_paragraph("after")
+
+
+def one_cell_two_deep(cell: Any) -> None:
+    cell.text = "Plan:"
+    inner = a_table(cell, "level one")
+    a_table(inner.rows[0].cells[0], "level two")
+
+
+def nothing_but_a_box(cell: Any) -> None:
+    a_table(cell, "only")
+
+
+def text_around(cell: Any) -> None:
+    cell.text = "before"
+    a_table(cell, "dose", "5 mg")
+    cell.add_paragraph("after")
+
+
+def two_deep(cell: Any) -> None:
+    cell.text = "top"
+    inner = a_table(cell, "mid", "in")
+    a_table(inner.rows[0].cells[1], "deep", "er")
+    inner.rows[0].cells[1].add_paragraph("end")
+
+
+def content_control(cell: Any) -> None:
+    from docx.oxml import parse_xml
+
+    cell.text = "kept"
+    cell._tc.append(
+        parse_xml(
+            '<w:sdt xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:sdtContent><w:p><w:r><w:t>in a control</w:t></w:r></w:p></w:sdtContent></w:sdt>"
+        )
+    )
+
+
+def detail_cell(path: Path) -> str:
+    """The text of the last cell of the one table of a file (and it is nowhere else)."""
+    blocks = read_with_docling(path).blocks
+    assert [block.kind for block in blocks] == ["table"]
+    table = blocks[0].table
+    assert table is not None
+    return [table.header or [], *table.rows][-1][-1]
+
+
+@pytest.mark.parametrize(
+    ("fill", "expected"),
+    [
+        (one_cell, "Plan: only cell text after"),
+        (one_cell_two_deep, "Plan: level one level two"),
+        (nothing_but_a_box, "only"),
+        (text_around, "before dose 5 mg after"),
+        (two_deep, "top mid in deep er end"),
+        (content_control, "kept in a control"),
+    ],
+)
+def test_a_cell_of_a_word_table_has_all_its_text_once_and_in_order(
+    tmp_path: Path, fill: Callable[[Any], None], expected: str
+):
+    document = docx.Document()
+    table = document.add_table(rows=2, cols=2)
+    for number, text in enumerate(["Name", "Detail", "Row"]):
+        table.rows[number // 2].cells[number % 2].text = text
+    fill(table.rows[1].cells[1])
+    path = tmp_path / "cell.docx"
+    document.save(str(path))
+    assert detail_cell(path) == expected
+
+
+@pytest.mark.parametrize(
+    ("cell", "expected"),
+    [
+        pytest.param(
+            "\n\n| dose | days |\n|---|---|\n| 5 mg | 14 |\n\n",
+            "dose days 5 mg 14",
+            id="a Markdown table",
+        ),
+        pytest.param(
+            "before<table><tr><td>dose</td><td>5 mg</td></tr></table>after",
+            "before dose 5 mg after",
+            id="an HTML table",
+        ),
+        pytest.param(
+            "before<table><tr><td>only</td></tr></table>", "before only", id="an HTML box"
+        ),
+    ],
+)
+def test_a_table_inside_an_html_table_of_a_markdown_file_is_there_once(
+    tmp_path: Path, cell: str, expected: str
+):
+    path = tmp_path / "file.md"
+    path.write_bytes(f"<table><tr><td>x</td><td>{cell}</td></tr></table>\n".encode())
+    table = read_with_docling(path).blocks[0].table
+    assert table is not None
+    assert [table.header or [], *table.rows][-1][-1] == expected

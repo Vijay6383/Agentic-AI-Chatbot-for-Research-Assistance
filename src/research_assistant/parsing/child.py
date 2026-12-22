@@ -93,7 +93,9 @@ def _docling(request: dict[str, Any], channel: TextIO) -> None:
             return
     try:
         from research_assistant.parsing.docling_reader import read_docling
-    except ImportError as error:  # a package of Docling that is missing or broken
+    except Exception as error:
+        # No file has been looked at here, so whatever goes wrong is the installation: a package
+        # that is missing (ImportError), or a library that cannot be loaded (OSError).
         _send_error(channel, SETUP, type(error).__name__)
         return
 
