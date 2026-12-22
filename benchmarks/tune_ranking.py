@@ -3,8 +3,9 @@
     uv run python -m benchmarks.tune_ranking
 
 The app's search runs once per question in the mode "hybrid_rerank"; every variant is then worked
-out from the places each of the 20 results had after each stage. It reads SciFact's training and
-NFCorpus's development questions only, never a test question. Services as for ``run_search``.
+out from the places each of the 20 results had after each stage. It asks all practice questions:
+SciFact's training and NFCorpus's development questions, never a test question. Services as for
+``run_search``.
 """
 
 import argparse
@@ -60,6 +61,8 @@ VARIANTS: dict[str, Callable[[Found], tuple[Any, ...]]] = {
     **{_vote_name(k, n): _voted(k, n) for k in (60, 10) for n in (1, 2)},
 }
 CHOSEN = _vote_name(VOTE_K, RERANKER_VOTES)  # what the app does
+# The choice was between this and the reranking model counting the other of once and twice.
+_OTHER_WEIGHT = _vote_name(VOTE_K, 3 - RERANKER_VOTES)
 _PERMUTATIONS = 100_000
 _SEED = 20261222
 
@@ -120,7 +123,7 @@ def summary(scores: dict[str, list[float]]) -> dict[str, Any]:
         "ndcg@10": {name: round(statistics.fmean(values), 4) for name, values in scores.items()},
         "p_of_chosen_against": {
             other: round(randomization_test(scores[CHOSEN], scores[other]), 4)
-            for other in ("hybrid", "reranker alone")
+            for other in ("hybrid", "reranker alone", _OTHER_WEIGHT)
         },
     }
 
@@ -154,7 +157,7 @@ def main(arguments: list[str] | None = None) -> None:
     result: dict[str, Any] = {
         "date": datetime.now(UTC).strftime("%Y-%m-%dT%H:%MZ"),
         "commit": commit(),
-        "questions": "practice questions: SciFact train, NFCorpus dev; never test questions",
+        "questions": "all practice questions: SciFact train, NFCorpus dev; never test questions",
         "chosen": CHOSEN,
         "permutations": _PERMUTATIONS,
         "hardware": hardware(),

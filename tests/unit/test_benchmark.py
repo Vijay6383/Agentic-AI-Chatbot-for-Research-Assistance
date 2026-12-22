@@ -219,19 +219,17 @@ def fake_files(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, judged: dict[str
 
 
 @pytest.mark.parametrize(("dataset", "file"), [("scifact", "train.tsv"), ("nfcorpus", "dev.tsv")])
-def test_practice_questions_are_300_of_the_practice_file_the_same_every_time(
+def test_the_practice_questions_are_all_of_the_practice_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dataset: str, file: str
 ):
     practice = [f"q{n}" for n in range(350)]
-    judged = {file: practice, "test.tsv": ["q399"]}
-    fake_files(monkeypatch, tmp_path, judged)
-    first = beir.load_practice(dataset, tmp_path)
-    judged[file] = practice[::-1]
-    again = beir.load_practice(dataset, tmp_path)
+    read = fake_files(monkeypatch, tmp_path, {file: practice, "test.tsv": ["q399"]})
 
-    assert len(first.questions) == 300 and set(first.questions) <= set(practice)
-    assert list(first.questions) == list(again.questions)
-    assert len(first.corpus) == 400  # every document: only the questions are sampled
+    data = beir.load_practice(dataset, tmp_path)
+
+    assert list(data.questions) == practice and list(data.relevant) == practice
+    assert len(data.corpus) == 400
+    assert read == [file, "test.tsv"]  # the test questions only to be sure none is among them
 
 
 def test_a_practice_question_that_is_also_a_test_question_stops_the_tuning(
@@ -240,7 +238,7 @@ def test_a_practice_question_that_is_also_a_test_question_stops_the_tuning(
     fake_files(
         monkeypatch,
         tmp_path,
-        {"train.tsv": [f"q{n}" for n in range(350)], "test.tsv": ["q7"]},
+        {"train.tsv": [f"q{n}" for n in range(10)], "test.tsv": ["q7"]},
     )
     with pytest.raises(ValueError, match="q7"):
         beir.load_practice("scifact", tmp_path)
@@ -287,6 +285,19 @@ def test_the_paired_randomization_test():
     assert tune_ranking.randomization_test(first, second) == tune_ranking.randomization_test(
         first, second
     )
+
+
+def test_the_chosen_variant_is_compared_with_hybrid_the_reranker_and_the_other_weight():
+    scores = {name: [0.5, 0.25] for name in tune_ranking.VARIANTS}
+
+    compared = tune_ranking.summary(scores)["p_of_chosen_against"]
+
+    once, twice = (
+        "vote, k = 10, reranker counts once",
+        "vote, k = 10, reranker counts 2 times",
+    )
+    assert tune_ranking.CHOSEN in (once, twice)
+    assert set(compared) == {"hybrid", "reranker alone", once, twice} - {tune_ranking.CHOSEN}
 
 
 def measured(ndcg: dict[str, float]) -> dict:

@@ -10,14 +10,13 @@ import hashlib
 import random
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
 
 SMALL_QUESTIONS = 100
 SMALL_DOCUMENTS = 1000
-PRACTICE_QUESTIONS = 300
 ATTEMPTS = 3  # of a download: one bad answer of the server should not fail a build
 RETRY_PAUSE_SECONDS = 2
 _SEED = 20261222  # never change it: another sample has other scores than the baseline's
@@ -163,18 +162,13 @@ def load(name: str, folder: Path) -> Dataset:
 
 
 def load_practice(name: str, folder: Path) -> Dataset:
-    """``scifact`` or ``nfcorpus`` with 300 practice questions instead of the test questions
-    (SciFact's training and NFCorpus's development questions), drawn with a fixed seed."""
+    """``scifact`` or ``nfcorpus`` with all its practice questions instead of the test questions:
+    SciFact's training and NFCorpus's development questions."""
     data = _read(name, folder, PRACTICE[name])
     tested = {question for question, _, _ in _judgments(folder, DATASETS[name][2])}
     if tested & set(data.questions):
         raise ValueError(f"test questions among the practice ones: {tested & set(data.questions)}")
-    drawn = random.Random(_SEED).sample(sorted(data.questions), PRACTICE_QUESTIONS)
-    return replace(
-        data,
-        questions={q: data.questions[q] for q in sorted(drawn)},
-        relevant={q: data.relevant[q] for q in sorted(drawn)},
-    )
+    return data
 
 
 def _fetched(folder: Path, file: File) -> Path:
