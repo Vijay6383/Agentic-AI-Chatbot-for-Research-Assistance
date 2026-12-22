@@ -9,10 +9,11 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi.testclient import TestClient
 from qdrant_client import QdrantClient
-from service_support import FrozenTime, drain_jobs
+from service_support import FrozenTime, drain_jobs, waiting_for_a_lock
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 from test_api_edges import app_index, count_points
+from test_job_worker import wait_for
 from test_thin_path import upload
 
 from research_assistant.config import get_settings
@@ -95,18 +96,22 @@ def test_two_retries_of_the_same_failed_document_at_once_queue_one_job(
     db.commit()
     jobs_before = db.scalar(select(func.count()).select_from(Job))
 
-    # Make both calls start before either has taken the row.
-    both_started = threading.Barrier(2, timeout=10)
+    # Both calls read the document before either has changed it, if the row is not locked: the
+    # first one waits after reading until the second has read too, or is seen waiting for the lock.
     real_owned = DocumentService._owned
-    waited: set[int] = set()
+    read: list[int] = []
+    order = threading.Lock()
 
-    def owned_after_both_started(*args: Any) -> Document:
-        if threading.get_ident() not in waited:
-            waited.add(threading.get_ident())
-            both_started.wait()
-        return real_owned(*args)
+    def owned_and_wait_for_the_other(*args: Any) -> Document:
+        document = real_owned(*args)
+        with order:
+            read.append(threading.get_ident())
+            first = len(read) == 1
+        if first:
+            wait_for(lambda: len(read) == 2 or waiting_for_a_lock(), "the other call")
+        return document
 
-    monkeypatch.setattr(DocumentService, "_owned", staticmethod(owned_after_both_started))
+    monkeypatch.setattr(DocumentService, "_owned", staticmethod(owned_and_wait_for_the_other))
     results: list[Document] = []
     threads = [
         threading.Thread(target=lambda: results.append(service.retry(user.id, document.id)))

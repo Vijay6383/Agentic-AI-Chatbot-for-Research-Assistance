@@ -16,6 +16,7 @@ import logging
 import signal
 import threading
 import traceback
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
@@ -29,7 +30,7 @@ from research_assistant.api.database import (
     is_connection_failure,
 )
 from research_assistant.config import Settings, get_settings, settings_or_exit
-from research_assistant.db.models import Job, JobStatus
+from research_assistant.db.models import Job
 from research_assistant.db.session import get_engine, session_scope
 from research_assistant.documents.storage import FileStore
 from research_assistant.errors import safe_reason
@@ -85,7 +86,14 @@ def _heartbeat(job: Job, lost: threading.Event, finished: threading.Event, inter
             complained = False
 
 
-def _fail(job: Job, handler: JobHandler, message: str, *, permanent: bool) -> None:
+def _fail(
+    job: Job, handler: JobHandler, message: str, services: Services, *, permanent: bool
+) -> None:
+    """The attempt failed. When the job fails for good, the document's data is tidied first,
+    while the job is still ours: nobody can retry before that is over. Then, in one transaction,
+    the job and the document are marked failed."""
+    if handler.tidy_before_failure is not None and queue.fails_for_good(job, permanent=permanent):
+        _tidy(job, handler.tidy_before_failure, services)
     on_failed = None
     if handler.failed is not None:
         failed = handler.failed
@@ -94,12 +102,13 @@ def _fail(job: Job, handler: JobHandler, message: str, *, permanent: bool) -> No
         queue.fail(session, job, message, permanent=permanent, on_failed=on_failed)
 
 
-def _tidy(job: Job, handler: JobHandler, services: Services) -> None:
-    if job.status == JobStatus.FAILED and handler.tidy_after_failure is not None:
-        try:
-            handler.tidy_after_failure(job, services)
-        except Exception as error:
-            logger.warning("Could not tidy up after job %s: %s", job.id, safe_reason(error))
+def _tidy(job: Job, tidy: Callable[[Job, Services], None], services: Services) -> None:
+    with session_scope() as session:
+        queue.require_owner(session, job)  # a run that lost its job tidies nothing
+    try:
+        tidy(job, services)
+    except Exception as error:  # the document fails all the same: it cannot be searched
+        logger.warning("Could not tidy up after job %s: %s", job.id, safe_reason(error))
 
 
 def _settle(
@@ -120,17 +129,15 @@ def _settle(
                     queue.give_back(session, job)
             # else: another worker owns the job now, and this run has changed nothing
         elif isinstance(error, PermanentError):
-            _fail(job, handler, str(error), permanent=True)
+            _fail(job, handler, str(error), services, permanent=True)
         else:
             logger.warning(
                 "Job %s (%s) failed at attempt %s: %s at %s",
                 job.id, job.kind, job.attempts, safe_reason(error), _where(error),
             )  # fmt: skip
-            _fail(job, handler, GENERIC_FAILURE, permanent=False)
+            _fail(job, handler, GENERIC_FAILURE, services, permanent=False)
     except queue.LostJob:
         logger.info("Job %s was taken over before it ended; this run changes nothing", job.id)
-        return
-    _tidy(job, handler, services)
 
 
 def execute(
@@ -186,8 +193,7 @@ def settle_exhausted(job: Job, services: Services) -> None:
             queue.finish(session, job)
         return
     logger.warning("Job %s (%s) is given up: its worker died in every attempt", job.id, job.kind)
-    _fail(job, handler, GENERIC_FAILURE, permanent=True)
-    _tidy(job, handler, services)
+    _fail(job, handler, GENERIC_FAILURE, services, permanent=True)
 
 
 def run_next(

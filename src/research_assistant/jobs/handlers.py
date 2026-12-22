@@ -30,6 +30,7 @@ from research_assistant.db.models import (
     DocumentStatus,
     Job,
     JobKind,
+    JobStatus,
 )
 from research_assistant.db.session import session_scope
 from research_assistant.documents.storage import FileStore
@@ -84,9 +85,11 @@ class Run:
 class JobHandler:
     run: Callable[[Job, Run], None]
     # In the transaction that marks the job failed for good: tell the document.
-    failed: Callable[[Session, Job, str], None] | None = None
-    # Right after that: tidy up what cannot be done in the transaction. May fail; is logged.
-    tidy_after_failure: Callable[[Job, Services], None] | None = None
+    # It returns whether it did: False when there was nothing to fail (the job is then done).
+    failed: Callable[[Session, Job, str], bool] | None = None
+    # Just before that, while the job is still owned (no retry can start before it is over): tidy
+    # up what cannot be done in the transaction. May fail; is logged, and the failure goes on.
+    tidy_before_failure: Callable[[Job, Services], None] | None = None
     # For a job that ran out of attempts without ending (it kills its worker). Returns True when
     # there is nothing left to do (the document is gone), so the job is simply done.
     abandon: Callable[[Job, Services], bool] | None = None
@@ -99,6 +102,36 @@ def forget_document_data(services: Services, document_id: UUID) -> None:
     """Remove the vectors and the file of a document. Safe to run twice."""
     services.index.remove_document(document_id)
     services.store.delete(document_id)
+
+
+def queue_removal(session: Session, document_id: UUID) -> None:
+    """Queue a delete job for a document, unless one is waiting already: the handler copes with
+    a document that is gone, and never gives up. Used when a cleanup could not be done."""
+    waiting = session.scalar(
+        select(Job.id)
+        .where(
+            Job.document_id == document_id,
+            Job.kind == JobKind.DELETE,
+            Job.status == JobStatus.QUEUED,
+        )
+        .limit(1)
+    )
+    if waiting is None:
+        queue.enqueue(session, JobKind.DELETE, document_id)
+
+
+def forget_or_queue_removal(services: Services, document_id: UUID) -> None:
+    """Remove the data of a document that is gone or being deleted. When that fails (Qdrant is
+    away), a delete job is queued to do it later: nobody else would."""
+    try:
+        forget_document_data(services, document_id)
+    except Exception as error:
+        logger.warning("Could not remove the data of a deleted document: %s", safe_reason(error))
+        try:
+            with session_scope() as session:
+                queue_removal(session, document_id)
+        except Exception as queue_error:
+            logger.warning("Could not queue its removal: %s", safe_reason(queue_error))
 
 
 def _document_is_gone_or_deleting(document_id: UUID) -> bool:
@@ -124,14 +157,17 @@ def _begin(job: Job) -> tuple[UUID, str] | None:
         return document.user_id, document.filename
 
 
-def _set_progress(job: Job, percent: int) -> None:
+def _set_progress(job: Job, percent: int) -> bool:
+    """Show the progress. Returns False when the document is no longer "processing" (it was
+    deleted meanwhile): there is no point going on."""
     with session_scope() as session:
         queue.require_owner(session, job)  # a run that lost its job changes nothing
-        session.execute(
+        changed = session.execute(
             update(Document)
             .where(Document.id == job.document_id, Document.status == DocumentStatus.PROCESSING)
             .values(progress=percent)
-        )
+        ).rowcount  # type: ignore[attr-defined]
+    return bool(changed)
 
 
 def _read(path: Any, title: str) -> ParsedDocument:
@@ -190,7 +226,7 @@ def _mark_ready(job: Job, services: Services, parsed: ParsedDocument) -> None:
             )
         ).rowcount  # type: ignore[attr-defined]
     if not changed and _document_is_gone_or_deleting(job.document_id):
-        forget_document_data(services, job.document_id)
+        forget_or_queue_removal(services, job.document_id)
 
 
 def process(job: Job, run: Run) -> None:
@@ -204,13 +240,15 @@ def process(job: Job, run: Run) -> None:
         _process(job, run)
     except queue.LostJob:
         if _document_is_gone_or_deleting(job.document_id):
-            try:
-                forget_document_data(run.services, job.document_id)
-            except Exception as error:
-                logger.warning(
-                    "Could not remove the data of a deleted document: %s", safe_reason(error)
-                )
+            forget_or_queue_removal(run.services, job.document_id)
         raise
+
+
+def _document_went_away(job: Job, services: Services) -> None:
+    """The document was deleted while it was processed: stop here and remove what this run
+    wrote. The job is done; the delete job does the rest."""
+    if _document_is_gone_or_deleting(job.document_id):
+        forget_or_queue_removal(services, job.document_id)
 
 
 def _process(job: Job, run: Run) -> None:
@@ -218,7 +256,7 @@ def _process(job: Job, run: Run) -> None:
     begun = _begin(job)
     if begun is None:
         if _document_is_gone_or_deleting(job.document_id):
-            forget_document_data(services, job.document_id)  # what an earlier run may have left
+            forget_or_queue_removal(services, job.document_id)  # what an earlier run left
         return
     user_id, filename = begun
     path = services.store.path(job.document_id)
@@ -226,13 +264,17 @@ def _process(job: Job, run: Run) -> None:
         raise PermanentError(FILE_MISSING)
     run.check()
     parsed = _read(path, filename)
-    _set_progress(job, 15)
+    if not _set_progress(job, 15):
+        _document_went_away(job, services)
+        return
     chunks = chunk_fixed(parsed, services.embedder.count_tokens)
     if not chunks:
         raise PermanentError(NO_TEXT)
     run.check()
     _replace_chunks(job, user_id, services.settings.chunker, chunks)
-    _set_progress(job, 25)
+    if not _set_progress(job, 25):
+        _document_went_away(job, services)
+        return
     for start in range(0, len(chunks), EMBED_BATCH):
         run.check()
         services.index.add(
@@ -242,31 +284,42 @@ def _process(job: Job, run: Run) -> None:
             chunks=chunks[start : start + EMBED_BATCH],
         )
         done = min(start + EMBED_BATCH, len(chunks))
-        _set_progress(job, 25 + 70 * done // len(chunks))
+        if not _set_progress(job, 25 + 70 * done // len(chunks)):
+            _document_went_away(job, services)
+            return
     run.check()
     _mark_ready(job, services, parsed)
 
 
-def _process_failed(session: Session, job: Job, message: str) -> None:
-    session.execute(
+def _process_failed(session: Session, job: Job, message: str) -> bool:
+    """Mark the document failed, and only then remove its chunks. A document that is ready (its
+    run made it ready and died before the job was marked done), gone or being deleted is not
+    touched: returns False, and the job is done."""
+    changed = session.execute(
         update(Document)
         .where(
             Document.id == job.document_id,
             Document.status.in_([DocumentStatus.QUEUED, DocumentStatus.PROCESSING]),
         )
         .values(status=DocumentStatus.FAILED, progress=0, error=message)
-    )
-    session.execute(delete(Chunk).where(Chunk.document_id == job.document_id))
+    ).rowcount  # type: ignore[attr-defined]
+    if changed:
+        session.execute(delete(Chunk).where(Chunk.document_id == job.document_id))
+    return bool(changed)
 
 
 def _process_tidy(job: Job, services: Services) -> None:
-    """A failed document keeps its file (a retry needs it) but leaves nothing in the index."""
-    services.index.remove_document(job.document_id)
+    """Before the document is marked failed: nothing of it stays in the index. A failed document
+    keeps its file (a retry needs it). A document that is ready keeps everything."""
+    with session_scope() as session:
+        status = session.scalar(select(Document.status).where(Document.id == job.document_id))
+    if status in (DocumentStatus.QUEUED, DocumentStatus.PROCESSING):
+        services.index.remove_document(job.document_id)
 
 
 def _process_abandon(job: Job, services: Services) -> bool:
     if _document_is_gone_or_deleting(job.document_id):
-        forget_document_data(services, job.document_id)
+        forget_or_queue_removal(services, job.document_id)
         return True
     return False
 
@@ -283,6 +336,9 @@ def delete_document(job: Job, run: Run) -> None:
     services.store.delete(job.document_id)
     run.check()
     with session_scope() as session:
+        # Lock the document first: an answer that cites it and is being saved right now finishes
+        # (and is blanked below) before this goes on, or has not cited it by then.
+        session.execute(select(Document.id).where(Document.id == job.document_id).with_for_update())
         session.execute(
             update(Citation).where(Citation.document_id == job.document_id).values(excerpt=None)
         )
@@ -297,7 +353,7 @@ HANDLERS: dict[str, JobHandler] = {
     JobKind.PROCESS: JobHandler(
         run=process,
         failed=_process_failed,
-        tidy_after_failure=_process_tidy,
+        tidy_before_failure=_process_tidy,
         abandon=_process_abandon,
     ),
     JobKind.DELETE: JobHandler(run=delete_document),

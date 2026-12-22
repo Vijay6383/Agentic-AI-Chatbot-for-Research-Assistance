@@ -95,8 +95,11 @@ def claim(session: Session, lease_seconds: int = LEASE_SECONDS) -> Job | None:
 
 
 def claim_exhausted(session: Session, lease_seconds: int = LEASE_SECONDS) -> Job | None:
-    """Take a running job whose lease ran out after its last attempt. Its attempts are not
-    increased. The caller settles it (the document is gone: done; otherwise ``fail``)."""
+    """Take a running job whose lease ran out after its last attempt. The caller settles it (the
+    document is gone or ready: done; otherwise ``fail``).
+
+    The attempts used stay the same, but the ownership number moves on (``attempts`` and
+    ``gave_back`` both go up by one): a third run that is still alive has lost the job."""
     moment = now()
     job = session.scalars(
         select(Job)
@@ -108,6 +111,8 @@ def claim_exhausted(session: Session, lease_seconds: int = LEASE_SECONDS) -> Job
     if job is None:
         session.rollback()
         return None
+    job.attempts += 1
+    job.gave_back += 1
     job.lease_until = moment + timedelta(seconds=lease_seconds)
     session.commit()
     return job
@@ -159,17 +164,25 @@ def give_back(session: Session, job: Job) -> None:
     job.status = JobStatus.QUEUED
 
 
+def fails_for_good(job: Job, *, permanent: bool) -> bool:
+    """Whether ``fail`` would end this job for good (and not queue it again)."""
+    if job.kind == JobKind.DELETE:
+        return False
+    return permanent or attempts_used(job) >= MAX_ATTEMPTS
+
+
 def fail(
     session: Session,
     job: Job,
     message: str,
     *,
     permanent: bool,
-    on_failed: Callable[[Session], None] | None = None,
+    on_failed: Callable[[Session], bool] | None = None,
 ) -> None:
     """The attempt failed. Unless ``permanent``, the job is queued again after a pause (30 s,
     then 120 s) while attempts are left; after the last one it has failed for good, and then
-    ``on_failed`` runs in the same transaction (the document is marked failed there).
+    ``on_failed`` runs in the same transaction (the document is marked failed there). When it
+    returns False there was nothing to fail (the document is ready, or gone): the job is done.
 
     A delete job never fails for good: after its last attempt it waits longer between tries.
     """
@@ -187,7 +200,8 @@ def fail(
         current.run_after = now() + timedelta(seconds=pause)
     else:
         current.status = JobStatus.FAILED
-        if on_failed is not None:
-            on_failed(session)
+        if on_failed is not None and not on_failed(session):
+            current.status = JobStatus.DONE
+            current.error = None
     session.commit()
     job.status, job.error, job.run_after = current.status, current.error, current.run_after

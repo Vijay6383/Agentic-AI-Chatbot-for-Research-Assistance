@@ -14,7 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 from qdrant_client import QdrantClient
 from service_support import FrozenTime, drain_jobs, services_for
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 from test_api_edges import FlakyQdrant, count_points
 from test_thin_path import ask, upload
@@ -171,6 +171,8 @@ def test_a_job_that_another_worker_holds_locked_is_skipped_not_waited_for(
     first = job_of(db, new_document(user, b"One.\n", "one.txt"))
     second = job_of(db, new_document(user, b"Two.\n", "two.txt"))
     with OrmSession(get_engine()) as holder, OrmSession(get_engine()) as other:
+        # Without SKIP LOCKED the claim would wait for the lock for ever: fail instead of hang.
+        other.execute(text("SET lock_timeout = '2s'"))
         held = holder.scalars(
             select(Job).where(Job.id == first.id).with_for_update()
         ).one()  # another worker is in the middle of claiming it
@@ -226,7 +228,7 @@ def test_a_job_whose_lease_ran_out_after_its_last_attempt_is_not_claimed_again(
     assert queue.claim(db) is None  # not a fourth time
     assert run_next(services) is True  # it is settled instead
     job = job_of(db, document)
-    assert (job.status, job.attempts) == ("failed", 3)
+    assert (job.status, queue.attempts_used(job)) == ("failed", 3)  # still three attempts used
     failed = reload(db, document)
     assert failed.status == "failed" and failed.error == GENERIC_FAILURE
     assert run_next(services) is False

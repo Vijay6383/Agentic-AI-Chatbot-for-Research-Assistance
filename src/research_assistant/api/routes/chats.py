@@ -12,6 +12,8 @@ from research_assistant.db.models import (
     Chat,
     Citation,
     CitationKind,
+    Document,
+    DocumentStatus,
     Message,
     MessageRole,
     MessageStatus,
@@ -40,6 +42,21 @@ def _message_out(message: Message, citations: list[Citation]) -> MessageOut:
         created_at=message.created_at,
         citations=[CitationOut.model_validate(c) for c in citations],
     )
+
+
+def _documents_still_there(session: Session, ids: set[UUID]) -> set[UUID]:
+    """Lock the cited documents against deletion until this answer is saved (``FOR KEY SHARE``,
+    in a fixed order), and say which of them are neither gone nor being deleted. A deletion that
+    comes later waits for this transaction and then blanks the excerpts it saved."""
+    if not ids:
+        return set()
+    rows = session.execute(
+        select(Document.id)
+        .where(Document.id.in_(sorted(ids)), Document.status != DocumentStatus.DELETING)
+        .order_by(Document.id)
+        .with_for_update(key_share=True)
+    )
+    return {row.id for row in rows}
 
 
 @router.post("", response_model=ChatOut, status_code=201)
@@ -111,18 +128,22 @@ def ask(
         )
         session.add(reply)
         session.flush()
+        alive = _documents_still_there(session, {hit.document_id for _, hit in answer.cited})
         citations = [
             Citation(
                 message_id=reply.id,
                 marker=marker,
                 kind=CitationKind.DOCUMENT,
-                document_id=hit.document_id,
+                # A document that was deleted (or is being deleted) while the answer was made is
+                # still named, but keeps neither its ID nor its text.
+                document_id=hit.document_id if hit.document_id in alive else None,
                 filename=hit.filename,
                 page_start=hit.page_start,
                 page_end=hit.page_end,
                 section=hit.section,
                 label=hit.label,
-                excerpt=hit.text,  # the original text from Postgres, not what the model saw
+                # the original text from Postgres, not what the model saw
+                excerpt=hit.text if hit.document_id in alive else None,
                 ranks=asdict(hit.ranks),
             )
             for marker, hit in answer.cited

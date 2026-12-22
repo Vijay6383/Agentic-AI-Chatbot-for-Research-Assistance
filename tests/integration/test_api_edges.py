@@ -445,6 +445,36 @@ def test_a_request_that_shared_a_failed_attempt_is_answered_like_the_one_that_ma
     )
 
 
+def test_an_unexpected_answer_from_qdrant_gives_the_same_503_to_the_request_that_tried():
+    """The request that sets the index up gets the error itself, the ones that waited for it get
+    ``IndexUnavailable``: both are answered the same way."""
+    from httpx import Headers
+    from qdrant_client.http.exceptions import UnexpectedResponse
+
+    app = create_app()
+
+    @app.get("/leader")
+    def leader() -> None:
+        raise UnexpectedResponse(503, "Error", b"Service internal error", Headers())
+
+    @app.get("/follower")
+    def follower() -> None:
+        raise deps.IndexUnavailable(UnexpectedResponse(503, "Error", b"x", Headers()))
+
+    client = TestClient(app, raise_server_exceptions=False)
+    answers = [
+        (r.status_code, only_message(r)) for r in (client.get("/leader"), client.get("/follower"))
+    ]
+    assert (
+        answers[0]
+        == answers[1]
+        == (
+            503,
+            "The search index (Qdrant) is not reachable. Start it and try again.",
+        )
+    )
+
+
 def test_programs_that_start_together_take_turns_migrating(db: Session):
     holder = get_engine().connect().execution_options(isolation_level="AUTOCOMMIT")
     holder.execute(text("SELECT pg_advisory_lock(:key)"), {"key": _MIGRATION_LOCK_KEY})

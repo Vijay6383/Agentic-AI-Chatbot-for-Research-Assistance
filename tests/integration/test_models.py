@@ -1,3 +1,4 @@
+import uuid
 from datetime import timedelta
 
 import pytest
@@ -184,3 +185,53 @@ def test_the_document_ids_of_jobs_and_citations_are_indexed(db):
     }
     assert "ix_jobs_document_id" in names["jobs"]
     assert "ix_citations_document_id" in names["citations"]
+
+
+def test_upgrading_queues_a_job_for_every_unfinished_document_without_one(db):
+    """The version before this one processed inside the request, so a document left "queued" or
+    "processing" by a stopped API has no job and would stay unfinished for ever."""
+    db.close()
+    command.downgrade(alembic_config(), "0001")
+    ids = {
+        name: uuid.uuid4()
+        for name in ("queued", "processing", "has_job", "ready", "failed", "old_job_done")
+    }
+    try:
+        with get_engine().begin() as connection:
+            user_id = uuid.uuid4()
+            connection.execute(
+                text(
+                    "INSERT INTO users (id, email, password_hash) VALUES (:i, 'a@example.com', 'x')"
+                ),
+                {"i": user_id},
+            )
+            for name, document_id in ids.items():
+                status = {"has_job": "processing", "old_job_done": "processing"}.get(name, name)
+                connection.execute(
+                    text(
+                        "INSERT INTO documents (id, user_id, filename, content_hash, media_type, "
+                        "size_bytes, status) VALUES (:i, :u, :n, :n, 'text/plain', 1, :s)"
+                    ),
+                    {"i": document_id, "u": user_id, "n": name, "s": status},
+                )
+            for name, status in (("has_job", "queued"), ("old_job_done", "done")):
+                connection.execute(
+                    text(
+                        "INSERT INTO jobs (id, kind, document_id, status) "
+                        "VALUES (gen_random_uuid(), 'process', :d, :s)"
+                    ),
+                    {"d": ids[name], "s": status},
+                )
+    finally:
+        upgrade_database()
+    with get_engine().connect() as connection:
+        queued = {
+            row.document_id
+            for row in connection.execute(
+                text("SELECT document_id FROM jobs WHERE kind = 'process' AND status = 'queued'")
+            )
+        }
+        total = connection.scalar(text("SELECT count(*) FROM jobs"))
+    # A job for the two that had none, one more for the one whose job had ended, the old one kept.
+    assert queued == {ids["queued"], ids["processing"], ids["has_job"], ids["old_job_done"]}
+    assert total == 5  # nothing for the ready and the failed document, none twice

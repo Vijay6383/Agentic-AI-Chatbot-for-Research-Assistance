@@ -465,3 +465,83 @@ def test_a_document_that_cannot_be_deleted_shows_why_at_its_own_place(api: StubA
     app.button(key="delete-1").click().run()
     app.button(key="confirm-1").click().run()
     assert "Error: Not *now*." in texts(app) and "paper.pdf\n2 pages, ready" in texts(app)
+
+
+# ---- the list and a running question ----------------------------------------------------------
+
+
+def test_a_question_is_not_dropped_when_the_last_document_finishes_during_the_run(api: StubApi):
+    """A whole run used to read the list twice (the sidebar, then the list itself). When the
+    last document finished between the two reads, a rerun came before the question was asked."""
+    reads = {"processing_left": 99}
+
+    def documents(request: Any) -> Any:
+        state = "processing" if reads["processing_left"] > 0 else "ready"
+        reads["processing_left"] -= 1
+        return json_reply(200, [{**DOCUMENT, "status": state, "progress": 50}])
+
+    api.route("GET", "/documents", documents)
+    app = open_screen()  # something is still being processed
+
+    def list_reads() -> int:
+        return len([r for r in api.requests if r.method == "GET" and r.path == "/documents"])
+
+    reads["processing_left"] = 1  # the first read of the next run says so, the second would not
+    before = list_reads()
+    ask(app, "What was the dropout rate?")
+    asked = [r.path for r in api.requests if r.method == "POST" and "/messages" in r.path]
+    assert len(asked) == 1  # the question was sent, not dropped by a rerun
+    assert list_reads() - before == 1  # and a whole run reads the list once
+    assert [m.name for m in app.chat_message] == ["user", "assistant"]
+
+
+def test_buttons_of_the_list_never_ask_for_a_rerun_of_the_fragment(
+    api: StubApi, monkeypatch: pytest.MonkeyPatch
+):
+    """``st.rerun(scope="fragment")`` raises in a whole run, and Streamlit merges a click in the
+    list with a whole run that is already waiting. The state is changed in callbacks instead."""
+    scopes: list[str] = []
+    real = st.rerun
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        scopes.append(kwargs.get("scope", "app"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(st, "rerun", spy)
+    api.documents.append(DOCUMENT)
+    app = open_screen()
+    app.button(key="delete-1").click().run()
+    assert app.session_state["confirm_delete"] == "1"
+    app.button(key="cancel-1").click().run()
+    assert "confirm_delete" not in app.session_state
+    app.button(key="delete-1").click().run()
+    app.button(key="confirm-1").click().run()
+    assert "confirm_delete" not in app.session_state
+    assert "fragment" not in scopes
+
+
+def test_a_message_about_one_document_stays_until_the_next_action_on_it(api: StubApi):
+    api.documents += [
+        DOCUMENT,
+        {**DOCUMENT, "id": "2", "filename": "other.pdf"},
+    ]
+    api.route("DELETE", r"/documents/[^/]+", lambda r: json_reply(500, {"message": "Not now."}))
+    app = open_screen()
+    app.button(key="delete-1").click().run()
+    app.button(key="confirm-1").click().run()
+    assert texts(app).count("Error: Not now.") == 1
+    app.run()  # the list is drawn again (it is every 2 s while another document is unfinished)
+    assert texts(app).count("Error: Not now.") == 1  # the message is still there
+    app.button(key="delete-2").click().run()  # an action on another document does not clear it
+    assert texts(app).count("Error: Not now.") == 1
+    app.button(key="delete-1").click().run()  # the next action on this one does
+    assert "Error: Not now." not in texts(app)
+    assert "Delete paper.pdf? This cannot be undone." in texts(app)
+
+
+def test_a_citation_without_a_passage_has_no_empty_expander(api: StubApi):
+    api.documents.append(DOCUMENT)
+    api.passage = None
+    app = ask(open_screen(), "What?")
+    assert "[1] paper.pdf, pages 1-2" in texts(app) or any("[1] paper.pdf" in t for t in texts(app))
+    assert not app.expander

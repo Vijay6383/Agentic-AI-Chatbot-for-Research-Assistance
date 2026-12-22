@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 from qdrant_client.http.exceptions import ResponseHandlingException
-from service_support import FrozenTime
+from service_support import FrozenTime, waiting_for_a_lock
 from sqlalchemy import select, text, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
@@ -85,9 +85,16 @@ class Block:
         monkeypatch.setattr(ChunkIndex, "add", add_after_blocking)
 
     def run_in_thread(
-        self, services: Services, stop: threading.Event | None = None
+        self,
+        services: Services,
+        stop: threading.Event | None = None,
+        *,
+        beat: float = 0.01,
     ) -> threading.Thread:
-        thread = threading.Thread(target=lambda: run_next(services, stop, heartbeat_seconds=0.01))
+        """``beat`` is how often the run's lease is extended. In production it is 60 s, so a run
+        that lost its job is told by the beat only much later: with a long ``beat`` the checks
+        in the handlers are what protects the data, and the test shows it."""
+        thread = threading.Thread(target=lambda: run_next(services, stop, heartbeat_seconds=beat))
         thread.start()
         assert self.inside.wait(WAIT)
         return thread
@@ -113,7 +120,7 @@ def test_a_run_that_lost_its_job_changes_nothing_and_removes_nothing(
     monkeypatch.setattr(
         ChunkIndex, "remove_document", lambda self, i: (removed.append(i), real_remove(self, i))
     )
-    thread = block.run_in_thread(services)  # attempt 1 is embedding ...
+    thread = block.run_in_thread(services, beat=3600)  # attempt 1 is embedding ...
     frozen_time.advance(queue.LEASE_SECONDS + 1)
     new_owner = take_over(db, document)  # ... and its lease has run out: attempt 2 owns the job
     assert new_owner.attempts == 2
@@ -636,7 +643,7 @@ def test_a_lost_run_does_not_bring_back_the_chunks_of_a_failed_document(
         return real_chunk(*args, **kwargs)
 
     monkeypatch.setattr(handlers, "chunk_fixed", chunk_after_blocking)
-    thread = threading.Thread(target=lambda: run_next(services, heartbeat_seconds=0.01))
+    thread = threading.Thread(target=lambda: run_next(services, heartbeat_seconds=3600))
     thread.start()
     assert inside.wait(WAIT)
     new_owner = take_over(db, document)
@@ -685,3 +692,139 @@ def test_the_worker_log_shows_only_the_worker(monkeypatch: pytest.MonkeyPatch):
         httpx_log.setLevel(before)
         signal.signal(signal.SIGTERM, before_signals[0])
         signal.signal(signal.SIGINT, before_signals[1])
+
+
+# ---- the checks in the handlers, with a beat that never comes in time -------------------------
+
+
+class Gate:
+    """Holds a handler step before it starts, so the test can change who owns the job first."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, name: str, *, nth: int = 1) -> None:
+        self.inside, self.go = threading.Event(), threading.Event()
+        self._calls = 0
+        real = getattr(handlers, name)
+
+        def gated(*args: Any, **kwargs: Any) -> Any:
+            self._calls += 1
+            if self._calls == nth:
+                self.inside.set()
+                assert self.go.wait(WAIT)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(handlers, name, gated)
+
+
+def run_with_long_beat(services: Services, stop: threading.Event | None = None) -> threading.Thread:
+    thread = threading.Thread(target=lambda: run_next(services, stop, heartbeat_seconds=3600))
+    thread.start()
+    return thread
+
+
+def test_a_run_that_lost_its_job_does_not_start_the_document(
+    db: Session, make_user: Callable[..., User], services: Services, monkeypatch: pytest.MonkeyPatch
+):
+    document = new_document(make_user())
+    gate = Gate(monkeypatch, "_begin")
+    stop = threading.Event()
+    thread = run_with_long_beat(services, stop)
+    assert gate.inside.wait(WAIT)
+    stop.set()  # the worker stops: the job is given back before the run has begun
+    wait_for(lambda: job_of(db, document).status == "queued", "the job given back")
+    gate.go.set()
+    thread.join(WAIT)
+    join_job_threads()
+    assert reload(db, document).status == "queued"  # the late run did not start it
+
+
+def test_a_run_that_lost_its_job_does_not_change_the_progress(
+    db: Session, make_user: Callable[..., User], services: Services, monkeypatch: pytest.MonkeyPatch
+):
+    document = new_document(make_user())
+    gate = Gate(monkeypatch, "_set_progress")
+    thread = run_with_long_beat(services)
+    assert gate.inside.wait(WAIT)
+    before = reload(db, document).progress
+    take_over(db, document)
+    gate.go.set()
+    thread.join(WAIT)
+    join_job_threads()
+    assert reload(db, document).progress == before
+
+
+def test_a_run_that_lost_its_job_does_not_make_the_document_ready(
+    db: Session, make_user: Callable[..., User], services: Services, monkeypatch: pytest.MonkeyPatch
+):
+    document = new_document(make_user())
+    gate = Gate(monkeypatch, "_mark_ready")
+    thread = run_with_long_beat(services)
+    assert gate.inside.wait(WAIT)
+    take_over(db, document)
+    gate.go.set()
+    thread.join(WAIT)
+    join_job_threads()
+    assert reload(db, document).status == "processing"
+    assert (job_of(db, document).status, job_of(db, document).attempts) == ("running", 2)
+
+
+def test_the_owner_check_holds_the_row_so_a_claim_in_progress_is_waited_for(
+    db: Session, make_user: Callable[..., User]
+):
+    """The check and the change that follows it are one step: while another worker is taking the
+    job over (not committed yet), the old owner waits, and then finds it has lost the job."""
+    document = new_document(make_user())
+    with session_scope() as session:
+        old = queue.claim(session)
+    assert old is not None
+    taking_over = Session(get_engine())
+    taking_over.execute(
+        text("UPDATE jobs SET attempts = attempts + 1 WHERE id = :id"), {"id": old.id}
+    )  # claimed again, not committed yet
+    outcome: list[BaseException | None] = []
+
+    def finish_as_old_owner() -> None:
+        try:
+            with session_scope() as session:
+                queue.finish(session, old)
+            outcome.append(None)
+        except BaseException as error:
+            outcome.append(error)
+
+    thread = threading.Thread(target=finish_as_old_owner)
+    thread.start()
+    try:
+        wait_for(waiting_for_a_lock, "the old owner waiting for the job")
+    finally:
+        taking_over.commit()
+        taking_over.close()
+    thread.join(WAIT)
+    assert len(outcome) == 1 and isinstance(outcome[0], queue.LostJob)
+    row = job_of(db, document)
+    assert (row.status, row.attempts) == ("running", 2)
+
+
+def test_a_run_that_lost_its_job_does_not_tidy_up_after_its_failure(
+    db: Session, make_user: Callable[..., User], services: Services, monkeypatch: pytest.MonkeyPatch
+):
+    """Run A fails for good, but run B owns the job by then: A must not remove the vectors that
+    B is writing, and does not mark anything failed."""
+    document = new_document(make_user())
+    inside, go = threading.Event(), threading.Event()
+
+    def no_text_after_blocking(*args: Any, **kwargs: Any) -> list[Any]:
+        inside.set()
+        assert go.wait(WAIT)
+        return []  # no text: a permanent failure
+
+    monkeypatch.setattr(handlers, "chunk_fixed", no_text_after_blocking)
+    removed: list[Any] = []
+    monkeypatch.setattr(ChunkIndex, "remove_document", lambda self, i: removed.append(i))
+    thread = run_with_long_beat(services)
+    assert inside.wait(WAIT)
+    take_over(db, document)  # B owns the job now
+    go.set()
+    thread.join(WAIT)
+    join_job_threads()
+    assert removed == []
+    assert reload(db, document).status == "processing"
+    assert (job_of(db, document).status, job_of(db, document).attempts) == ("running", 2)

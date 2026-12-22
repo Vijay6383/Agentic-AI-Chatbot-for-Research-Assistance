@@ -160,66 +160,106 @@ def sidebar(client: ApiClient) -> list[Document] | None:
             return None
         waiting = any(document.status in UNFINISHED for document in documents)
         # Only the list is read again while a document is not finished, so a question that is
-        # being answered is not cut off. The timer is set when the list is made.
+        # being answered is not cut off. The timer is set when the list is made. The list that
+        # was just read is handed to the first drawing: a whole run reads it once, so it cannot
+        # change between two reads and end the run (st.rerun) before the question is asked.
         refreshing = st.fragment(run_every=REFRESH_SECONDS if waiting else None)(show_documents)
-        refreshing(client, waiting)
+        refreshing(client, {"first": documents}, waiting)
         return documents
 
 
-def show_documents(client: ApiClient, was_waiting: bool) -> None:
-    """The list of documents with what can be done to each. It reads the list itself, because
-    Streamlit runs this function alone, again and again, while a document is not finished."""
-    try:
-        documents = client.documents()
-    except ApiError as error:
-        if error.status == UNAUTHORIZED:
-            end_session(SIGNED_OUT_NOTICE)
-        show_error(str(error))
-        return
+def show_documents(
+    client: ApiClient, handed_over: dict[str, list[Document]], waiting: bool
+) -> None:
+    """The list of documents with what can be done to each. In a whole run it draws the list it
+    was handed. Streamlit then runs this function alone, again and again, while a document is not
+    finished (with the same arguments, so the list is handed over once): it reads the list."""
+    documents = handed_over.pop("first", None)
+    fresh = documents is None
+    if documents is None:
+        try:
+            documents = client.documents()
+        except ApiError as error:
+            if error.status == UNAUTHORIZED:
+                end_session(SIGNED_OUT_NOTICE)
+            show_error(str(error))
+            return
     if not documents:
         st.text("No documents yet.")
     for document in documents:
         show_document(client, document)
-    if was_waiting and not any(d.status in UNFINISHED for d in documents):
+    if fresh and waiting and not any(d.status in UNFINISHED for d in documents):
         st.rerun()  # all finished: a whole run, which also ends the timer
+
+
+def _problems() -> dict[str, str]:
+    """What went wrong with the last action on a document, by document ID."""
+    found: dict[str, str] = st.session_state.setdefault("problems", {})
+    return found
+
+
+def ask_to_delete(document_id: str) -> None:
+    """Callbacks change the state before the run, so no rerun of the list has to be asked for:
+    that raises in a whole run, which Streamlit makes of a click that comes during one."""
+    _problems().pop(document_id, None)
+    st.session_state["confirm_delete"] = document_id
+
+
+def stop_asking(document_id: str) -> None:
+    _problems().pop(document_id, None)
+    st.session_state.pop("confirm_delete", None)
+
+
+def confirm_delete(document_id: str) -> None:
+    _problems().pop(document_id, None)
+    st.session_state.pop("confirm_delete", None)
+    st.session_state["delete_now"] = document_id
+
+
+def forget_problem(document_id: str) -> None:
+    _problems().pop(document_id, None)
 
 
 def show_document(client: ApiClient, document: Document) -> None:
     """One document: its state and its buttons. Every place that comes and goes is a fixed slot."""
     with st.container():
         st.text(f"{document.filename}\n{describe(document)}")
-        problem_place, retry_place, delete_place, confirm_place, cancel_place = (
-            st.empty() for _ in range(5)
+        problem_place, question_place, retry_place, delete_place, confirm_place, cancel_place = (
+            st.empty() for _ in range(6)
         )
-    asking = st.session_state.get("confirm_delete") == document.id
-    if document.status == "failed" and retry_place.button("Try again", key=f"retry-{document.id}"):
-        if run_action(problem_place, lambda: client.retry_document(document.id)):
+    key = document.id
+    if document.status == "failed" and retry_place.button(
+        "Try again", key=f"retry-{key}", on_click=forget_problem, args=(key,)
+    ):
+        if run_action(key, lambda: client.retry_document(key)):
             st.rerun()  # a whole run: the document is "queued" again and must start refreshing
-    if asking:
-        problem_place.text(f"Delete {document.filename}? This cannot be undone.")
-        if confirm_place.button("Yes, delete it", key=f"confirm-{document.id}"):
-            st.session_state.pop("confirm_delete", None)
-            if run_action(problem_place, lambda: client.delete_document(document.id)):
-                st.session_state["notice"] = f"Deleting {document.filename}."
-                st.rerun()
-        if cancel_place.button("Cancel", key=f"cancel-{document.id}"):
-            st.session_state.pop("confirm_delete", None)
-            st.rerun(scope="fragment")
-    elif delete_place.button("Delete", key=f"delete-{document.id}"):
-        st.session_state["confirm_delete"] = document.id
-        st.rerun(scope="fragment")
+    if st.session_state.get("delete_now") == key:
+        st.session_state.pop("delete_now")
+        if run_action(key, lambda: client.delete_document(key)):
+            st.session_state["notice"] = f"Deleting {document.filename}."
+            st.rerun()
+    if st.session_state.get("confirm_delete") == key:
+        question_place.text(f"Delete {document.filename}? This cannot be undone.")
+        confirm_place.button(
+            "Yes, delete it", key=f"confirm-{key}", on_click=confirm_delete, args=(key,)
+        )
+        cancel_place.button("Cancel", key=f"cancel-{key}", on_click=stop_asking, args=(key,))
+    else:
+        delete_place.button("Delete", key=f"delete-{key}", on_click=ask_to_delete, args=(key,))
+    if key in _problems():  # until the next action on this document
+        with problem_place.container():
+            show_error(_problems()[key])
 
 
-def run_action(problem_place: DeltaGenerator, action: Callable[[], object]) -> bool:
-    """Do what a button asked. On failure show why in the document's own place. Returns whether
-    it worked."""
+def run_action(document_id: str, action: Callable[[], object]) -> bool:
+    """Do what a button asked. On failure keep why, to show at the document's own place. Returns
+    whether it worked."""
     try:
         action()
     except ApiError as error:
         if error.status == UNAUTHORIZED:
             end_session(SIGNED_OUT_NOTICE)
-        with problem_place.container():
-            show_error(str(error))
+        _problems()[document_id] = str(error)
         return False
     return True
 

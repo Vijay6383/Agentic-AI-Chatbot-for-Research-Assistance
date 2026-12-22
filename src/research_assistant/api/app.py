@@ -97,6 +97,12 @@ def create_app() -> FastAPI:
         logger.error("Qdrant did not answer", exc_info=error)
         return _error("The search index (Qdrant) is not reachable. Start it and try again.", 503)
 
+    @app.exception_handler(UnexpectedResponse)
+    async def qdrant_unexpected(_: Request, error: UnexpectedResponse) -> JSONResponse:
+        """Qdrant answered, but not as it should (it is not ready, say): the same answer as for
+        the requests that waited for the attempt that failed this way."""
+        return await qdrant_down(_, ResponseHandlingException(error))
+
     @app.exception_handler(OperationalError)
     async def database_down(_: Request, error: OperationalError) -> JSONResponse:
         logger.error("The database did not answer", exc_info=error)

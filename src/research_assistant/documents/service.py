@@ -178,9 +178,11 @@ class DocumentService:
     @staticmethod
     def _owned(session: Session, user_id: UUID, document_id: UUID) -> Document:
         document = session.scalars(
-            select(Document).where(Document.id == document_id).with_for_update()
+            select(Document)
+            .where(Document.id == document_id, Document.user_id == user_id)
+            .with_for_update()
         ).first()
-        if document is None or document.user_id != user_id:
+        if document is None:
             raise _not_found()
         return document
 
