@@ -30,17 +30,43 @@ class SlowHasher:
         return self._real.verify(hashed, password)
 
 
-def timed(client: TestClient, path: str) -> tuple[int, float]:
-    started = time.perf_counter()
-    status = client.get(path).status_code
-    return status, time.perf_counter() - started
+class HeldHasher:
+    """Every check waits until the test lets it go, so the crowd stays inside for as long as the
+    test wants. Nothing here depends on how fast the machine is."""
+
+    def __init__(self) -> None:
+        self._real = PasswordHasher(time_cost=1, memory_cost=8, parallelism=1)
+        self.release = threading.Event()
+        self.entered = 0
+        self._guard = threading.Lock()
+
+    def hash(self, password: str) -> str:
+        return self._real.hash(password)
+
+    def verify(self, hashed: str, password: str) -> bool:
+        with self._guard:
+            self.entered += 1
+        self.release.wait(120)  # the test sets it in every case; this only stops a hang
+        return self._real.verify(hashed, password)
+
+
+ANSWER_DEADLINE = 30  # correct code answers at once and never waits for it
+
+
+def answer_while_held(client: TestClient, path: str) -> int | None:
+    """The status of a request made while the crowd is held; None when no answer came in time."""
+    result: list[int] = []
+    thread = threading.Thread(target=lambda: result.append(client.get(path).status_code))
+    thread.start()
+    thread.join(ANSWER_DEADLINE)
+    return result[0] if result else None
 
 
 def test_many_sign_ins_at_once_do_not_block_other_routes(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ):
-    slow = SlowHasher(0.2)
-    monkeypatch.setattr(passwords, "HASHER", slow)
+    held = HeldHasher()
+    monkeypatch.setattr(passwords, "HASHER", held)
     passwords.dummy_hash()  # made before the crowd arrives, as it is at start
     codes: list[int] = []
 
@@ -50,21 +76,29 @@ def test_many_sign_ins_at_once_do_not_block_other_routes(
         )
         codes.append(reply.status_code)
 
-    crowd = [threading.Thread(target=sign_in) for _ in range(80)]  # about 4 s at 4 at a time
-    for thread in crowd:
-        thread.start()
-    time.sleep(0.5)  # all of them are in the API now, most of them waiting for their turn
+    # More than the 40 threads the framework shares: sign-ins that wait for their turn in a worker
+    # thread would use them all up.
+    crowd = [threading.Thread(target=sign_in) for _ in range(80)]
+    try:
+        for thread in crowd:
+            thread.start()
+        deadline = time.monotonic() + ANSWER_DEADLINE
+        while held.entered < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert held.entered >= 1, "no sign-in got as far as the check"
+        time.sleep(1.0)  # the others arrive and wait for their turn (a head start, not a limit)
+        # The crowd is still held now. The free routes must answer anyway.
+        live = answer_while_held(client, "/health/live")
+        documents = answer_while_held(client, "/documents")  # signed in as the client's own user
+    finally:
+        held.release.set()
+        for thread in crowd:
+            thread.join(timeout=60)
 
-    live = timed(client, "/health/live")
-    documents = timed(client, "/documents")  # signed in as the client's own user
-    for thread in crowd:
-        thread.join(timeout=60)
-
-    # Free routes answer in milliseconds; a blocked API would make them wait for the crowd, about
-    # 4 s. The limit is far from both, so a slow machine does not fail it.
-    assert live[0] == 200 and live[1] < 1.5, live
-    assert documents[0] == 200 and documents[1] < 1.5, documents
+    assert live == 200, "a crowd of sign-ins kept /health/live from answering"
+    assert documents == 200, "a crowd of sign-ins kept /documents from answering"
     assert codes == [401] * 80
+    assert held.entered == 80  # all of them were checked in the end
 
 
 def test_the_crowd_is_still_held_to_a_few_hashes_at_a_time(

@@ -61,6 +61,16 @@ def test_a_failed_test_is_named_in_an_annotation_on_github_only():
     assert failure_annotation(Report("t.py::t", failed=False), on_github) is None
 
 
+def test_each_node_id_is_named_once_when_a_set_is_given():
+    seen: set[str] = set()
+    github = {"GITHUB_ACTIONS": "true"}
+    first = failure_annotation(Report("t.py::t", failed=True), github, seen)
+    again = failure_annotation(Report("t.py::t", failed=True), github, seen)
+    other = failure_annotation(Report("t.py::u", failed=True), github, seen, "Another title")
+    assert first == "::error title=Test failed::t.py::t" and again is None
+    assert other == "::error title=Another title::t.py::u"
+
+
 def test_a_node_id_cannot_break_out_of_the_annotation():
     report = Report("t.py::t[100%\nsecond::line\r]", failed=True)
     line = failure_annotation(report, {"GITHUB_ACTIONS": "true"})
@@ -89,6 +99,9 @@ def broken_teardown():
 def test_teardown_fails(broken_teardown):
     pass
 
+def test_fails_twice(broken_teardown):
+    assert False, "secret-body"
+
 def test_passes():
     pass
 
@@ -101,6 +114,9 @@ def test_one_of_two_fails(n):
 def run_inner(tmp_path: Path, github: str | None) -> list[str]:
     """Run pytest with the real tests/conftest.py on a few tests of its own; return its lines."""
     (tmp_path / "test_inner.py").write_text(INNER_TESTS, encoding="utf-8")
+    (tmp_path / "test_broken.py").write_text(
+        "import a_package_that_is_not_installed_secret\n", encoding="utf-8"
+    )
     environment = {k: v for k, v in os.environ.items() if k != "GITHUB_ACTIONS"}
     environment["PYTHONPATH"] = os.pathsep.join(
         [str(TESTS), *filter(None, [environment.get("PYTHONPATH")])]
@@ -108,7 +124,17 @@ def run_inner(tmp_path: Path, github: str | None) -> list[str]:
     if github is not None:
         environment["GITHUB_ACTIONS"] = github
     done = subprocess.run(
-        [sys.executable, "-m", "pytest", "-p", "conftest", "-p", "no:cacheprovider", "-q"],
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "conftest",
+            "-p",
+            "no:cacheprovider",
+            "-q",
+            "--continue-on-collection-errors",
+        ],
         cwd=tmp_path,
         env=environment,
         capture_output=True,
@@ -126,9 +152,11 @@ def test_pytest_prints_one_annotation_for_each_failed_test_and_nothing_of_its_co
     annotations = [line for line in lines if line.startswith("::error")]
     assert sorted(annotations) == [
         "::error title=Test failed::test_inner.py::test_fails",
+        "::error title=Test failed::test_inner.py::test_fails_twice",  # body and teardown: once
         "::error title=Test failed::test_inner.py::test_one_of_two_fails[2]",
         "::error title=Test failed::test_inner.py::test_setup_fails",
         "::error title=Test failed::test_inner.py::test_teardown_fails",
+        "::error title=Test file could not be loaded::test_broken.py",  # not importable
     ]
     assert not any("secret" in line for line in annotations)
 

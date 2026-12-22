@@ -155,13 +155,24 @@ class _Report(Protocol):
     nodeid: str
 
 
-def failure_annotation(report: _Report, environment: Mapping[str, str]) -> str | None:
+def failure_annotation(
+    report: _Report,
+    environment: Mapping[str, str],
+    seen: set[str] | None = None,
+    title: str = "Test failed",
+) -> str | None:
     """The line that makes GitHub show an annotation naming a failed test; nothing of its content.
 
     Only when ``GITHUB_ACTIONS`` is ``true``. GitHub needs ``%``, a new line and a carriage return
     written as escapes in the text of such a line, and a node id can hold them (in a parameter).
+    With ``seen``, each node id is named once: a test that fails in its body and again in its
+    teardown gets one line (GitHub shows only ten annotations for a step).
     """
     if environment.get("GITHUB_ACTIONS") != "true" or not report.failed:
         return None
+    if seen is not None:
+        if report.nodeid in seen:
+            return None
+        seen.add(report.nodeid)
     escaped = report.nodeid.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-    return f"::error title=Test failed::{escaped}"
+    return f"::error title={title}::{escaped}"

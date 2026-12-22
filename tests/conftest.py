@@ -48,13 +48,25 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
 
 
-def pytest_runtest_logreport(report: pytest.TestReport) -> None:
-    """On GitHub, name every failed test (also one that failed in setup or teardown) in an
-    annotation, which everyone can read; the log itself needs a sign-in."""
-    line = failure_annotation(report, os.environ)
+_NAMED: set[str] = set()  # node ids that already have an annotation
+
+
+def _annotate(report: pytest.TestReport | pytest.CollectReport, title: str) -> None:
+    line = failure_annotation(report, os.environ, _NAMED, title)
     if line:
         # GitHub reads a command only at the start of a line; pytest's progress dots have none.
         print("\n" + line, flush=True)
+
+
+def pytest_runtest_logreport(report: pytest.TestReport) -> None:
+    """On GitHub, name every failed test (also one that failed in setup or teardown) once in an
+    annotation, which everyone can read; the log itself needs a sign-in."""
+    _annotate(report, "Test failed")
+
+
+def pytest_collectreport(report: pytest.CollectReport) -> None:
+    """The same for a test file that cannot be imported, which no test report would name."""
+    _annotate(report, "Test file could not be loaded")
 
 
 # Read before any fixture clears the environment: CI sets these for integration tests.
