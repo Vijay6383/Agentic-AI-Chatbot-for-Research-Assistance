@@ -98,6 +98,21 @@ def readiness(
     return "waiting" if found & {DocumentStatus.QUEUED, DocumentStatus.PROCESSING} else "none"
 
 
+def documents_still_there(session: Session, ids: set[UUID]) -> set[UUID]:
+    """Lock the cited documents against deletion until this answer is saved (``FOR KEY SHARE``,
+    in a fixed order), and say which of them are neither gone nor being deleted. A deletion that
+    comes later waits for this transaction and then blanks the excerpts it saved."""
+    if not ids:
+        return set()
+    rows = session.execute(
+        select(Document.id)
+        .where(Document.id.in_(sorted(ids)), Document.status != DocumentStatus.DELETING)
+        .order_by(Document.id)
+        .with_for_update(read=True, key_share=True)  # FOR KEY SHARE
+    )
+    return {row.id for row in rows}
+
+
 class DocumentService:
     def __init__(self, store: FileStore, settings: Settings) -> None:
         self._store = store

@@ -90,6 +90,7 @@ def drain_jobs(app: "FastAPI") -> int:
         index=deps.provide(app, deps.get_index),
         embedder=deps.provide(app, deps.get_embedder),
         settings=settings,
+        make_llm=lambda settings: deps.provide(app, deps.get_llm),
     )
     return work_until_idle(services)
 

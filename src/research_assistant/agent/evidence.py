@@ -129,11 +129,16 @@ def _place(found: _Found) -> str:
     if found.url is not None:
         return f"web page: {found.title}, {found.url}"
     hit = found.hits[0]
-    parts = [found.title]
-    if hit.page_start is not None:
-        several = hit.page_end is not None and hit.page_end != hit.page_start
-        pages = f"pages {hit.page_start}-{hit.page_end}" if several else f"page {hit.page_start}"
-        parts.append(pages)
-    if hit.section:
-        parts.append(hit.section)
+    return document_place(found.title, hit.page_start, hit.page_end, hit.section)
+
+
+def document_place(
+    filename: str, page_start: int | None, page_end: int | None, section: str | None
+) -> str:
+    parts = [filename]
+    if page_start is not None:
+        several = page_end is not None and page_end != page_start
+        parts.append(f"pages {page_start}-{page_end}" if several else f"page {page_start}")
+    if section:
+        parts.append(section)
     return f"document: {', '.join(parts)}"

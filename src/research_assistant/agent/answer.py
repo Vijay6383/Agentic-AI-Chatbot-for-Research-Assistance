@@ -4,6 +4,8 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from langchain_core.messages import AIMessage
+
 from research_assistant.agent.citations import CheckedAnswer, check_citations
 from research_assistant.agent.events import Label, Source
 from research_assistant.agent.prompts import NOT_FOUND
@@ -26,6 +28,11 @@ _AT_THE_START = re.compile(
 )
 _MARKER = re.compile(r"\[\d+\]")
 
+EMPTY_ANSWER_MESSAGE = (
+    "The language model gave an empty answer. Ask again, or rephrase the question."
+)
+CUT_OFF_NOTE = "\n\n(The answer was cut off here because it became too long.)"
+
 
 def _only_letters(text: str) -> str:
     return re.sub(r"[\W_]+", "", text.casefold())
@@ -41,6 +48,12 @@ _MOST_LETTERS = max(map(len, _LETTERS))
 
 def says_not_found(text: str) -> bool:
     return _SENTENCE.search(text) is not None
+
+
+def was_cut_off(reply: AIMessage) -> bool:
+    """Whether the reply ended because it reached the longest length."""
+    details = reply.response_metadata
+    return (details.get("finish_reason") or details.get("done_reason")) == "length"
 
 
 @dataclass(frozen=True)

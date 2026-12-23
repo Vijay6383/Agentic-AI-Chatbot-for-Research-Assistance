@@ -29,7 +29,15 @@ from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 
-from research_assistant.agent.answer import Answer, AnswerStream, finish, says_not_found
+from research_assistant.agent.answer import (
+    CUT_OFF_NOTE,
+    EMPTY_ANSWER_MESSAGE,
+    Answer,
+    AnswerStream,
+    finish,
+    says_not_found,
+    was_cut_off,
+)
 from research_assistant.agent.events import (
     AgentResult,
     Event,
@@ -93,10 +101,6 @@ ONLY_SEARCHES_MESSAGE = (
     "The language model kept asking for more searches instead of answering. Ask again, or "
     "rephrase the question."
 )
-EMPTY_ANSWER_MESSAGE = (
-    "The language model gave an empty answer. Ask again, or rephrase the question."
-)
-CUT_OFF_NOTE = "\n\n(The answer was cut off here because it became too long.)"
 _BY_NAME = {tool.name: tool for tool in TOOLS}
 
 
@@ -209,10 +213,7 @@ def _decide(state: State, runtime: Runtime[Turn]) -> dict[str, Any]:
             wanted = [WantedCall("search_documents", {"query": query})]
     update: dict[str, Any] = {"wanted": wanted}
     if not wanted:
-        reason = reply.response_metadata.get("finish_reason") or reply.response_metadata.get(
-            "done_reason"
-        )
-        update |= {"reply": reply.text, "sources": sources, "cut_off": reason == "length"}
+        update |= {"reply": reply.text, "sources": sources, "cut_off": was_cut_off(reply)}
     return update
 
 

@@ -26,6 +26,13 @@ class ModelUnavailable(UserFacingError):
         )
 
 
+class ChatDeleted(UserFacingError):
+    """The reply is gone, with its chat or the whole account, while it was worked on."""
+
+    def __init__(self) -> None:
+        super().__init__("This chat was deleted.", status=404)
+
+
 class PermanentError(Exception):
     """Reading or processing a file failed, and trying again cannot help. Its text is shown to the
     person, so it must be safe to show: plain words that say what to do next."""

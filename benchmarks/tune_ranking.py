@@ -95,7 +95,7 @@ def search_places(
     found = []
     for hit in hits:
         ranks = hit.ranks
-        assert ranks.fused is not None and ranks.reranked is not None
+        assert ranks and ranks.fused is not None and ranks.reranked is not None
         places = (ranks.meaning, ranks.keyword, ranks.fused, ranks.reranked)
         found.append(Found(names[hit.document_id], *places))
     # The variant the app uses must be the order the app gave, or the others mean nothing.

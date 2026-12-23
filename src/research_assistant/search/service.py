@@ -53,7 +53,7 @@ class SearchHit:
     section: str | None
     label: str | None
     table_index: int | None
-    ranks: StageRanks
+    ranks: StageRanks | None  # None when it was not found by a search but is cited by a summary
     # "hybrid_rerank": the reranking model's own score (higher is better, may be negative).
     # "hybrid": the fused score. "meaning" and "keyword": None.
     # With "hybrid_rerank" the hits are NOT in the order of this score: see ``search``.

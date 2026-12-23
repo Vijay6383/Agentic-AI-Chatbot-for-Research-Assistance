@@ -10,7 +10,6 @@ from uuid import UUID
 
 from sqlalchemy import delete, select
 
-from research_assistant.chunking.model import Chunk as ChunkData
 from research_assistant.db.locks import (
     REINDEX_LOCK,
     SPLITTING_LOCK,
@@ -19,6 +18,7 @@ from research_assistant.db.locks import (
 )
 from research_assistant.db.models import Chunk, Document, DocumentStatus
 from research_assistant.db.session import session_scope
+from research_assistant.documents.chunks import chunk_data
 from research_assistant.jobs.handlers import (
     EMBED_BATCH,
     Services,
@@ -87,7 +87,7 @@ def _index(services: Services, document_id: UUID) -> None:
     if document is None or document.status != DocumentStatus.READY:
         return
     if saved:
-        chunks = [_chunk(row) for row in saved]
+        chunks = [chunk_data(row) for row in saved]
     else:
         assert document.parsed is not None  # a document is made ready together with its text
         parsed = ParsedDocument.from_json(document.parsed)
@@ -109,19 +109,3 @@ def _index(services: Services, document_id: UUID) -> None:
             chunks=chunks[start : start + EMBED_BATCH],
         )
     remove_if_deleted(services, document_id)
-
-
-def _chunk(row: Chunk) -> ChunkData:
-    return ChunkData(
-        ordinal=row.ordinal,
-        kind="table" if row.kind == "table" else "text",
-        display_text=row.display_text,
-        search_text=row.search_text,
-        page_start=row.page_start,
-        page_end=row.page_end,
-        section=row.section,
-        label=row.label,
-        table_index=row.table_index,
-        part_index=row.part_index,
-        token_count=row.token_count,
-    )

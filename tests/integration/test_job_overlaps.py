@@ -28,7 +28,6 @@ from test_thin_path import ask, upload
 
 from research_assistant.agent.events import Event
 from research_assistant.agent.graph import Agent
-from research_assistant.api.messages import documents_still_there
 from research_assistant.db.models import (
     Chat,
     Citation,
@@ -38,6 +37,7 @@ from research_assistant.db.models import (
     User,
 )
 from research_assistant.db.session import get_engine, session_scope
+from research_assistant.documents.service import documents_still_there
 from research_assistant.jobs import handlers, queue, worker
 from research_assistant.jobs.handlers import NO_TEXT, Services
 from research_assistant.jobs.worker import run_next

@@ -47,6 +47,13 @@ OLLAMA_ANSWER_TOKENS = 1000
 GROQ_ANSWER_TOKENS = 1500
 
 
+def model_name(settings: Settings) -> str:
+    """The name of the configured model, whether it works or not."""
+    provider = settings.resolved_provider()
+    names = {"groq": settings.groq_model, "ollama": settings.ollama_model}
+    return names.get(provider, provider)
+
+
 def no_model_message(settings: Settings) -> str:
     """What to do when no model works, naming only what ``LLM_PROVIDER`` allows."""
     intro = "No language model is set up, so questions can't be answered yet. "

@@ -339,8 +339,9 @@ def test_a_heartbeat_that_cannot_reach_postgres_tries_again_and_does_not_end_the
 
 
 def test_a_job_of_a_kind_without_a_handler_fails_with_a_plain_message(
-    db: Session, make_user: Callable[..., User], services: Services
+    db: Session, make_user: Callable[..., User], services: Services, monkeypatch: pytest.MonkeyPatch
 ):
+    monkeypatch.delitem(HANDLERS, JobKind.SUMMARIZE)
     document = new_document(make_user())
     run_next(services)
     enqueue_summary(db, document)

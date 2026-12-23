@@ -3,7 +3,7 @@
 A handler does the work and raises when it cannot. It never changes the status of its job:
 ``worker.py`` turns what a handler does into "done", "try again" or "failed". A handler raises
 ``PermanentError`` when trying again cannot help (its text is shown to the person), and lets any
-other error through (it is logged, and the person sees ``GENERIC_FAILURE``).
+other error through (it is logged, and the person sees the ``failure`` of the handler).
 
 Every step of a handler can safely run twice: a job that was half done when its worker died is
 run again from the start.
@@ -14,12 +14,15 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from uuid import UUID
 
+from langchain_core.language_models import BaseChatModel
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
+from research_assistant.agent.llm import make_llm
 from research_assistant.chunking.fixed import chunk_fixed
 from research_assistant.chunking.model import Chunk as ChunkData
 from research_assistant.chunking.model import CountTokens
@@ -38,16 +41,19 @@ from research_assistant.db.models import (
 from research_assistant.db.session import session_scope
 from research_assistant.db.setup import is_connection_failure
 from research_assistant.documents.storage import FileStore
-from research_assistant.errors import PermanentError, safe_reason
+from research_assistant.errors import PermanentError, UserFacingError, safe_reason
 from research_assistant.jobs import queue
 from research_assistant.parsing.model import ParsedDocument
 from research_assistant.parsing.reader import read_document
 from research_assistant.search.embedder import Embedder
 from research_assistant.search.index import ChunkIndex, chunk_id
+from research_assistant.summaries.replies import end_replies_of_deleted
+from research_assistant.summaries.service import SummaryService, end_in_failure
 
 logger = logging.getLogger(__name__)
 
 GENERIC_FAILURE = "Something went wrong while reading this file. You can try again."
+SUMMARY_FAILURE = "Something went wrong while this document was summarized. You can ask again."
 NO_TEXT = "This file has no text."  # what the reader says too; here for a file it let through
 FILE_MISSING = "The stored copy of this file is missing. Upload the file again."
 EMBED_BATCH = 32  # chunks embedded between two looks at progress and at the lease
@@ -68,6 +74,8 @@ class Services:
     index: ChunkIndex
     embedder: Embedder
     settings: Settings
+    # Asked at each summary and not at the start: the worker also runs without a language model.
+    make_llm: Callable[[Settings], BaseChatModel | None] = make_llm
 
 
 class Run:
@@ -91,6 +99,7 @@ class Run:
 @dataclass(frozen=True)
 class JobHandler:
     run: Callable[[Job, Run], None]
+    failure: str = GENERIC_FAILURE  # what a person is told about an error nobody expected
     # In the transaction that marks the job failed for good: tell the document.
     # It returns whether it did: False when there was nothing to fail (the job is then done).
     failed: Callable[[Session, Job, str], bool] | None = None
@@ -455,11 +464,39 @@ def delete_document(job: Job, run: Run) -> None:
         session.execute(
             update(Citation).where(Citation.document_id == job.document_id).values(excerpt=None)
         )
+        end_replies_of_deleted(session, job.document_id)
         session.execute(
             delete(Document).where(
                 Document.id == job.document_id, Document.status == DocumentStatus.DELETING
             )
         )
+
+
+# ---- summarize -------------------------------------------------------------------------------
+
+
+def _summary_id(job: Job) -> UUID:
+    return UUID(job.payload["summary_id"])
+
+
+def summarize(job: Job, run: Run) -> None:
+    """Make a summary. What the language model can't do (no model, a wrong key, a limit for the
+    whole day) ends it for good: a person waits for it, and can ask again."""
+    services = run.services
+    service = SummaryService(services.index, services.settings, services.make_llm)
+    own = partial(queue.require_owner, job=job)
+    try:
+        service.run(_summary_id(job), check=run.check, own=own)
+    except UserFacingError as error:
+        raise PermanentError(error.message) from error
+
+
+def _summary_failed(session: Session, job: Job, message: str) -> bool:
+    return end_in_failure(session, _summary_id(job), message)
+
+
+def _summary_abandon(job: Job, services: Services) -> bool:
+    return _document_is_gone_or_deleting(job.document_id)
 
 
 HANDLERS: dict[str, JobHandler] = {
@@ -470,4 +507,7 @@ HANDLERS: dict[str, JobHandler] = {
         abandon=_process_abandon,
     ),
     JobKind.DELETE: JobHandler(run=delete_document),
+    JobKind.SUMMARIZE: JobHandler(
+        run=summarize, failure=SUMMARY_FAILURE, failed=_summary_failed, abandon=_summary_abandon
+    ),
 }

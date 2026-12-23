@@ -49,13 +49,24 @@ class Stopped(Exception):
 
 
 class Patience:
-    """The waiting that one question may do, over all its calls of the model."""
+    """The waiting that one piece of work, such as a question, may do over all its calls of the
+    model."""
 
-    def __init__(self, stopped: threading.Event, tell: Callable[[int], None]) -> None:
-        """``tell`` is called with the seconds before each wait."""
+    def __init__(
+        self,
+        stopped: threading.Event,
+        tell: Callable[[int], None],
+        *,
+        longest: float = LONGEST_WAIT_SECONDS,
+        in_all: float = LONGEST_WAIT_PER_QUESTION_SECONDS,
+        look: Callable[[], None] | None = None,
+    ) -> None:
+        """``tell`` is called with the seconds before each wait. ``longest`` is the longest single
+        wait. ``look`` is called about once a second while it waits, and ends it by raising."""
         self._stopped = stopped
         self._tell = tell
-        self._left = LONGEST_WAIT_PER_QUESTION_SECONDS
+        self._longest, self._left = longest, in_all
+        self._look = look
 
     def ask[T](self, call: Callable[[], T]) -> T:
         """The result of ``call``, which is repeated after a short rate limit. Nothing is asked
@@ -77,12 +88,15 @@ class Patience:
                 if _status(error) != 429:
                     raise model_error(error) from error
                 seconds = _seconds_to_wait(error)
-                if seconds is None or seconds > min(LONGEST_WAIT_SECONDS, self._left):
+                if seconds is None or seconds > min(self._longest, self._left):
                     raise _limit_reached(seconds or 60) from error
             self._left -= seconds
             logger.info("The language model's limit is reached: waiting %d seconds", seconds)
             self._tell(seconds)
-            pause(seconds, self._stopped)
+            for step in [seconds] if self._look is None else [1] * seconds:
+                pause(step, self._stopped)
+                if self._look is not None:
+                    self._look()
 
 
 def pause(seconds: float, stopped: threading.Event) -> None:

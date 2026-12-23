@@ -40,7 +40,6 @@ from research_assistant.documents.storage import FileStore
 from research_assistant.errors import PermanentError, safe_reason
 from research_assistant.jobs import queue
 from research_assistant.jobs.handlers import (
-    GENERIC_FAILURE,
     HANDLERS,
     JobHandler,
     Run,
@@ -143,7 +142,7 @@ def _settle(
                 "Job %s (%s) failed at attempt %s: %s at %s",
                 job.id, job.kind, job.attempts, safe_reason(error), _where(error),
             )  # fmt: skip
-            _fail(job, handler, GENERIC_FAILURE, services, permanent=False)
+            _fail(job, handler, handler.failure, services, permanent=False)
     except queue.LostJob:
         logger.info("Job %s was taken over before it ended; this run changes nothing", job.id)
 
@@ -206,7 +205,7 @@ def settle_exhausted(job: Job, services: Services) -> None:
             queue.finish(session, job)
         return
     logger.warning("Job %s (%s) is given up: its worker died in every attempt", job.id, job.kind)
-    _fail(job, handler, GENERIC_FAILURE, services, permanent=True)
+    _fail(job, handler, handler.failure, services, permanent=True)
 
 
 def run_next(

@@ -117,7 +117,7 @@ class SourceOut(BaseModel):
     label: str | None
     excerpt: str | None
     url: str | None  # of a web page
-    ranks: RanksOut | None  # its places in the search; None for a web page
+    ranks: RanksOut | None  # its places in the search; None for a web page or in a summary
 
 
 class AnswerOut(BaseModel):

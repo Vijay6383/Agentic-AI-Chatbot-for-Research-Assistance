@@ -21,26 +21,18 @@ from research_assistant.db.models import (
     Chat,
     Citation,
     CitationKind,
-    Document,
-    DocumentStatus,
     Message,
     MessageImage,
     MessageRole,
     MessageStatus,
 )
 from research_assistant.db.session import session_scope
-from research_assistant.errors import UserFacingError
+from research_assistant.documents.service import documents_still_there
+from research_assistant.errors import ChatDeleted
 
 # How many earlier messages the agent is given. It uses the newest that fit its budget.
 HISTORY_MESSAGES = 40
 TITLE_CHARACTERS = 60
-
-
-class ChatDeleted(UserFacingError):
-    """The reply is gone, with its chat or the whole account, while the agent worked on it."""
-
-    def __init__(self) -> None:
-        super().__init__("This chat was deleted.", status=404)
 
 
 # ---- reading -------------------------------------------------------------------------------------
@@ -150,10 +142,12 @@ def save_answer(reply_id: UUID, answer: AgentResult) -> MessageOut:
 
 
 def save_ending(reply_id: UUID, status: MessageStatus, text: str) -> None:
-    """End the reply without an answer: it was interrupted, or failed."""
+    """End the reply without an answer: it was interrupted, or failed. One that waits for a summary
+    is left as it is: the worker ends it (``summaries/replies.py``)."""
     with session_scope() as session:
         reply = _lock_reply(session, reply_id)
-        if reply.status != MessageStatus.DONE:  # see ``save_answer``
+        # It may be done already: see ``save_answer``.
+        if reply.status == MessageStatus.PENDING and reply.summary_id is None:
             reply.status = status
             reply.content = text
 
@@ -226,20 +220,5 @@ def _citation(message_id: UUID, source: Source, alive: set[UUID]) -> Citation:
         section=hit.section,
         label=hit.label,
         excerpt=source.excerpt if there else None,
-        ranks=asdict(hit.ranks),
+        ranks=None if hit.ranks is None else asdict(hit.ranks),
     )
-
-
-def documents_still_there(session: Session, ids: set[UUID]) -> set[UUID]:
-    """Lock the cited documents against deletion until this answer is saved (``FOR KEY SHARE``,
-    in a fixed order), and say which of them are neither gone nor being deleted. A deletion that
-    comes later waits for this transaction and then blanks the excerpts it saved."""
-    if not ids:
-        return set()
-    rows = session.execute(
-        select(Document.id)
-        .where(Document.id.in_(sorted(ids)), Document.status != DocumentStatus.DELETING)
-        .order_by(Document.id)
-        .with_for_update(read=True, key_share=True)  # FOR KEY SHARE
-    )
-    return {row.id for row in rows}
