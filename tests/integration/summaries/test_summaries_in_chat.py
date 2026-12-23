@@ -99,6 +99,24 @@ def test_with_several_documents_the_program_asks_which_one(
     assert events[0] == ToolEvent("summarize_documents", "started")
 
 
+def test_what_this_is_about_is_asked_again_when_nothing_was_answered(
+    agent: Agent, scripted_llm: ScriptedLLM, add: Callable[..., UUID], alice: UUID
+):
+    """The first reply failed or was stopped, or the program asked back: "this" is still a
+    document and nothing that was spoken of."""
+    for name in ("birds.pdf", "boats.pdf"):
+        add(alice, Piece("Sparrows."), filename=name)
+    question = "What is this about?"
+    asked = ask(agent, alice, question)[0].text
+    assert asked.startswith("Which document do you mean?")
+    for history in (chat(question), chat(question, asked), chat(question, STILL_PROCESSING)):
+        assert ask(agent, alice, question, history=history)[0].text == asked
+    assert scripted_llm.calls == []
+    says(scripted_llm, "The harbour.")
+    history = chat("Why is it so loud there?", "Because of the ships.")
+    assert ask(agent, alice, question, history=history)[0].text == "The harbour."
+
+
 @pytest.mark.parametrize(
     ("question", "which"),
     [

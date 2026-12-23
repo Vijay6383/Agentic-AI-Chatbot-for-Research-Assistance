@@ -83,6 +83,7 @@ from research_assistant.agent.tools import (
 )
 from research_assistant.agent.web import WebSearch
 from research_assistant.agent.which_document import (
+    WHICH_ONE,
     documents_to_choose,
     meant_by,
     names_to_tell,
@@ -261,9 +262,20 @@ def _summary_of_unnamed(state: State, turn: Turn) -> WantedCall | None:
     tool finds the only document there is, or asks which one is meant."""
     if state["steps"] or not state["names"]:
         return None
-    if not asks_about_unnamed(turn.request.question, is_first=not turn.request.history):
+    if not asks_about_unnamed(turn.request.question, is_first=not _was_answered(turn)):
         return None
     return WantedCall("summarize_documents", {"names": []})
+
+
+def _was_answered(turn: Turn) -> bool:
+    """Whether anything has been answered in the chat. A reply can have failed, and to ask back is
+    no answer."""
+    return any(
+        isinstance(message, AIMessage)
+        and message.text != STILL_PROCESSING
+        and not message.text.startswith(WHICH_ONE)
+        for message in turn.request.history
+    )
 
 
 def _answer_to_which_one(state: State, turn: Turn) -> dict[str, Any] | None:
@@ -288,7 +300,7 @@ def _may_know_which_one(state: State, turn: Turn) -> bool:
     that are ready, so it would take one of them for one that is still processed."""
     choices = state["choices"]
     are_ready = all(document.is_ready for document in choices)
-    return bool(turn.request.history) and len(choices) > 1 and are_ready
+    return _was_answered(turn) and len(choices) > 1 and are_ready
 
 
 def _names_one_document(wanted: list[WantedCall]) -> bool:
