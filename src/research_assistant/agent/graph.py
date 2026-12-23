@@ -29,7 +29,7 @@ from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 
-from research_assistant.agent.answer import AnswerStream, finish, says_not_found
+from research_assistant.agent.answer import Answer, AnswerStream, finish, says_not_found
 from research_assistant.agent.citations import MAX_SOURCE_NUMBER, check_citations
 from research_assistant.agent.events import (
     AgentResult,
@@ -50,6 +50,7 @@ from research_assistant.agent.model_call import BrokenToolCall, Patience, Stoppe
 from research_assistant.agent.prompts import (
     NOT_FOUND,
     QUESTION_NOW,
+    WEB_FAILED,
     fit_history,
     next_step,
     question_text,
@@ -163,6 +164,7 @@ def _first_state(request: AgentRequest) -> State:
         calls=0,
         searches=[],
         web_searched=False,
+        web_failed=False,
         wanted=[],
         broken=False,
         sources={},
@@ -384,7 +386,7 @@ def _finish(state: State, runtime: Runtime[Turn]) -> dict[str, Any]:
     turn = runtime.context
     turn.timings["total"] = round(1000 * (time.perf_counter() - turn.started))
     if state["fixed"] is not None:
-        result = AgentResult(state["fixed"], "not_found", [], [], turn.timings)
+        answer = Answer(state["fixed"], "not_found", [])
     else:
         answer = finish(
             state["reply"] or "",
@@ -394,9 +396,12 @@ def _finish(state: State, runtime: Runtime[Turn]) -> dict[str, Any]:
         )
         if not answer.text:
             raise UserFacingError(EMPTY_ANSWER_MESSAGE, status=502)
-        cut_off = state["cut_off"] and answer.label != "not_found"
-        text = answer.text + CUT_OFF_NOTE * cut_off
-        result = AgentResult(text, answer.label, answer.sources, [], turn.timings)
+    text = answer.text
+    if state["cut_off"] and answer.label != "not_found":
+        text += CUT_OFF_NOTE
+    if state["web_failed"] and text == NOT_FOUND:
+        text += f"\n\n{WEB_FAILED}"
+    result = AgentResult(text, answer.label, answer.sources, [], turn.timings)
     _send(runtime, ResultEvent(result))
     return {}
 

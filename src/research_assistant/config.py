@@ -59,8 +59,9 @@ class Settings(BaseSettings):
     max_pages: int = 1000
     max_documents: int = 200
     # The lowest score of the reranking model that counts as a find. It only drops clear misses:
-    # good passages for a question in other words score down to -8.5, and nothing at all is -11.
-    evidence_threshold: float = -9.0
+    # the right table for a short question scored -9.9, and texts about nothing of the kind score
+    # -10.9 to -11.3.
+    evidence_threshold: float = -10.5
 
     demo_accounts: bool = True
     app_env: Literal["local", "test"] = "local"

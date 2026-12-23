@@ -81,6 +81,7 @@ class State(TypedDict):
     calls: int  # of tools, failed ones included
     searches: list[bool]  # for each search in the documents, whether it found anything
     web_searched: bool
+    web_failed: bool  # it was tried, and gave no answer
     wanted: list[WantedCall]  # by the last reply, and not run yet
     broken: bool  # a reply could not be used; the next such reply ends the question
     sources: dict[int, Source]  # those the model could read for its last reply
@@ -168,13 +169,14 @@ def _web_search(state: State, turn: Turn, arguments: dict[str, str]) -> tuple[st
     request, llm, web = turn.request, turn.llm, turn.web
     # Only what the person typed: an earlier answer can quote a document.
     typed = [message.text for message in request.history if isinstance(message, HumanMessage)]
-    done = {"web_searched": True}
+    done: dict[str, Any] = {"web_searched": True}
     try:
         with timed(turn.timings, "web"):
             query = turn.patience.ask(lambda: write_web_query(llm, [*typed, request.question]))
             results = web.search(query)
     except (WebSearchFailed, BrokenToolCall):
-        return "Failed: the web search failed. The person should know that.", done
+        failed = "Failed: the web search failed. The person should know that."
+        return failed, {**done, "web_failed": True}
     if not results:
         return "The web search found nothing.", done
     turn.evidence.add_web(results)

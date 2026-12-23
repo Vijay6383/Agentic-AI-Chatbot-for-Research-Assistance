@@ -491,6 +491,25 @@ def test_the_threshold_counts_the_best_score_wherever_it_stands(
     assert ask(agent, alice).result.label == "not_found"
 
 
+@pytest.mark.parametrize(("score", "label"), [(-9.9, "documents"), (-10.9, "not_found")])
+def test_the_usual_threshold_keeps_a_right_table_and_drops_what_has_nothing_to_do_with_it(
+    index: ChunkIndex,
+    scripted_llm: ScriptedLLM,
+    scorer: Scorer,
+    add: Callable[..., UUID],
+    alice: UUID,
+    score: float,
+    label: str,
+):
+    """-9.9: the table of rooms for "Which room is the biggest?"."""
+    add(alice, DROPOUT)
+    scorer.default = score
+    threshold = get_settings().evidence_threshold
+    scripted_llm.responses[:] = [search(), "It was 0.1 [1].", search()]
+    agent = Agent(SearchService(index, scorer), scripted_llm, None, threshold)
+    assert ask(agent, alice).result.label == label
+
+
 def test_the_model_can_say_that_good_passages_do_not_answer(
     agent: Agent, scripted_llm: ScriptedLLM, add: Callable[..., UUID], alice: UUID
 ):
@@ -587,6 +606,57 @@ def test_a_failed_web_search_is_told_to_the_model_without_the_key(
     assert "the web search failed" in read(scripted_llm.calls[-1])
     assert "tvly" not in read(scripted_llm.calls[-1])
     assert told.result.label == "general" and told.result.text == "I could not look it up."
+
+
+@pytest.mark.parametrize(
+    "last",
+    [
+        [search("b"), search("c")],  # the fixed answer
+        ["I could not look it up."],  # an answer with no source, after weak searches
+        [NOT_FOUND],
+    ],
+)
+def test_when_the_web_search_failed_a_not_found_says_so(
+    agent: Agent,
+    scripted_llm: ScriptedLLM,
+    scorer: Scorer,
+    fake_tavily: FakeTavily,
+    add: Callable[..., UUID],
+    alice: UUID,
+    last: list[Any],
+):
+    add(alice, BIRDS)
+    scorer.default = WEAK
+    said = f"{NOT_FOUND}\n\nThe web search failed, so only your documents were searched."
+    for status, expected in ((500, said), (200, NOT_FOUND)):
+        fake_tavily.status, fake_tavily.results = status, []
+        scripted_llm.responses[:], scripted_llm._position = (
+            [search("a"), call("web_search"), "birds", *last],
+            0,
+        )
+        told = ask(agent, alice, "Who won?", web=True)
+        assert (told.result.text, told.result.label) == (expected, "not_found")
+        assert told.result.sources == [] and told.streamed == ""
+
+
+def test_a_failed_web_search_changes_no_other_answer(
+    agent: Agent,
+    scripted_llm: ScriptedLLM,
+    fake_tavily: FakeTavily,
+    add: Callable[..., UUID],
+    alice: UUID,
+):
+    add(alice, BIRDS, status="processing")
+    fake_tavily.status = 500
+    scripted_llm.responses[:] = [call("web_search"), "dropout", search()]
+    assert ask(agent, alice, web=True).result.text == STILL_PROCESSING
+    add(alice, DROPOUT)
+    scripted_llm.responses[:], scripted_llm._position = (
+        [call("web_search"), "dropout", search(), "It was 0.1 [1]."],
+        0,
+    )
+    told = ask(agent, alice, web=True)
+    assert (told.result.text, told.result.label) == ("It was 0.1 [1].", "documents")
 
 
 def test_only_links_to_the_web_results_of_this_question_stay_links(

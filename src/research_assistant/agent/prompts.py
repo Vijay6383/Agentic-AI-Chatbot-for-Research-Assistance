@@ -16,6 +16,7 @@ from research_assistant.agent.citations import check_citations
 from research_assistant.chunking.model import MAX_CHARACTERS_PER_TOKEN
 
 NOT_FOUND = "Your documents don't cover this question."
+WEB_FAILED = "The web search failed, so only your documents were searched."
 STILL_PROCESSING = "Your document is still being processed. Try again when it shows Ready."
 
 # Of a person's documents: some can be searched; none yet, but some are being processed; none.

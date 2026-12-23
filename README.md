@@ -31,7 +31,7 @@ search is back, with an agent that decides when to use it; the Python tool still
 - Web search, when you put a `TAVILY_API_KEY` in `.env`. It is used when your documents do not
   answer the question. The query is written from what you typed in this chat, never from a document
   or an earlier answer, so a text hidden in a document cannot send anything out. The query goes to
-  Tavily.
+  Tavily. If the web search fails and your documents do not have the answer, the reply says both.
 - A search looks by meaning and by keywords, merges the two lists, lets a small reranking model on
   your computer read the best 20, and orders them by all three, one vote each. The best 6 are used.
 - `POST /search` on the API (signed in) searches without a language model:
