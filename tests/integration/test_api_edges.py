@@ -15,7 +15,7 @@ from qdrant_client.http.exceptions import ResponseHandlingException
 from service_support import FrozenTime, drain_jobs
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
-from test_thin_path import ask, upload
+from test_thin_path import ask, ask_in_vain, upload
 
 from research_assistant.agent.llm import ScriptedLLM
 from research_assistant.api import deps
@@ -56,7 +56,7 @@ def only_message(response: httpx.Response) -> str:
 # ---- errors have one shape ------------------------------------------------------------------
 
 
-def test_every_kind_of_error_has_the_same_shape(client: TestClient, client_without_llm: TestClient):
+def test_every_kind_of_error_has_the_same_shape(client: TestClient):
     chat_id = client.post("/chats").json()["id"]
     responses = {
         404: client.get(f"/documents/{uuid4()}"),
@@ -68,10 +68,6 @@ def test_every_kind_of_error_has_the_same_shape(client: TestClient, client_witho
         "no file": client.post("/documents", files={"other": ("x.txt", b"x")}),
         "not a form": client.post("/documents", json={"a": 1}),
         "unsupported": client.post("/documents", files={"file": ("a.bin", b"\x00\x01\x02")}),
-        "no model": client_without_llm.post(
-            f"/chats/{client_without_llm.post('/chats').json()['id']}/messages",
-            json={"question": "Hello?"},
-        ),
     }
     statuses = {key: response.status_code for key, response in responses.items()}
     assert statuses == {
@@ -84,7 +80,6 @@ def test_every_kind_of_error_has_the_same_shape(client: TestClient, client_witho
         "no file": 422,
         "not a form": 415,
         "unsupported": 400,
-        "no model": 503,
     }
     for response in responses.values():
         only_message(response)
@@ -207,12 +202,8 @@ def test_a_model_timeout_gives_a_plain_message_not_a_500(
 ):
     upload(client, "paper.pdf", two_page_pdf_bytes)
     scripted_llm.responses[:] = [httpx.ReadTimeout("timed out after 180 s")]
-    response = client.post(
-        f"/chats/{client.post('/chats').json()['id']}/messages", json={"question": "Dropout?"}
-    )
-    assert response.status_code == 504
-    assert "took too long" in only_message(response)
-    assert "180" not in response.text
+    message = ask_in_vain(client, "Dropout?")
+    assert "took too long" in message and "180" not in message
     assert "did not answer in time (ReadTimeout)" in caplog.text  # logged, without its text
     assert "180" not in caplog.text
 

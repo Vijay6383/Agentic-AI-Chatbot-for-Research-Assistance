@@ -8,6 +8,7 @@ while an attempt is running share its result instead of starting their own.
 
 import logging
 import threading
+from collections.abc import Callable
 
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
@@ -67,7 +68,10 @@ class _Attempt:
 
 
 class DatabaseSetup:
-    def __init__(self) -> None:
+    def __init__(self, afterwards: Callable[[], None] | None = None) -> None:
+        """``afterwards`` belongs to the setup: it runs after the migration, and the database
+        is not ready until it has worked."""
+        self._afterwards = afterwards
         self._guard = threading.Lock()
         self._attempt: _Attempt | None = None
         self._ready = False
@@ -120,6 +124,8 @@ class DatabaseSetup:
     def _run(self) -> None:
         try:
             upgrade_database_locked()
+            if self._afterwards is not None:
+                self._afterwards()
         except OperationalError as error:
             if is_connection_failure(error):
                 self.report_down(error)

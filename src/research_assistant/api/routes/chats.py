@@ -1,13 +1,15 @@
+from functools import partial
 from uuid import UUID
 
 from fastapi import APIRouter
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.selectable import ForUpdateArg
 
-from research_assistant.agent.events import ResultEvent
 from research_assistant.agent.graph import AgentRequest
+from research_assistant.api import messages
+from research_assistant.api.asking import Answering, EventStream, LoopDep, PlacesDep
 from research_assistant.api.deps import AgentDep, CurrentUser, DocumentServiceDep
-from research_assistant.api.messages import fill_in, history, messages_of
 from research_assistant.api.schemas import (
     AskIn,
     ChatChangeIn,
@@ -16,27 +18,30 @@ from research_assistant.api.schemas import (
     ChatOut,
     MessageOut,
 )
-from research_assistant.db.models import Chat, Message, MessageRole, MessageStatus, User
+from research_assistant.db.models import Chat, Message, User
 from research_assistant.db.session import session_scope
 from research_assistant.errors import UserFacingError
 
 router = APIRouter(prefix="/chats", tags=["chats"])
 
 
-def _owned_chat(session: Session, user: User, chat_id: UUID) -> Chat:
-    chat = session.get(Chat, chat_id)
+def _owned_chat(session: Session, user: User, chat_id: UUID, *, lock: bool = False) -> Chat:
+    """``lock``: nobody else changes the chat until this transaction ends. The next question waits
+    too, so that each question is followed by its own reply. Everything that only reads goes on."""
+    key_share = ForUpdateArg(key_share=True)  # FOR NO KEY UPDATE
+    chat = session.get(Chat, chat_id, with_for_update=key_share if lock else None)
     if chat is None or chat.user_id != user.id:  # someone else's chat looks like no chat
         raise UserFacingError("Chat not found.", status=404)
     return chat
 
 
-def _chat_out(chat: Chat, messages: list[MessageOut]) -> ChatOut:
+def _chat_out(chat: Chat, said: list[MessageOut]) -> ChatOut:
     return ChatOut(
         id=chat.id,
         title=chat.title,
         web_enabled=chat.web_enabled,
         created_at=chat.created_at,
-        messages=messages,
+        messages=said,
     )
 
 
@@ -70,14 +75,14 @@ def list_chats(user: CurrentUser) -> list[ChatInfoOut]:
 def get_chat(chat_id: UUID, user: CurrentUser) -> ChatOut:
     with session_scope() as session:
         chat = _owned_chat(session, user, chat_id)
-        return _chat_out(chat, messages_of(session, chat.id))
+        return _chat_out(chat, messages.messages_of(session, chat.id))
 
 
 @router.patch("/{chat_id}", response_model=ChatInfoOut)
 def change_chat(chat_id: UUID, body: ChatChangeIn, user: CurrentUser) -> ChatInfoOut:
     """Turn the web search on or off, from the next question on."""
     with session_scope() as session:
-        chat = _owned_chat(session, user, chat_id)
+        chat = _owned_chat(session, user, chat_id, lock=True)
         chat.web_enabled = body.web_enabled
         return ChatInfoOut.model_validate(chat)
 
@@ -86,35 +91,36 @@ def change_chat(chat_id: UUID, body: ChatChangeIn, user: CurrentUser) -> ChatInf
 def delete_chat(chat_id: UUID, user: CurrentUser) -> None:
     """Delete the chat; the database removes its messages with their sources and images."""
     with session_scope() as session:
-        session.delete(_owned_chat(session, user, chat_id))
+        session.delete(_owned_chat(session, user, chat_id, lock=True))
 
 
-@router.post("/{chat_id}/messages", response_model=MessageOut)
+@router.post("/{chat_id}/messages", response_class=EventStream, status_code=200)
 def ask(
     chat_id: UUID,
     body: AskIn,
     user: CurrentUser,
     agent: AgentDep,
     documents: DocumentServiceDep,
-) -> MessageOut:
-    """Ask a question. Returns the answer with its sources."""
-    with session_scope() as session:
-        web_enabled = _owned_chat(session, user, chat_id).web_enabled
-        earlier = history(session, chat_id)
+    places: PlacesDep,
+    loop: LoopDep,
+) -> EventStream:
+    """Ask a question. The answer comes as server-sent events: ``tool``, ``token``, ``progress``
+    and ``waiting`` while it is made, and at the end ``result`` with all of it, or ``error``.
+
+    What is wrong with the question itself is an ordinary error, and nothing is saved.
+    """
     documents.check_owned(user.id, body.document_ids or [])
-    # No transaction is open while the agent works.
-    request = AgentRequest(user.id, body.question, earlier, body.document_ids, web_enabled)
-    [answer] = [e.result for e in agent.run(request) if isinstance(e, ResultEvent)]
-    with session_scope() as session:
-        session.add(Message(chat_id=chat_id, role=MessageRole.USER, content=body.question))
-        session.flush()  # the question gets the earlier time stamp
-        reply = Message(
-            chat_id=chat_id,
-            role=MessageRole.ASSISTANT,
-            content=answer.text,
-            status=MessageStatus.DONE,
-        )
-        session.add(reply)
-        session.flush()
-        session.refresh(reply)
-        return fill_in(session, reply, answer)
+    places.take(user.id)
+    try:
+        with session_scope() as session:
+            chat = _owned_chat(session, user, chat_id, lock=True)
+            earlier = messages.history(session, chat_id)
+            web_enabled = chat.web_enabled
+            reply_id = messages.save_question(session, chat, body.question)
+        request = AgentRequest(user.id, body.question, earlier, body.document_ids, web_enabled)
+        answering = Answering(agent, request, reply_id, loop, partial(places.give_back, user.id))
+    except BaseException:
+        places.give_back(user.id)
+        raise
+    answering.start()  # from here on the place is given back there
+    return EventStream(answering)

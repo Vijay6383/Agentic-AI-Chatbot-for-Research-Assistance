@@ -18,7 +18,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 from test_job_worker import WAIT, wait_for
 from test_jobs import job_of, make_service, points, reload
-from test_thin_path import upload
+from test_thin_path import ask_in_vain, upload
 
 from research_assistant import cli
 from research_assistant.db.locks import SPLITTING_LOCK, LockLost
@@ -625,16 +625,14 @@ def test_a_search_in_a_collection_of_another_model_says_that_reindex_is_needed(
     assert "research-assistant reindex" in str(error.value)
 
 
-def test_a_question_gets_a_plain_503_when_the_model_was_changed(
+def test_a_question_gets_a_plain_error_when_the_model_was_changed(
     db: Session, client: TestClient, qdrant: QdrantClient, embedder: Embedder
 ):
     upload(client, "a.txt", b"The dropout rate was 0.1.")  # without a document nothing is searched
     made = ChunkIndex(qdrant, Renamed(embedder), "structural-v1")  # type: ignore[arg-type]
     made.renew()
     made.switch()
-    chat = client.post("/chats").json()["id"]
-    response = client.post(f"/chats/{chat}/messages", json={"question": "Dropout?"})
-    assert (response.status_code, response.json()) == (503, {"message": REINDEX_NEEDED})
+    assert ask_in_vain(client, "Dropout?") == REINDEX_NEEDED
 
 
 def test_the_worker_ends_with_a_message_that_names_reindex(

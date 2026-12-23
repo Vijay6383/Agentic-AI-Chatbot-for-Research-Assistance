@@ -24,6 +24,7 @@ from langchain_core.messages import (
     HumanMessage,
     ToolMessage,
 )
+from service_support import events_of
 from sqlalchemy import update
 from sqlalchemy.orm import Session
 
@@ -1190,9 +1191,9 @@ def test_the_chat_gives_its_earlier_messages_and_its_web_setting(
 
         def say(question: str) -> dict[str, Any]:
             response = client.post(f"/chats/{chat}/messages", json={"question": question})
-            assert response.status_code == 200, response.text
-            body: dict[str, Any] = response.json()
-            return body
+            name, data = events_of(response.text)[-1]
+            assert name == "result", data
+            return data
 
         first = say("What is dropout?")
         assert first["label"] == "web"
@@ -1203,7 +1204,8 @@ def test_the_chat_gives_its_earlier_messages_and_its_web_setting(
             "excerpt": "Dropout is a method.", "url": "https://web.example/dropout",
             "ranks": None,
         }  # fmt: skip
-        assert client.get(f"/chats/{chat}").json()["messages"][1] == first  # it is saved
+        saved = client.get(f"/chats/{chat}").json()["messages"][1]
+        assert (saved["id"], saved["sources"]) == (first["message_id"], [citation])
 
         db.execute(update(Chat).values(web_enabled=False))
         db.commit()

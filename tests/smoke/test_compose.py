@@ -9,7 +9,7 @@ from subprocess import CompletedProcess
 
 import httpx
 import pytest
-from api_client import ApiClient, Document
+from api_client import Answer, ApiClient, Document, Words
 from smoke_support import wait_until
 
 READY_TIMEOUT_SECONDS = 600  # a cold worker loads the embedding and Docling's models first
@@ -31,6 +31,16 @@ def wait_until_ready(api: ApiClient, uploaded: Document) -> Document:
     return document
 
 
+def ask(api: ApiClient, question: str) -> Answer:
+    """Ask in a new chat, over the stream. The answer that ends it must also be saved."""
+    chat_id = api.new_chat()
+    *events, answer = api.ask(chat_id, question)
+    assert isinstance(answer, Answer) and any(isinstance(event, Words) for event in events)
+    saved = api.chat(chat_id).messages[-1]
+    assert (saved.id, saved.status, saved.text) == (answer.message_id, "done", answer.text)
+    return answer
+
+
 def test_the_app_starts_and_every_service_that_matters_is_ready(api_address: str):
     health = httpx.get(f"{api_address}/health/ready", timeout=10).json()
     assert health["ready"] is True
@@ -46,7 +56,7 @@ def test_a_question_about_page_two_is_answered_with_a_citation_on_page_two(
     document = wait_until_ready(api, uploaded)
     assert document.page_count == 2
 
-    answer = api.ask("What dropout rate was used?")
+    answer = ask(api, "What dropout rate was used?")
 
     assert answer.text == "The documents answer this question [1]."  # the scripted model
     [citation] = answer.citations
@@ -69,7 +79,7 @@ def test_a_pdf_without_embedded_fonts_keeps_its_footnotes(api: ApiClient):
     data = (Path(__file__).parents[1] / "fixtures" / "documents" / "footnotes.pdf").read_bytes()
     wait_until_ready(api, api.upload("footnotes.pdf", data))
 
-    [citation] = api.ask("In what currency does the southern region report?").citations
+    [citation] = ask(api, "In what currency does the southern region report?").citations
 
     assert citation.filename == "footnotes.pdf"
     excerpt = " ".join((citation.excerpt or "").split())

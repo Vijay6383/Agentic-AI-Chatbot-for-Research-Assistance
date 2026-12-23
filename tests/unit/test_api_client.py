@@ -6,8 +6,18 @@ import threading
 from collections.abc import Iterator
 
 import pytest
-from api_client import ApiClient, ApiError
-from stub_api import StubApi, json_reply
+from api_client import (
+    Answer,
+    ApiClient,
+    ApiError,
+    Event,
+    Progress,
+    StillWorking,
+    ToolUse,
+    Waiting,
+    Words,
+)
+from stub_api import COMMENT, StubApi, event, json_reply, stream_reply
 
 
 @pytest.fixture
@@ -58,12 +68,25 @@ def test_a_failed_document_keeps_its_reason(api: StubApi):
     assert document.status == "failed" and document.error == "No text found."
 
 
-def test_ask_opens_a_chat_once_and_returns_the_answer_with_its_citations(api: StubApi):
+def streamed(api: StubApi, *parts: bytes) -> list[Event]:
+    """What the client makes of an answer with these parts."""
+    api.route("POST", r"/chats/[^/]+/messages", lambda r: stream_reply(iter(parts)))
+    return list(ApiClient(api.url).ask("c1", "Q?"))
+
+
+def test_ask_gives_what_happens_and_at_last_the_answer_which_is_then_in_the_chat(api: StubApi):
     client = ApiClient(api.url)
     client.upload("paper.pdf", b"x")
-    first = client.ask("What dropout rate was used?")
-    assert first.text == "The dropout rate was 0.1 [1]." and first.chat_id
-    [citation] = first.citations
+    chat_id = client.new_chat()
+    assert client.chat(chat_id).messages == []
+    *events, answer = client.ask(chat_id, "What dropout rate was used?")
+    assert events[:2] == [
+        ToolUse("search_documents", "started"),
+        ToolUse("search_documents", "finished"),
+    ]
+    assert "".join(e.text for e in events if isinstance(e, Words)) == api.answer_text
+    assert isinstance(answer, Answer) and answer.text == "The dropout rate was 0.1 [1]."
+    [citation] = answer.citations
     assert (citation.marker, citation.filename, citation.page_start, citation.page_end) == (
         1,
         "paper.pdf",
@@ -72,19 +95,100 @@ def test_ask_opens_a_chat_once_and_returns_the_answer_with_its_citations(api: St
     )
     assert "dropout rate of 0.1" in (citation.excerpt or "")
 
-    second = client.ask("And the batch size?", chat_id=first.chat_id)
-    assert second.chat_id == first.chat_id
-    paths = [r.path for r in api.requests if r.method == "POST"]
-    assert paths.count("/chats") == 1  # the second question reused the chat
-    assert paths[-1] == f"/chats/{first.chat_id}/messages"
+    question, reply = client.chat(chat_id).messages
+    assert (question.role, question.text) == ("user", "What dropout rate was used?")
+    assert (reply.id, reply.status, reply.text) == (answer.message_id, "done", answer.text)
+    assert reply.citations == answer.citations
 
 
 def test_ask_sends_the_question_and_the_chosen_documents(api: StubApi):
-    ApiClient(api.url).ask("Why?", document_ids=["7d1f6a52-0000-4000-8000-000000000001"])
+    client = ApiClient(api.url)
+    chat_id = client.new_chat()
+    list(client.ask(chat_id, "Why?", document_ids=["7d1f6a52-0000-4000-8000-000000000001"]))
     body = json.loads(api.requests[-1].body)
     assert body == {"question": "Why?", "document_ids": ["7d1f6a52-0000-4000-8000-000000000001"]}
-    ApiClient(api.url).ask("Why?")
+    list(client.ask(chat_id, "Why?"))
     assert json.loads(api.requests[-1].body) == {"question": "Why?"}
+
+
+END = event("result", message_id="m1", text="Done.", label=None, sources=[])
+
+
+def test_every_event_is_given_also_that_nothing_happens_and_unknown_ones_are_left_out(
+    api: StubApi,
+):
+    assert streamed(
+        api,
+        event("waiting", seconds=12),
+        COMMENT,
+        event("progress", percent=40, note="Reading section 2"),
+        event("later", something="new"),
+        event("token", text="one \u2028 line\n"),
+        END,
+    ) == [
+        Waiting(12),
+        StillWorking(),
+        Progress(40, "Reading section 2"),
+        Words("one \u2028 line\n"),
+        Answer("m1", "Done.", None, []),
+    ]
+
+
+def test_an_error_in_the_middle_of_an_answer_is_raised_in_its_own_words(api: StubApi):
+    api.failure = "The model is away."
+    client = ApiClient(api.url)
+    events = []
+    with pytest.raises(ApiError, match=r"^The model is away\.$"):
+        for told in client.ask(client.new_chat(), "Q?"):
+            events.append(told)
+    assert any(isinstance(e, Words) for e in events)
+
+
+def test_an_error_before_the_answer_has_its_message_and_its_status(api: StubApi):
+    refusal = json_reply(429, {"message": "Too many questions."})
+    api.route("POST", r"/chats/[^/]+/messages", lambda r: refusal)
+    with pytest.raises(ApiError) as caught:
+        list(ApiClient(api.url).ask("c1", "Q?"))
+    assert (str(caught.value), caught.value.status) == ("Too many questions.", 429)
+
+
+@pytest.mark.parametrize("parts", [[], [event("token", text="One ")], [COMMENT]])
+def test_an_answer_without_an_end_is_a_lost_connection(api: StubApi, parts: list[bytes]):
+    with pytest.raises(ApiError, match="connection to the API .* was lost"):
+        streamed(api, *parts)
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        b"event: token\ndata: not json\n\n",
+        event("token", words="x"),
+        event("result", text="no more than that"),
+        b"event: token\ndata: 5\n\n",
+    ],
+)
+def test_an_event_that_cannot_be_read_is_reported_not_raised_as_a_crash(api: StubApi, part: bytes):
+    with pytest.raises(ApiError, match="did not understand"):
+        streamed(api, part)
+
+
+def test_closing_the_iterator_ends_the_connection(api: StubApi):
+    gone = threading.Event()
+
+    def events() -> Iterator[bytes]:
+        try:
+            while True:
+                yield COMMENT
+                gone.wait(0.01)
+        finally:
+            gone.set()
+
+    api.route("POST", r"/chats/[^/]+/messages", lambda r: stream_reply(events()))
+    answer = ApiClient(api.url).ask("c1", "Q?")
+    assert next(answer) == StillWorking()
+    assert not gone.is_set()
+    answer.close()
+    assert gone.wait(10)
 
 
 def test_the_token_is_sent_as_a_bearer_token_and_only_when_there_is_one(api: StubApi):
@@ -122,9 +226,9 @@ def test_a_success_the_screen_cannot_read_is_reported_not_raised_as_a_crash(api:
     api.route("GET", "/documents", lambda r: json_reply(200, {"unexpected": True}))
     with pytest.raises(ApiError, match="did not understand"):
         ApiClient(api.url).documents()
-    api.route("POST", r"/chats/[^/]+/messages", lambda r: json_reply(200, {"text": 5}))
+    api.route("GET", "/chats/c1", lambda r: json_reply(200, {"id": "c1", "title": "x"}))
     with pytest.raises(ApiError, match="did not understand"):
-        ApiClient(api.url).ask("Q?")
+        ApiClient(api.url).chat("c1")
 
 
 def test_an_api_that_is_down_is_named_with_its_address():
@@ -132,7 +236,7 @@ def test_an_api_that_is_down_is_named_with_its_address():
     for call in (
         lambda c: c.documents(),
         lambda c: c.upload("a.txt", b"x"),
-        lambda c: c.ask("Q?"),
+        lambda c: list(c.ask("c1", "Q?")),
     ):
         with pytest.raises(ApiError) as caught:
             call(ApiClient(address))
@@ -150,9 +254,8 @@ def test_an_api_that_stops_while_the_screen_is_open_gives_the_same_message(api: 
 
 def test_a_slow_answer_ends_with_a_plain_message_after_the_timeout(api: StubApi):
     api.delay = 2
-    client = ApiClient(api.url, ask_timeout=0.3)
     with pytest.raises(ApiError, match="did not answer in time"):
-        client.ask("Q?")
+        list(ApiClient(api.url, silence_timeout=0.3).ask("c1", "Q?"))
     with pytest.raises(ApiError, match="did not answer in time"):
         ApiClient(api.url, timeout=0.3).documents()
     with pytest.raises(ApiError, match="did not answer in time"):

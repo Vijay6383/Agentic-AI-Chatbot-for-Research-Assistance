@@ -114,20 +114,21 @@ def every_split(text: str) -> list[list[str]]:
 # ---- what is code -------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("text", "pieces"),
-    [
-        ("a\n```py title\nx\n\ny\n```\nb", ["a\n", ("x\n\ny", "py"), "b"]),
-        ("```\nx", [("x", "")]),  # never closed
-        ("```", [("", "")]),
-        ("1. a\n     ~~~~\n   ~~~\n\t~~~~~ \nb", ["1. a\n", ("   ~~~", ""), "b"]),
-        ("```\n~~~\n``\n```x\n```` \nb", [("~~~\n``\n```x", ""), "b"]),
-        ("``\nx\n``", ["``\nx\n``"]),
-        ("```x``` and\n> ```\nx", ["```x``` and\n> ```\nx"]),  # on one line, and in a quote
-        ("~~~ a`b\nx", ["~~~ a`b\nx"]),
-        ("", []),
-    ],
-)
+# Texts, and how they are divided: ordinary text, or code with its language.
+BLOCKS: list[tuple[str, list[str | tuple[str, str]]]] = [
+    ("a\n```py title\nx\n\ny\n```\nb", ["a\n", ("x\n\ny", "py"), "b"]),
+    ("```\nx", [("x", "")]),  # never closed
+    ("```", [("", "")]),
+    ("1. a\n     ~~~~\n   ~~~\n\t~~~~~ \nb", ["1. a\n", ("   ~~~", ""), "b"]),
+    ("```\n~~~\n``\n```x\n```` \nb", [("~~~\n``\n```x", ""), "b"]),
+    ("``\nx\n``", ["``\nx\n``"]),
+    ("```x``` and\n> ```\nx", ["```x``` and\n> ```\nx"]),  # on one line, and in a quote
+    ("~~~ a`b\nx", ["~~~ a`b\nx"]),
+    ("", []),
+]
+
+
+@pytest.mark.parametrize(("text", "pieces"), BLOCKS)
 def test_a_block_of_code_is_what_stands_between_two_lines_of_marks(
     text: str, pieces: list[str | tuple[str, str]]
 ):

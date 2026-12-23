@@ -27,7 +27,7 @@ from test_jobs import (
 from test_thin_path import ask, upload
 
 from research_assistant.agent.events import Event
-from research_assistant.agent.graph import Agent, AgentRequest
+from research_assistant.agent.graph import Agent
 from research_assistant.api.messages import documents_still_there
 from research_assistant.db.models import (
     Chat,
@@ -221,8 +221,8 @@ def answer_then(monkeypatch: pytest.MonkeyPatch, between: Callable[[], None]) ->
     """Run ``between`` after the answer is made and before it is saved."""
     real = Agent.run
 
-    def run(self: Agent, request: AgentRequest) -> Iterator[Event]:
-        yield from real(self, request)
+    def run(self: Agent, *arguments: Any) -> Iterator[Event]:
+        yield from real(self, *arguments)
         between()
 
     monkeypatch.setattr(Agent, "run", run)

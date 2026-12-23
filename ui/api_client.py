@@ -3,17 +3,18 @@
 Every failure becomes an ``ApiError`` with a message that can be shown to the person as it is.
 """
 
-from collections.abc import Callable
+import json
+from collections.abc import Callable, Generator, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import httpx
 
 DOWN = "The API at {address} is not reachable. Start it, then try again."
-TOO_SLOW = (
-    "The API did not answer in time. A local language model can need over a minute "
-    "to load; wait a little and try again."
-)
+TOO_SLOW = "The API did not answer in time. Wait a little and try again."
+LOST = "The connection to the API at {address} was lost. Try again."
 NOT_UNDERSTOOD = "The API sent an answer this screen did not understand."
 
 
@@ -59,11 +60,71 @@ class Citation:
 
 
 @dataclass(frozen=True)
-class Answer:
-    chat_id: str
+class Message:
+    """A question or a reply of a chat. ``status`` is "done", "pending" (still being answered),
+    "interrupted" or "failed", with the reason as ``text``."""
+
+    id: str
+    role: str
+    status: str
     text: str
     label: str | None
     citations: list[Citation]
+
+
+@dataclass(frozen=True)
+class Chat:
+    id: str
+    title: str
+    messages: list[Message]
+
+
+# ---- what happens while a question is answered -------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ToolUse:
+    name: str  # "search_documents" or "web_search"
+    state: str  # "started" or "finished"
+
+
+@dataclass(frozen=True)
+class Words:
+    """The next words of the answer. ``Answer`` replaces all of them."""
+
+    text: str
+
+
+@dataclass(frozen=True)
+class Progress:
+    percent: int
+    note: str
+
+
+@dataclass(frozen=True)
+class Waiting:
+    """The model's limit is reached; the answer goes on after this time."""
+
+    seconds: int
+
+
+@dataclass(frozen=True)
+class StillWorking:
+    """Nothing has happened for some seconds. It is told so that the screen can do something in
+    this time too: see ``follow`` in ``app.py``."""
+
+
+@dataclass(frozen=True)
+class Answer:
+    """The whole answer; the last thing that happens."""
+
+    message_id: str
+    text: str
+    label: str | None
+    citations: list[Citation]
+
+
+Event = ToolUse | Words | Progress | Waiting | StillWorking | Answer
 
 
 def _account(data: dict[str, Any]) -> Account:
@@ -96,6 +157,48 @@ def _citation(data: dict[str, Any]) -> Citation:
     )
 
 
+def _message(data: dict[str, Any]) -> Message:
+    return Message(
+        id=str(data["id"]),
+        role=str(data["role"]),
+        status=str(data["status"]),
+        text=str(data["text"]),
+        label=data.get("label"),
+        citations=[_citation(item) for item in data["sources"]],
+    )
+
+
+def _chat(data: dict[str, Any]) -> Chat:
+    return Chat(
+        id=str(data["id"]),
+        title=str(data["title"]),
+        messages=[_message(item) for item in data["messages"]],
+    )
+
+
+def _event(name: str, written: str) -> Event | None:
+    """None for an event that this screen does not know."""
+    data = json.loads(written)
+    if name == "tool":
+        return ToolUse(name=str(data["name"]), state=str(data["state"]))
+    if name == "token":
+        return Words(str(data["text"]))
+    if name == "progress":
+        return Progress(percent=int(data["percent"]), note=str(data["note"]))
+    if name == "waiting":
+        return Waiting(int(data["seconds"]))
+    if name == "result":
+        return Answer(
+            message_id=str(data["message_id"]),
+            text=str(data["text"]),
+            label=data.get("label"),
+            citations=[_citation(item) for item in data["sources"]],
+        )
+    if name == "error":
+        raise ApiError(str(data["message"]))
+    return None
+
+
 class ApiClient:
     def __init__(
         self,
@@ -104,13 +207,14 @@ class ApiClient:
         *,
         timeout: float = 15.0,
         upload_timeout: float = 120.0,
-        ask_timeout: float = 300.0,
+        silence_timeout: float = 60.0,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._headers = {} if token is None else {"Authorization": f"Bearer {token}"}
         self._timeout = timeout
         self._upload_timeout = upload_timeout
-        self._ask_timeout = ask_timeout
+        # While a question is answered the API says something every 5 seconds.
+        self._silence_timeout = silence_timeout
 
     def register(self, email: str, password: str) -> Account:
         """Make an account and sign in to it."""
@@ -147,33 +251,55 @@ class ApiClient:
         body = self._send("GET", "/documents", self._timeout)
         return self._read(body, lambda items: [_document(item) for item in items])
 
+    def new_chat(self) -> str:
+        """Make a chat. Returns its ID."""
+        body = self._send("POST", "/chats", self._timeout)
+        return self._read(body, lambda chat: str(chat["id"]))
+
+    def chat(self, chat_id: str) -> Chat:
+        """The chat with all its messages, oldest first."""
+        return self._read(self._send("GET", f"/chats/{chat_id}", self._timeout), _chat)
+
     def ask(
-        self,
-        question: str,
-        chat_id: str | None = None,
-        document_ids: list[str] | None = None,
-    ) -> Answer:
-        """Ask in the given chat, or in a new one. The answer says which chat it belongs to."""
-        if chat_id is None:
-            created = self._send("POST", "/chats", self._timeout)
-            chat_id = self._read(created, lambda chat: str(chat["id"]))
+        self, chat_id: str, question: str, document_ids: list[str] | None = None
+    ) -> Generator[Event, None, None]:
+        """Ask, and give what happens as it happens; the last event is the ``Answer``. An answer
+        that fails raises an ``ApiError``, also in the middle.
+
+        Close it to stop the answer: the API then notices that nobody reads it.
+        """
         payload: dict[str, Any] = {"question": question}
         if document_ids is not None:
             payload["document_ids"] = document_ids
-        body = self._send("POST", f"/chats/{chat_id}/messages", self._ask_timeout, json=payload)
-        asked_in = chat_id
-        return self._read(
-            body,
-            lambda message: Answer(
-                chat_id=asked_in,
-                text=str(message["text"]),
-                label=message.get("label"),
-                citations=[_citation(item) for item in message["sources"]],
-            ),
-        )
+        with (
+            self._plain_errors(),
+            httpx.stream(
+                "POST",
+                f"{self._base_url}/chats/{chat_id}/messages",
+                headers=self._headers,
+                timeout=httpx.Timeout(self._silence_timeout, connect=5.0),
+                json=payload,
+            ) as response,
+        ):
+            if response.status_code >= 400:
+                response.read()
+                self._body(response)
+            name = ""
+            for line in response.iter_lines():
+                if line.startswith(":"):  # a comment, which the API sends while nothing happens
+                    yield StillWorking()
+                elif line.startswith("event: "):
+                    name = line.removeprefix("event: ")
+                elif line.startswith("data: "):
+                    event = self._read(line.removeprefix("data: "), partial(_event, name))
+                    if event is not None:
+                        yield event
+                    if isinstance(event, Answer):
+                        return
+        raise ApiError(LOST.format(address=self._base_url))  # it ended without an end
 
     def _send(self, method: str, path: str, timeout: float, **options: Any) -> Any:
-        try:
+        with self._plain_errors():
             response = httpx.request(
                 method,
                 self._base_url + path,
@@ -181,6 +307,13 @@ class ApiClient:
                 timeout=httpx.Timeout(timeout, connect=min(timeout, 5.0)),
                 **options,
             )
+        return self._body(response)
+
+    @contextmanager
+    def _plain_errors(self) -> Iterator[None]:
+        """What can go wrong on the way to the API and back, in plain words."""
+        try:
+            yield
         except (httpx.InvalidURL, httpx.UnsupportedProtocol):
             raise ApiError(
                 f"The API address {self._base_url!r} is not a valid web address. "
@@ -191,9 +324,11 @@ class ApiClient:
         except httpx.TimeoutException:
             raise ApiError(TOO_SLOW) from None
         except httpx.TransportError:
-            raise ApiError(
-                f"The connection to the API at {self._base_url} was lost. Try again."
-            ) from None
+            raise ApiError(LOST.format(address=self._base_url)) from None
+
+    @staticmethod
+    def _body(response: httpx.Response) -> Any:
+        """What the API answered. An error that it answered with is raised."""
         try:
             body = response.json()
         except ValueError:

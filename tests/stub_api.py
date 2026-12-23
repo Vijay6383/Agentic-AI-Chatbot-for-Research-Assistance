@@ -8,12 +8,14 @@ import json
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from uuid import uuid4
 
-Reply = tuple[int, bytes, dict[str, str]]
+# Status, body and headers. The parts of an iterator are sent one by one, as they come; it is
+# closed when the client has gone.
+Reply = tuple[int, bytes | Iterator[bytes], dict[str, str]]
 Handler = Callable[["Request"], Reply]
 
 
@@ -29,8 +31,22 @@ def json_reply(status: int, payload: Any) -> Reply:
     return status, json.dumps(payload).encode(), {"Content-Type": "application/json"}
 
 
+COMMENT = b": still working\n\n"
+
+
+def event(name: str, /, **data: Any) -> bytes:
+    """One event of a streamed answer."""
+    return f"event: {name}\ndata: {json.dumps(data)}\n\n".encode()
+
+
+def stream_reply(events: Iterator[bytes]) -> Reply:
+    return 200, events, {"Content-Type": "text/event-stream"}
+
+
 class StubApi:
     def __init__(self) -> None:
+        self.chats: dict[str, list[dict[str, Any]]] = {}  # chat ID -> messages
+        self.failure: str | None = None  # a question fails with this message
         self.documents: list[dict[str, Any]] = []
         self.upload_status = "ready"  # what a new upload looks like ("queued" with no worker)
         self.requests: list[Request] = []
@@ -84,8 +100,15 @@ class StubApi:
                 self._send(*json_reply(404, {"message": "Not Found."}))
 
             def _send(
-                self, status: int, payload: bytes, extra: dict[str, str], close: bool = False
+                self,
+                status: int,
+                payload: bytes | Iterator[bytes],
+                extra: dict[str, str],
+                close: bool = False,
             ) -> None:
+                if not isinstance(payload, bytes):
+                    self._send_parts(status, payload, extra)
+                    return
                 try:
                     self.send_response(status)
                     for name, value in extra.items():
@@ -98,6 +121,20 @@ class StubApi:
                     self.wfile.write(payload)
                 except OSError:
                     pass  # the client is gone
+
+            def _send_parts(
+                self, status: int, parts: Iterator[bytes], extra: dict[str, str]
+            ) -> None:
+                self.close_connection = True  # which is also how the client sees the end
+                try:
+                    self.send_response(status)
+                    for name, value in {**extra, "Connection": "close"}.items():
+                        self.send_header(name, value)
+                    self.end_headers()
+                    for part in parts:
+                        self.wfile.write(part)
+                except OSError:
+                    parts.close()  # type: ignore[attr-defined]  # the client is gone
 
             do_GET = do_POST = do_DELETE = _handle
 
@@ -116,6 +153,7 @@ class StubApi:
         self.route("POST", r"/documents/[^/]+/retry", self._retry)
         self.route("DELETE", r"/documents/[^/]+", self._delete)
         self.route("POST", "/chats", self._new_chat)
+        self.route("GET", r"/chats/[^/]+", self._chat)
         self.route("POST", r"/chats/[^/]+/messages", self._answer)
 
     def route(self, method: str, pattern: str, handler: Handler) -> None:
@@ -130,7 +168,17 @@ class StubApi:
     def _new_chat(self, request: Request) -> Reply:
         if self.signed_out:
             return self.ended()
-        return json_reply(201, {"id": str(uuid4()), "title": "x"})
+        chat_id = str(uuid4())
+        self.chats[chat_id] = []
+        return json_reply(201, {"id": chat_id, "title": "x", "messages": []})
+
+    def _chat(self, request: Request) -> Reply:
+        if self.signed_out:
+            return self.ended()
+        chat_id = request.path.split("/")[2]
+        if chat_id not in self.chats:
+            return json_reply(404, {"message": "Chat not found."})
+        return json_reply(200, {"id": chat_id, "title": "x", "messages": self.chats[chat_id]})
 
     def _documents(self, request: Request) -> Reply:
         if self.signed_out:
@@ -198,37 +246,72 @@ class StubApi:
         self.documents[:] = [d for d in self.documents if d["id"] != wanted]
         return json_reply(202, {"id": wanted, "status": "deleting"})
 
+    @staticmethod
+    def message(role: str, status: str, text: str, **more: Any) -> dict[str, Any]:
+        """A message as the API gives it."""
+        empty = {"label": None, "sources": [], "images": [], "timings_ms": None}
+        return {
+            "id": str(uuid4()),
+            "role": role,
+            "status": status,
+            "text": text,
+            "created_at": "2026-12-20T10:00:00Z",
+            **empty,
+            **more,
+        }
+
+    def save_question(self, request: Request) -> dict[str, Any]:
+        """Save the question and its reply, which is still pending. Returns the reply."""
+        messages = self.chats[request.path.split("/")[2]]
+        messages.append(self.message("user", "done", json.loads(request.body)["question"]))
+        messages.append(self.message("assistant", "pending", ""))
+        return messages[-1]
+
+    def finish(self, reply: dict[str, Any]) -> bytes:
+        """Save the answer in ``reply``, and give the event with it."""
+        answer = {
+            "text": self.answer_text,
+            "label": "documents",
+            "sources": self._sources(),
+            "images": [],
+            "timings_ms": {"total": 5},
+        }
+        reply.update(answer, status="done")
+        return event("result", message_id=reply["id"], **answer)
+
     def _answer(self, request: Request) -> Reply:
         if self.signed_out:
             return self.ended()
-        citations = []
-        if self.documents:
-            citations = [
-                {
-                    "marker": 1,
-                    "kind": "document",
-                    "document_id": self.documents[0]["id"],
-                    "filename": self.documents[0]["filename"],
-                    "page_start": self.pages[0],
-                    "page_end": self.pages[1],
-                    "section": self.section,
-                    "label": self.label,
-                    "url": self.web_address,
-                    "excerpt": self.passage,
-                    "ranks": None,
-                }
-            ]
-        return json_reply(
-            200,
+        reply = self.save_question(request)
+
+        def events() -> Iterator[bytes]:
+            yield event("tool", name="search_documents", state="started")
+            yield event("tool", name="search_documents", state="finished")
+            for word in re.findall(r"\S*\s*", self.answer_text):
+                yield event("token", text=word)
+            if self.failure is None:
+                yield self.finish(reply)
+            else:
+                reply.update(status="failed", text=self.failure)
+                yield event("error", message=self.failure, retry_after=None)
+
+        return stream_reply(events())
+
+    def _sources(self) -> list[dict[str, Any]]:
+        if not self.documents:
+            return []
+        return [
             {
-                "id": str(uuid4()),
-                "role": "assistant",
-                "status": "done",
-                "text": self.answer_text,
-                "label": "documents",
-                "sources": citations,
-                "images": [],
-                "timings_ms": {"total": 5},
-                "created_at": "2026-12-20T10:00:01Z",
-            },
-        )
+                "marker": 1,
+                "kind": "document",
+                "document_id": self.documents[0]["id"],
+                "filename": self.documents[0]["filename"],
+                "page_start": self.pages[0],
+                "page_end": self.pages[1],
+                "section": self.section,
+                "label": self.label,
+                "url": self.web_address,
+                "excerpt": self.passage,
+                "ranks": None,
+            }
+        ]

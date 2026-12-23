@@ -120,25 +120,37 @@ class SourceOut(BaseModel):
     ranks: RanksOut | None  # its places in the search; None for a web page
 
 
-class MessageOut(BaseModel):
+class AnswerOut(BaseModel):
+    text: str
+    label: str | None
+    sources: list[SourceOut]
+    images: list[str]  # PNG, in base64
+    timings_ms: dict[str, int] | None
+
+
+class ResultOut(AnswerOut):
+    """The ``result`` event of a stream: the whole answer. It replaces the text so far."""
+
+    message_id: UUID
+
+
+class MessageOut(AnswerOut):
     """A question or a reply. ``status`` is "done", "pending" (still being answered),
     "interrupted" (stopped before the end) or "failed", with the reason as ``text``."""
 
     id: UUID
     role: str
     status: str
-    text: str
-    label: str | None
-    sources: list[SourceOut]
-    images: list[str]  # PNG, in base64
-    timings_ms: dict[str, int] | None
     created_at: datetime
+
+
+DEFAULT_TITLE = "New chat"  # until the first question gives the chat its title
 
 
 class ChatIn(BaseModel):
     title: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200), NO_NUL
-    ] = "New chat"
+    ] = DEFAULT_TITLE
 
 
 class ChatChangeIn(BaseModel):

@@ -20,6 +20,7 @@ from service_support import drain_jobs
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from test_api_edges import CountingEvent
+from test_thin_path import ask, ask_in_vain
 
 from research_assistant.agent.llm import ScriptedLLM
 from research_assistant.api import deps
@@ -501,8 +502,7 @@ def test_search_route_reports_scores_and_timings(client: TestClient, two_page_pd
 
 def test_an_answer_uses_hybrid_search_with_reranking(client: TestClient, two_page_pdf_bytes: bytes):
     upload(client, "paper.pdf", two_page_pdf_bytes)
-    chat = client.post("/chats").json()["id"]
-    answer = client.post(f"/chats/{chat}/messages", json={"question": "Dropout rate?"}).json()
+    answer = ask(client, "Dropout rate?")
     assert set(answer["timings_ms"]) == {"embed", "search", "load", "rerank", "model", "total"}
 
 
@@ -633,11 +633,14 @@ def unreachable(model_name: str, **kwargs: Any) -> None:
 
 def assert_says_what_to_do(response: Any, model_name: str) -> None:
     assert response.status_code == 503, response.text
-    message = response.json()["message"]
+    assert "Traceback" not in response.text
+    assert_message_says_what_to_do(response.json()["message"], model_name)
+
+
+def assert_message_says_what_to_do(message: str, model_name: str) -> None:
     assert model_name in message and "could not be downloaded" in message
     assert "internet" in message and "try again" in message
     assert "secret-path" not in message and str(Settings().models_dir.name) not in message
-    assert "Traceback" not in response.text
 
 
 @pytest.mark.parametrize(
@@ -701,13 +704,10 @@ def test_without_the_reranking_model_only_what_needs_it_fails(
                 for mode in ("keyword", "meaning", "hybrid"):
                     found = client.post("/search", json={"query": "dropout", "mode": mode})
                     assert found.status_code == 200 and found.json()["hits"], found.text
-                chat = client.post("/chats").json()["id"]
-                question = {"question": "Dropout rate?"}
                 for _ in range(2):
                     searched = client.post("/search", json={"query": "dropout"})
                     assert_says_what_to_do(searched, name)
-                    asked = client.post(f"/chats/{chat}/messages", json=question)
-                    assert_says_what_to_do(asked, name)
+                    assert_message_says_what_to_do(ask_in_vain(client, "Dropout rate?"), name)
                 # For each question the model asked for the search, and wrote no answer after it.
                 assert len(scripted_llm.calls) == len(scripted_llm.offered) == 2
                 assert all(isinstance(call[-1], HumanMessage) for call in scripted_llm.calls)

@@ -7,7 +7,7 @@ from uuid import UUID
 import pytest
 from fastapi.testclient import TestClient
 from reading_support import FIXTURES
-from service_support import drain_jobs
+from service_support import drain_jobs, events_of
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -31,15 +31,31 @@ def upload(
     return body
 
 
-def ask(
-    client: TestClient, question: str, chat_id: str | None = None, expect: int = 200, **extra: Any
-) -> dict[str, Any]:
-    if chat_id is None:
-        chat_id = client.post("/chats").json()["id"]
+def stream(
+    client: TestClient, chat_id: str, question: str = "Hi?", **extra: Any
+) -> list[tuple[str, dict[str, Any]]]:
+    """Ask, and give the events of the answer when all are there."""
     response = client.post(f"/chats/{chat_id}/messages", json={"question": question, **extra})
-    assert response.status_code == expect, response.text
-    body: dict[str, Any] = response.json()
-    return body
+    assert response.status_code == 200, response.text
+    return events_of(response.text)
+
+
+def ask(
+    client: TestClient, question: str, chat_id: str | None = None, **extra: Any
+) -> dict[str, Any]:
+    """Ask, in a new chat if none is given, and give the whole answer."""
+    chat_id = chat_id or client.post("/chats").json()["id"]
+    name, data = stream(client, chat_id, question, **extra)[-1]
+    assert name == "result", data
+    return data
+
+
+def ask_in_vain(client: TestClient, question: str, chat_id: str | None = None) -> str:
+    """Ask, and give the message of the error that ends the answer."""
+    chat_id = chat_id or client.post("/chats").json()["id"]
+    name, data = stream(client, chat_id, question)[-1]
+    assert name == "error", data
+    return str(data["message"])
 
 
 def test_upload_then_ask_returns_cited_answer(
@@ -66,7 +82,10 @@ def test_the_answer_and_its_citations_are_saved_with_the_chat(
     assert chat["title"] == "Birds"
     assert [m["role"] for m in chat["messages"]] == ["user", "assistant"]
     assert chat["messages"][0]["text"] == "What dropout rate was used?"
-    assert chat["messages"][1] == answer
+    reply = chat["messages"][1]
+    assert answer == {"message_id": reply["id"]} | {
+        key: reply[key] for key in answer if key in reply
+    }
 
 
 def test_only_the_sources_the_answer_uses_are_cited(
@@ -132,12 +151,7 @@ def test_no_model_configured_explains_what_to_do(
     client_without_llm: TestClient, two_page_pdf_bytes: bytes
 ):
     upload(client_without_llm, "paper.pdf", two_page_pdf_bytes)  # uploads work without a model
-    response = client_without_llm.post(
-        f"/chats/{client_without_llm.post('/chats').json()['id']}/messages",
-        json={"question": "What dropout rate was used?"},
-    )
-    assert response.status_code == 503
-    message = response.json()["message"]
+    message = ask_in_vain(client_without_llm, "What dropout rate was used?")
     assert "GROQ_API_KEY" in message and "Ollama" in message and "qwen3:8b" in message
 
 
@@ -266,14 +280,12 @@ def test_chunks_use_the_ids_the_index_returns(
     assert {row.chunker for row in rows} == {"structural-v1"}
 
 
-def test_asking_in_a_chat_does_not_keep_the_question_when_the_model_fails(
+def test_a_question_whose_answer_fails_is_kept_with_the_reason(
     client: TestClient, scripted_llm: ScriptedLLM, db: Session, two_page_pdf_bytes: bytes
 ):
     upload(client, "paper.pdf", two_page_pdf_bytes)
     scripted_llm.responses[:] = [RuntimeError("secret internals")]
-    response = client.post(
-        f"/chats/{client.post('/chats').json()['id']}/messages", json={"question": "Dropout?"}
-    )
-    assert response.status_code == 502
-    assert "secret internals" not in response.text
-    assert db.scalar(select(func.count()).select_from(Message)) == 0
+    message = ask_in_vain(client, "Dropout?")
+    assert "secret internals" not in message
+    saved = db.scalars(select(Message).order_by(Message.created_at)).all()
+    assert [(m.status, m.content) for m in saved] == [("done", "Dropout?"), ("failed", message)]

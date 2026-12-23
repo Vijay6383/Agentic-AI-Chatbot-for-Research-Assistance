@@ -26,6 +26,12 @@ search is back, with an agent that decides when to use it; the Python tool still
   cannot be clicked, except in a block of code, which is only shown. Email addresses stay as they
   are. If the documents do not contain the answer, it says so. While a document is still being
   processed, a question about it gets that as the answer, and other questions are answered.
+- You see what is going on ("Searching your documents…") and then the answer while it is written. The
+  chat is saved, with the answers and their sources. Another question, signing out or closing the
+  page stops an answer that is still being written; what was written of it stays in the chat, and the
+  chat says that it was stopped. The API can also list the saved chats and delete one, and turn the
+  web search off for one; the screen has no buttons for this yet, and starts a new chat after each
+  sign-in.
 - Each answer has a label in the API: from your documents, from the web, from both, from the
   model's own knowledge, or not found.
 - Web search, when you put a `TAVILY_API_KEY` in `.env`. It is used when your documents do not
@@ -65,8 +71,13 @@ Limits of this version:
 - The agent makes at most 6 tool calls for a question, 3 of them searches in your documents and 1 in
   the web. The model reads about 3,000 tokens of passages and 1,500 of the earlier chat, so in a long
   chat it forgets the beginning. It answers from passages: it cannot summarize a whole document yet.
-- An answer appears when it is complete, not word by word. The first one from a local model can take
-  over a minute, because the model has to be loaded.
+- The first answer from a local model can take over a minute to begin, because the model has to be
+  loaded. The first words are held back until the answer names a source or is some lines long, so a
+  short answer can come all at once.
+- At most 8 questions are answered at once, and 3 of one person. One more gets a message that asks to
+  wait.
+- When the API is stopped in the middle of an answer, that answer is lost. The chat says that it was
+  stopped.
 - With the web search on but no document uploaded, a local model often answers from its memory
   instead of searching the web. Such an answer has the label "general".
 - Documents and questions should be in English. The search models know only English: a question in
@@ -76,8 +87,10 @@ Limits of this version:
   in particular can be wrong: open the passage under the answer.
 - When very many passages match a question's words equally well, asking it again can bring other,
   equally good ones.
-- Answers and document text are shown as plain text on the screen, so a Markdown link or image in
-  them is never made into a link or an image.
+- An answer is shown with its headings, lists, tables and formulas, and its code in boxes of their own.
+  An amount in dollars can be taken for the beginning of a formula. Questions, passages, file names
+  and the words of an answer that was stopped are shown as plain text, so a link or an image in a
+  document is never made into one.
 
 How well the search finds the right passage, measured on two public collections, is in
 [benchmarks/README.md](benchmarks/README.md): merging the two searches scored higher on both; the
@@ -199,7 +212,7 @@ uv run pytest tests/smoke --compose       # builds and starts everything with Do
 
 ## What is coming
 
-Streamed answers and a saved chat list; summaries of whole documents; the Python tool with plots, in a
+A list of the saved chats on the screen; summaries of whole documents; the Python tool with plots, in a
 sandbox; a finished screen.
 
 ## Licence

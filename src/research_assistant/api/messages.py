@@ -1,4 +1,9 @@
-"""What is kept of a chat: its questions, their replies, and how both are given to the screen."""
+"""What is kept of a chat: its questions, their replies, and how both are given to the screen.
+
+A question is saved together with an empty reply that is ``pending``, before the agent begins, and
+the end of the work fills this reply in (``api/asking.py``). So two questions sent at once stay
+beside their own answers, and a chat that is opened meanwhile shows that one is being answered.
+"""
 
 from base64 import b64encode
 from collections import defaultdict
@@ -6,12 +11,13 @@ from dataclasses import asdict
 from uuid import UUID
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from research_assistant.agent.events import AgentResult, Source
-from research_assistant.api.schemas import MessageOut, SourceOut
+from research_assistant.api.schemas import DEFAULT_TITLE, MessageOut, SourceOut
 from research_assistant.db.models import (
+    Chat,
     Citation,
     CitationKind,
     Document,
@@ -21,9 +27,22 @@ from research_assistant.db.models import (
     MessageRole,
     MessageStatus,
 )
+from research_assistant.db.session import session_scope
+from research_assistant.errors import UserFacingError
 
 # How many earlier messages the agent is given. It uses the newest that fit its budget.
 HISTORY_MESSAGES = 40
+TITLE_CHARACTERS = 60
+
+
+class ChatDeleted(UserFacingError):
+    """The reply is gone, with its chat or the whole account, while the agent worked on it."""
+
+    def __init__(self) -> None:
+        super().__init__("This chat was deleted.", status=404)
+
+
+# ---- reading -------------------------------------------------------------------------------------
 
 
 def history(session: Session, chat_id: UUID) -> list[BaseMessage]:
@@ -75,20 +94,84 @@ def _message_out(message: Message, citations: list[Citation], images: list[bytes
     )
 
 
-def fill_in(session: Session, reply: Message, answer: AgentResult) -> MessageOut:
-    """Make ``answer`` the content of ``reply``, with its sources and images."""
-    reply.status = MessageStatus.DONE
-    reply.content = answer.text
-    reply.label = answer.label
-    reply.timings = answer.timings_ms
-    cited = {source.hit.document_id for source in answer.sources if source.hit is not None}
-    alive = documents_still_there(session, cited)
-    citations = [_citation(reply.id, source, alive) for source in answer.sources]
-    session.add_all(citations)
-    for png in answer.images:
-        session.add(MessageImage(message_id=reply.id, png=png))
-        session.flush()  # each gets a later time stamp than the one before
-    return _message_out(reply, citations, answer.images)
+# ---- saving --------------------------------------------------------------------------------------
+
+
+def save_question(session: Session, chat: Chat, question: str) -> UUID:
+    """Save the question and the reply that is still to come. Returns the reply's ID. The caller
+    has locked the chat."""
+    if chat.title == DEFAULT_TITLE:
+        chat.title = chat_title(question)
+    session.add(Message(chat_id=chat.id, role=MessageRole.USER, content=question))
+    session.flush()  # the question gets the earlier time stamp
+    reply = Message(
+        chat_id=chat.id, role=MessageRole.ASSISTANT, content="", status=MessageStatus.PENDING
+    )
+    session.add(reply)
+    session.flush()
+    return reply.id
+
+
+def chat_title(question: str) -> str:
+    """The question on one line, cut between words when it is too long."""
+    line = " ".join(question.split())
+    if len(line) <= TITLE_CHARACTERS:
+        return line
+    cut = line[: TITLE_CHARACTERS - 1]  # the "…" needs a place too
+    if line[len(cut)] != " " and " " in cut:  # a word goes on behind the cut
+        cut = cut[: cut.rindex(" ")]
+    return cut.rstrip() + "…"
+
+
+def save_answer(reply_id: UUID, answer: AgentResult) -> MessageOut:
+    """Make ``answer`` the content of the reply, with its sources and images."""
+    with session_scope() as session:
+        # Locked before the reply, in the order in which the database deletes an account.
+        cited = {source.hit.document_id for source in answer.sources if source.hit is not None}
+        alive = documents_still_there(session, cited)
+        reply = _lock_reply(session, reply_id)
+        if reply.status == MessageStatus.DONE:
+            # The database had saved it, and the connection ended before it could say so.
+            return next(m for m in messages_of(session, reply.chat_id) if m.id == reply_id)
+        reply.status = MessageStatus.DONE
+        reply.content = answer.text
+        reply.label = answer.label
+        reply.timings = answer.timings_ms
+        citations = [_citation(reply_id, source, alive) for source in answer.sources]
+        session.add_all(citations)
+        for png in answer.images:
+            session.add(MessageImage(message_id=reply_id, png=png))
+            session.flush()  # each gets a later time stamp than the one before
+        return _message_out(reply, citations, answer.images)
+
+
+def save_ending(reply_id: UUID, status: MessageStatus, text: str) -> None:
+    """End the reply without an answer: it was interrupted, or failed."""
+    with session_scope() as session:
+        reply = _lock_reply(session, reply_id)
+        if reply.status != MessageStatus.DONE:  # see ``save_answer``
+            reply.status = status
+            reply.content = text
+
+
+def _lock_reply(session: Session, reply_id: UUID) -> Message:
+    reply = session.get(Message, reply_id, with_for_update=True)
+    if reply is None:
+        raise ChatDeleted
+    return reply
+
+
+def interrupt_unfinished() -> None:
+    """End the replies that an earlier process of the API has left unfinished. Those of a summary
+    belong to the worker. This runs before the first question of this process, and relies on being
+    the only one: a second API on the same database would interrupt the answers of the first. One
+    API process is what this project runs."""
+    with session_scope() as session:
+        session.execute(
+            update(Message)
+            .where(Message.status == MessageStatus.PENDING, Message.summary_id.is_(None))
+            .values(status=MessageStatus.INTERRUPTED)
+        )
 
 
 def _citation(message_id: UUID, source: Source, alive: set[UUID]) -> Citation:

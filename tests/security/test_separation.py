@@ -10,7 +10,7 @@ import pytest
 from fastapi import APIRouter, FastAPI
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
-from service_support import drain_jobs
+from service_support import drain_jobs, events_of
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
@@ -277,7 +277,7 @@ def test_a_question_that_names_another_users_documents_never_searches_them(
     assert refused.status_code == 404 and not asked_for  # refused before anything is searched
     assert alices["document_id"] not in refused.text
     for answer in (ask(None), ask([own.json()["id"]])):
-        assert answer.status_code == 200, answer.text
+        assert answer.status_code == 200 and "event: result" in answer.text
         assert alices["document_id"] not in answer.text  # no citation, no mention
         assert "dropout rate used for training" not in answer.text  # the words of Alice's file
     assert len(asked_for) == 2
@@ -291,7 +291,8 @@ def test_a_question_that_names_another_users_documents_never_searches_them(
         json={"question": "What dropout rate was used?", "document_ids": [alices["document_id"]]},
         headers=alice_headers,
     )
-    assert hers.status_code == 200 and hers.json()["sources"]
+    name, result = events_of(hers.text)[-1]
+    assert name == "result" and result["sources"]
 
 
 # ---- the index may be wrong; Postgres decides ------------------------------------------------

@@ -1,10 +1,14 @@
 """Helpers that tests share. They live here and not in conftest.py, because there are several
 files of that name and ``from conftest import`` gets whichever one was imported first."""
 
+import json
 import re
-from collections.abc import Mapping
+import threading
+import time
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from qdrant_client import QdrantClient, models
 from sqlalchemy import Engine, text
@@ -121,6 +125,80 @@ def waiting_for_a_lock() -> bool:
                 )
             )
         )
+
+
+# ---- answers that are streamed ---------------------------------------------------------------
+
+
+def events_of(stream: str) -> list[tuple[str, dict[str, Any]]]:
+    """The events of a streamed answer, in order: name and data. Comments are left out."""
+    found = []
+    for block in stream.split("\n\n"):
+        if block and not block.startswith(":"):
+            name, data = block.split("\n")
+            assert name.startswith("event: ") and data.startswith("data: ")
+            found.append((name.removeprefix("event: "), json.loads(data.removeprefix("data: "))))
+    return found
+
+
+class Held(list[str]):
+    """An answer of the scripted model that stops after its first piece until the test lets it go
+    on: ``begun`` is set when that piece is out, and the test sets ``go_on``."""
+
+    def __init__(self, *pieces: str) -> None:
+        super().__init__(pieces)
+        self.begun, self.go_on = threading.Event(), threading.Event()
+
+    def __iter__(self) -> Iterator[str]:
+        first, *others = super().__iter__()
+        yield first
+        self.begun.set()
+        self.go_on.wait(60)  # the test sets it; this only stops a hang
+        yield from others
+
+
+class Endless(list[str]):
+    """An answer of the scripted model that goes on until somebody stops it; ``closed`` is set
+    when the stream of the model is closed."""
+
+    def __init__(self, first: str) -> None:
+        super().__init__([first])
+        self.closed = threading.Event()
+
+    def __iter__(self) -> Iterator[str]:
+        try:
+            yield from super().__iter__()
+            for _ in range(3000):  # a minute; this only stops a hang
+                time.sleep(0.02)
+                yield "more "
+        finally:
+            self.closed.set()
+
+
+@contextmanager
+def serving(app: "FastAPI") -> Iterator[str]:
+    """The app on a real connection, at the address that is given: ``TestClient`` hands an answer
+    over only when all of it is there, and can't leave in the middle."""
+    import uvicorn
+
+    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning", ws="none")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    wait_until(lambda: server.started or not thread.is_alive(), "the server listening")
+    try:
+        yield f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}"
+    finally:
+        server.should_exit = True
+        thread.join(60)
+    assert not thread.is_alive()
+
+
+def wait_until(is_so: Callable[[], object], what: str, seconds: float = 20) -> None:
+    deadline = time.monotonic() + seconds
+    while not is_so():
+        assert time.monotonic() < deadline, f"{what} did not happen in {seconds:g} s"
+        time.sleep(0.02)
 
 
 # ---- what a program started by a test may write besides its own message ----------------------

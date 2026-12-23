@@ -6,25 +6,52 @@ The sign-in token lives in Streamlit's session state and nowhere else, so refres
 signs the person out. Signing out, signing in as someone else and a 401 from the API all clear
 the whole session state, so nothing of the earlier person (documents, chat, notices) is left.
 
-Text that comes from a document, a question or a model is always shown with ``st.text``, which
-does no Markdown at all: an image address in an answer can carry data out of the page as soon as
-it is displayed, and Markdown would also change the text a person reads to check a citation. The
-one exception is the passage of a table, which is drawn as a table: an HTML table of our own tags
-(``st.html``), with every cell escaped, so no cell can become a link, an image or HTML.
+Text that comes from a document or a person is always shown with ``st.text``, which does no
+Markdown at all: an image address in it could carry data out of the page as soon as it is
+displayed, and Markdown would also change the text a person reads to check a citation. The same
+goes for a reply that failed or was stopped, and for the title of a web page. There are two
+exceptions. An answer is drawn as Markdown, because the API has made it safe for that; its code is
+drawn apart (``render.py``). The passage of a table is drawn as a table: an HTML table of our own
+tags (``st.html``), with every cell escaped, so no cell can become a link, an image or HTML.
+
+The chat is kept by the API; the session knows only its ID. Every run reads it and draws it anew,
+so nothing is shown that the API does not have any more, such as the passage of a document that
+was deleted.
 
 Every place that comes and goes (a notice, a button, a hint) is an ``st.empty()`` made on every
 run. While a slow question is answered, Streamlit keeps the elements of the last run that the
 new run has not reached; a fixed place keeps them from moving and from showing twice.
+
+Whatever a person does while an answer is written waits until the script reaches one of
+Streamlit's functions: only there can Streamlit stop a run. So ``follow`` reaches one for
+everything that the API tells, and the API tells something every 5 seconds.
 """
 
 import os
 import re
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
+from contextlib import closing
 from html import escape
 from typing import NoReturn
+from urllib.parse import urlsplit
 
 import streamlit as st
-from api_client import Answer, ApiClient, ApiError, Citation, Document
+from api_client import (
+    Answer,
+    ApiClient,
+    ApiError,
+    Chat,
+    Citation,
+    Document,
+    Event,
+    Message,
+    Progress,
+    ToolUse,
+    Waiting,
+    Words,
+)
+from render import AnswerPlace
 from streamlit.delta_generator import DeltaGenerator
 
 API_URL = os.environ.get("API_URL", "http://127.0.0.1:8000")
@@ -33,11 +60,22 @@ WAIT_MESSAGE = (
     "because the model has to be loaded first."
 )
 
-Message = tuple[str, str, list[Citation]]  # role ("user", "assistant" or "error"), text, sources
+TOOLS = {
+    "search_documents": "Searching your documents…",
+    "web_search": "Searching the web…",
+}
+TOOL_FINISHED = "Reading what was found…"
+WORKING = "Working on it…"
+PENDING = "This question is still being answered."
+INTERRUPTED = "This answer was stopped before it was finished. Ask again to get a whole one."
+CHAT_DELETED = "This chat was deleted. Your next question starts a new one."
 
+REDRAW_SECONDS = 0.1  # an answer that is being written is drawn again at most this often
+LOOK_AGAIN_SECONDS = 2  # how often it is asked whether an unfinished reply has ended
 
 SIGNED_OUT_NOTICE = "Your sign-in has ended. Sign in again."
 UNAUTHORIZED = 401
+NOT_FOUND = 404
 
 
 def end_session(notice: str | None = None) -> NoReturn:
@@ -148,8 +186,9 @@ def show_passage(passage: str, is_table: bool) -> None:
 def show_citations(citations: list[Citation]) -> None:
     for citation in citations:
         source = citation.filename or "a document"
-        address = f", {citation.url}" if citation.url else ""
-        st.text(f"[{citation.marker}] {source}{place(citation)}{address}")
+        st.text(f"[{citation.marker}] {source}{place(citation)}")
+        if citation.url and urlsplit(citation.url).scheme in ("http", "https"):
+            st.link_button("Open the page", citation.url)
         if citation.excerpt:
             with st.expander("Show the passage"):
                 show_passage(citation.excerpt, is_table=citation.label is not None)
@@ -349,35 +388,172 @@ def add_document(client: ApiClient, name: str, data: bytes) -> str | None:
     return None
 
 
-def show_history(messages: list[Message]) -> None:
-    for role, text, citations in messages:
-        with st.chat_message("user" if role == "user" else "assistant"):
-            if role == "error":
-                show_error(text)
-            else:
-                st.text(text)
-                show_citations(citations)
+# ---- the chat ------------------------------------------------------------------------------------
 
 
-def ask(client: ApiClient, question: str) -> None:
-    messages: list[Message] = st.session_state["messages"]
-    messages.append(("user", question, []))
+class ReplyPlace:
+    """The places of one reply: what is going on, the text, and the sources. A saved reply has the
+    same places as one that is being written, so nothing moves when it is drawn again."""
+
+    def __init__(self) -> None:
+        self._state = st.empty()
+        self._text = AnswerPlace()
+        self._rest = st.empty()
+
+    def say(self, state: str) -> None:
+        """Say what is going on; with no words, take away what was said."""
+        if state:
+            self._state.text(state)
+        else:
+            self._state.empty()
+
+    def draw(self, text: str) -> None:
+        """Words of an answer that is still being written."""
+        self._text.draw(text)
+
+    def show(self, text: str, citations: list[Citation]) -> None:
+        """A whole answer."""
+        self.say("")
+        self._text.draw(text)
+        with self._rest.container():
+            show_citations(citations)
+
+    def fail(self, reason: str) -> None:
+        self.say("")
+        self._text.draw("")
+        with self._rest.container():
+            show_error(reason)
+
+    def show_saved(self, reply: Message) -> None:
+        if reply.status == "done":
+            self.show(reply.text, reply.citations)
+        elif reply.status == "failed":
+            self.fail(reply.text)
+        elif reply.status == "pending":
+            self.say(PENDING)
+        else:
+            self.say(INTERRUPTED)
+            # Plain text: the end of a link or of a block of code may be missing.
+            if reply.text:
+                self._rest.text(reply.text)
+
+
+Unfinished = dict[str, ReplyPlace]  # the pending replies on the screen, by message ID
+
+
+def read_chat(client: ApiClient, problem_place: DeltaGenerator) -> Chat | None:
+    """The chat of this session, or None when there is none yet or it can't be read."""
+    chat_id = st.session_state.get("chat_id")
+    if chat_id is None:
+        return None
+    try:
+        return client.chat(chat_id)
+    except ApiError as error:
+        if error.status == UNAUTHORIZED:
+            end_session(SIGNED_OUT_NOTICE)
+        if error.status == NOT_FOUND:
+            del st.session_state["chat_id"]
+            problem_place.text(CHAT_DELETED)
+        else:
+            with problem_place.container():
+                show_error(str(error))
+        return None
+
+
+def show_chat(chat: Chat) -> Unfinished:
+    unfinished: Unfinished = {}
+    for message in chat.messages:
+        if message.role == "user":
+            with st.chat_message("user"):
+                st.text(message.text)
+            continue
+        with st.chat_message("assistant"):
+            reply = ReplyPlace()
+            reply.show_saved(message)
+        if message.status == "pending":
+            unfinished[message.id] = reply
+    return unfinished
+
+
+def ask(client: ApiClient, question: str, unfinished: Unfinished) -> None:
     with st.chat_message("user"):
         st.text(question)
     with st.chat_message("assistant"):
+        reply = ReplyPlace()
+        reply.say(WAIT_MESSAGE)
         try:
-            with st.spinner(WAIT_MESSAGE):
-                answer: Answer = client.ask(question, chat_id=st.session_state.get("chat_id"))
+            if "chat_id" not in st.session_state:
+                st.session_state["chat_id"] = client.new_chat()
+            chat_id = st.session_state["chat_id"]
+            # Closed also when Streamlit stops this run: then the API stops the answer.
+            with closing(client.ask(chat_id, question)) as events:
+                follow(events, reply, lambda: look_again(client, chat_id, unfinished))
         except ApiError as error:
             if error.status == UNAUTHORIZED:
                 end_session(SIGNED_OUT_NOTICE)
-            show_error(str(error))
-            messages.append(("error", str(error), []))  # still there after the next question
+            reply.fail(str(error))
+
+
+def follow(events: Iterator[Event], reply: ReplyPlace, between: Callable[[], None]) -> None:
+    """Draw the answer while it is written. Every event touches the screen (see the top of this
+    file). ``between`` is called every few seconds."""
+    text, state = "", WAIT_MESSAGE
+    drawn = looked = time.monotonic()
+    for event in events:
+        if isinstance(event, Answer):
+            reply.show(event.text, event.citations)
             return
-        st.session_state["chat_id"] = answer.chat_id
-        st.text(answer.text)
-        show_citations(answer.citations)
-    messages.append(("assistant", answer.text, answer.citations))
+        if isinstance(event, Words):
+            text, state = text + event.text, ""
+        else:
+            state = state_after(event, state)
+        now = time.monotonic()
+        if text and now - drawn >= REDRAW_SECONDS:
+            reply.draw(text)
+            drawn = now
+        reply.say(state)
+        if now - looked >= LOOK_AGAIN_SECONDS:
+            between()
+            looked = now
+
+
+def state_after(event: Event, state: str) -> str:
+    """What is going on after this event, in words."""
+    if isinstance(event, ToolUse):
+        return TOOLS.get(event.name, WORKING) if event.state == "started" else TOOL_FINISHED
+    if isinstance(event, Waiting):
+        unit = "second" if event.seconds == 1 else "seconds"
+        return f"The language model's limit is reached. Going on in {event.seconds} {unit}."
+    if isinstance(event, Progress):
+        return f"{event.note} ({event.percent}%)"
+    return state
+
+
+def look_again(client: ApiClient, chat_id: str, unfinished: Unfinished) -> None:
+    """Draw the replies that were still being answered and have ended meanwhile. An earlier
+    question of this screen is one of them: asking the next one has just stopped it."""
+    if not unfinished:
+        return
+    try:
+        messages = client.chat(chat_id).messages
+    except ApiError:
+        return  # what is wrong shows at the question that is being answered
+    for message in messages:
+        if message.id in unfinished and message.status != "pending":
+            unfinished.pop(message.id).show_saved(message)
+
+
+def wait_for(client: ApiClient, chat_id: str, unfinished: set[str]) -> None:
+    """Streamlit runs this function alone, again and again, while a reply on the screen says that
+    it is still being answered. When it has ended, a whole run draws it."""
+    try:
+        messages = client.chat(chat_id).messages
+    except ApiError as error:
+        ended = error.status in (NOT_FOUND, UNAUTHORIZED)  # a whole run says what that means
+    else:
+        ended = any(m.id in unfinished and m.status != "pending" for m in messages)
+    if ended:
+        st.rerun()
 
 
 def main() -> None:
@@ -387,19 +563,22 @@ def main() -> None:
     check_sign_in()
     hint_place = st.empty()  # above the chat, so what is added below it never moves it
     sign_in_place = st.empty()  # the form, or nothing: the same place in every run
+    chat_problem_place = st.empty()
     token = st.session_state.get("token")
     if token is None:
         sign_in_form(sign_in_place)
         return
-    st.session_state.setdefault("messages", [])
     client = ApiClient(API_URL, token)
     documents = sidebar(client)
     if documents == []:
         hint_place.info("Add a document in the sidebar first, then ask about it.")
-    show_history(st.session_state["messages"])
+    chat = read_chat(client, chat_problem_place)
+    unfinished = show_chat(chat) if chat is not None else {}
     question = st.chat_input("Ask about your documents")
     if question:
-        ask(client, question)
+        ask(client, question, unfinished)
+    if chat is not None and unfinished:
+        st.fragment(run_every=LOOK_AGAIN_SECONDS)(wait_for)(client, chat.id, set(unfinished))
 
 
 main()

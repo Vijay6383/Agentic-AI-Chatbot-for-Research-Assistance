@@ -15,6 +15,7 @@ from sqlalchemy.exc import OperationalError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from research_assistant.agent.llm import warm_up_in_background
+from research_assistant.api.asking import Places
 from research_assistant.api.database import DatabaseSetup, database_ready, is_connection_failure
 from research_assistant.api.deps import (
     AttemptFailed,
@@ -24,6 +25,7 @@ from research_assistant.api.deps import (
     provide,
 )
 from research_assistant.api.errors import plain_error
+from research_assistant.api.messages import interrupt_unfinished
 from research_assistant.api.routes import auth, chats, documents, health, search
 from research_assistant.api.schemas import ErrorOut
 from research_assistant.auth.passwords import dummy_hash
@@ -118,7 +120,9 @@ def create_app() -> FastAPI:
     except SecretTooShort as error:
         raise SystemExit(str(error)) from None
     app = FastAPI(title="Research Assistant", lifespan=_lifespan)
-    app.state.database = DatabaseSetup()
+    # A reply that nobody finishes any more ends before the first question of this process.
+    app.state.database = DatabaseSetup(afterwards=interrupt_unfinished)
+    app.state.places = Places()
 
     app.add_exception_handler(RequestValidationError, _invalid_request)
     app.add_exception_handler(StarletteHTTPException, _http_error)
