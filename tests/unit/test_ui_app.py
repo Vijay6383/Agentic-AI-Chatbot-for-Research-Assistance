@@ -513,6 +513,165 @@ def test_the_reply_that_the_next_question_stopped_says_so_while_that_one_is_answ
     assert "This question is still being answered." not in texts(app)
 
 
+# ---- a question that the API has not taken -----------------------------------------------------
+
+MESSAGES = r"/chats/[^/]+/messages"
+WHY = "Wait *until* one of them is finished, then ask again."
+
+
+def refuse(api: StubApi, status: int, before: Callable[[], object] = lambda: None) -> None:
+    """The next questions are refused, after ``before`` has been called."""
+
+    def handler(request: Any) -> Any:
+        before()
+        return json_reply(status, {"message": WHY})
+
+    api.route("POST", MESSAGES, handler)
+
+
+def hang_up(request: Any) -> Any:
+    raise ConnectionError  # the stand-in then closes the connection without an answer
+
+
+def last_two(app: AppTest) -> list[tuple[str, list[str]]]:
+    """Who says what in the last two messages on the screen."""
+    return [(m.name, [t.value for t in m.get("text")]) for m in app.chat_message[-2:]]
+
+
+def refused(question: str, why: str = WHY) -> list[tuple[str, list[str]]]:
+    return [("user", [question]), ("assistant", [f"Error: {why}"])]
+
+
+def test_a_refused_question_stays_with_the_reason_until_the_next_one_is_asked(api: StubApi):
+    """Also when an earlier reply ends in this moment: then the whole screen is drawn again."""
+    api.documents.append(DOCUMENT)
+    first = api.message("assistant", "pending", "")
+    app = open_chat(api, api.message("user", "done", "First?"), first)
+    refuse(api, 429, lambda: first.update(status="interrupted", text="These words"))
+    ask(app, "Second?")
+    assert "These words" in texts(app)  # so there was a whole run after the refusal
+    assert last_two(app) == refused("Second?")
+    app.button(key="delete-1").click().run()  # a click elsewhere
+    assert "Delete paper.pdf? This cannot be undone." in texts(app)
+    assert last_two(app) == refused("Second?")
+    ask(app, "Third?")  # refused as well
+    assert last_two(app) == refused("Third?") and "Second?" not in texts(app)
+    answer_with(api, lambda: iter(()))
+    ask(app, "Fourth?")
+    for _ in range(2):
+        assert drawn(app)[0] == [api.answer_text]
+        assert "Fourth?" in texts(app) and "Third?" not in texts(app)
+        assert not [t for t in texts(app) if WHY in t]
+        app.run()
+
+
+@pytest.mark.parametrize("how", ["422", "429", "503", "chat deleted", "no new chat", "API away"])
+def test_every_way_to_be_refused_leaves_the_question_on_the_screen(api: StubApi, how: str):
+    app, why = open_chat(api, api.message("user", "done", "Q?")), WHY
+    if how == "chat deleted":
+        refuse(api, 404, api.chats.clear)
+    elif how == "no new chat":
+        del app.session_state["chat_id"]
+        api.route("POST", "/chats", lambda r: json_reply(503, {"message": WHY}))
+    elif how == "API away":
+        app.run()
+        api.stop()
+        why = f"The API at {api.url} is not reachable. Start it, then try again."
+    else:
+        refuse(api, int(how))
+    ask(app, "Q?")  # the same words as before, and yet another question
+    assert last_two(app) == refused("Q?", why)
+    app.run()
+    assert last_two(app) == refused("Q?", why) and not app.exception
+
+
+def test_signing_out_clears_a_refused_question(api: StubApi):
+    refuse(api, 429)
+    app = ask(open_screen(), "Private?")
+    app.button(key="sign-out-button").click().run()
+    assert not app.chat_message and kept_state(app) == []
+    app.session_state["token"], app.session_state["email"] = "token:ben@example.com", "ben"
+    app.run()
+    assert not app.chat_message and "Private?" not in texts(app)
+
+
+@pytest.mark.parametrize("how", ["at once", "after words", "without an end", "before an answer"])
+def test_a_question_that_the_api_has_saved_is_shown_once(api: StubApi, how: str):
+    """It is in the chat, with its reply."""
+
+    def handler(request: Any) -> Any:
+        reply = api.save_question(request)
+        reply.update(status="failed", text=WHY)
+        if how == "before an answer":
+            return hang_up(request)
+        parts = [] if how == "at once" else [event("token", text="Some words")]
+        if how != "without an end":
+            parts.append(event("error", message=WHY, retry_after=None))
+        return stream_reply(iter(parts))
+
+    api.route("POST", MESSAGES, handler)
+    app = ask(open_screen(), " Q? ")
+    assert len(app.chat_message) == 2 and not app.exception
+    app.run()
+    assert last_two(app) == refused("Q?") and len(app.chat_message) == 2
+
+
+def test_a_saved_question_goes_with_its_chat(api: StubApi):
+    """The session keeps only what the API has never saved."""
+
+    def handler(request: Any) -> Any:
+        api.save_question(request)
+        api.chats.clear()
+        return stream_reply(iter([event("error", message="This chat was deleted.")]))
+
+    api.route("POST", MESSAGES, handler)
+    app = ask(open_screen(), "Q?")
+    assert last_two(app) == refused("Q?", "This chat was deleted.")
+    app.run()
+    assert "This chat was deleted. Your next question starts a new one." in texts(app)
+    assert not app.chat_message
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_a_question_that_was_lost_on_the_way_is_not_taken_for_an_earlier_one(
+    api: StubApi, readable: bool
+):
+    """The connection ended, and the chat has the same question from before. With False the chat
+    could not be read when the question was asked, so the screen did not know what is in it."""
+    app = open_chat(api, api.message("user", "done", "Go on"), api.message("assistant", "done", ""))
+    api.route("POST", MESSAGES, hang_up)
+    away = not readable
+
+    def chat(request: Any) -> Any:
+        return json_reply(503, {"message": "Not now."}) if away else api._chat(request)
+
+    api.route("GET", r"/chats/[^/]+", chat)
+    ask(app, "Go on")
+    away = False
+    app.run()
+    lost = f"The connection to the API at {api.url} was lost. Try again."
+    assert last_two(app) == refused("Go on", lost) and texts(app).count("Go on") == 2
+
+
+def test_a_refusal_that_comes_after_a_click_elsewhere_is_not_lost(
+    api: StubApi, monkeypatch: pytest.MonkeyPatch
+):
+    """Streamlit then stops the run at the next of its functions, before the reason is drawn."""
+    runners: list[Any] = []
+
+    class Runner(app_test.LocalScriptRunner):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            runners.append(self)
+
+    monkeypatch.setattr(app_test, "LocalScriptRunner", Runner)
+    refuse(api, 429, lambda: runners[-1].request_stop())
+    app = ask(open_screen(), "Q?")
+    assert not [t for t in texts(app) if WHY in t]
+    app.run()
+    assert last_two(app) == refused("Q?")
+
+
 class FakeUpload:
     def __init__(self, name: str, data: bytes) -> None:
         self.name = name

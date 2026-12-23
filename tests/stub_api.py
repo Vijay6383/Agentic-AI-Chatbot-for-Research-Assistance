@@ -263,7 +263,8 @@ class StubApi:
     def save_question(self, request: Request) -> dict[str, Any]:
         """Save the question and its reply, which is still pending. Returns the reply."""
         messages = self.chats[request.path.split("/")[2]]
-        messages.append(self.message("user", "done", json.loads(request.body)["question"]))
+        question = json.loads(request.body)["question"].strip()
+        messages.append(self.message("user", "done", question))
         messages.append(self.message("assistant", "pending", ""))
         return messages[-1]
 

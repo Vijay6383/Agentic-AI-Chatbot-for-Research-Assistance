@@ -4,10 +4,12 @@ import json
 import socket
 import threading
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
 from api_client import (
     Answer,
+    AnswerFailed,
     ApiClient,
     ApiError,
     Event,
@@ -138,7 +140,7 @@ def test_an_error_in_the_middle_of_an_answer_is_raised_in_its_own_words(api: Stu
     api.failure = "The model is away."
     client = ApiClient(api.url)
     events = []
-    with pytest.raises(ApiError, match=r"^The model is away\.$"):
+    with pytest.raises(AnswerFailed, match=r"^The model is away\.$"):
         for told in client.ask(client.new_chat(), "Q?"):
             events.append(told)
     assert any(isinstance(e, Words) for e in events)
@@ -150,11 +152,24 @@ def test_an_error_before_the_answer_has_its_message_and_its_status(api: StubApi)
     with pytest.raises(ApiError) as caught:
         list(ApiClient(api.url).ask("c1", "Q?"))
     assert (str(caught.value), caught.value.status) == ("Too many questions.", 429)
+    assert not isinstance(caught.value, AnswerFailed)
+
+
+def test_a_connection_that_ends_before_the_answer_does_not_say_that_the_question_is_saved(
+    api: StubApi,
+):
+    def hang_up(request: Any) -> Any:
+        raise ConnectionError
+
+    api.route("POST", r"/chats/[^/]+/messages", hang_up)
+    with pytest.raises(ApiError, match="was lost") as caught:
+        list(ApiClient(api.url).ask("c1", "Q?"))
+    assert not isinstance(caught.value, AnswerFailed)
 
 
 @pytest.mark.parametrize("parts", [[], [event("token", text="One ")], [COMMENT]])
 def test_an_answer_without_an_end_is_a_lost_connection(api: StubApi, parts: list[bytes]):
-    with pytest.raises(ApiError, match="connection to the API .* was lost"):
+    with pytest.raises(AnswerFailed, match="connection to the API .* was lost"):
         streamed(api, *parts)
 
 
@@ -168,7 +183,7 @@ def test_an_answer_without_an_end_is_a_lost_connection(api: StubApi, parts: list
     ],
 )
 def test_an_event_that_cannot_be_read_is_reported_not_raised_as_a_crash(api: StubApi, part: bytes):
-    with pytest.raises(ApiError, match="did not understand"):
+    with pytest.raises(AnswerFailed, match="did not understand"):
         streamed(api, part)
 
 

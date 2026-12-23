@@ -16,7 +16,8 @@ tags (``st.html``), with every cell escaped, so no cell can become a link, an im
 
 The chat is kept by the API; the session knows only its ID. Every run reads it and draws it anew,
 so nothing is shown that the API does not have any more, such as the passage of a document that
-was deleted.
+was deleted. The one thing that only the session has is the last question, when the API did not
+take it: it stays on the screen with the reason until the next one is asked (``Refused``).
 
 Every place that comes and goes (a notice, a button, a hint) is an ``st.empty()`` made on every
 run. While a slow question is answered, Streamlit keeps the elements of the last run that the
@@ -32,6 +33,7 @@ import re
 import time
 from collections.abc import Callable, Iterator
 from contextlib import closing
+from dataclasses import dataclass
 from html import escape
 from typing import NoReturn
 from urllib.parse import urlsplit
@@ -39,6 +41,7 @@ from urllib.parse import urlsplit
 import streamlit as st
 from api_client import (
     Answer,
+    AnswerFailed,
     ApiClient,
     ApiError,
     Chat,
@@ -475,23 +478,63 @@ def show_chat(chat: Chat) -> Unfinished:
     return unfinished
 
 
-def ask(client: ApiClient, question: str, unfinished: Unfinished) -> None:
+@dataclass(frozen=True)
+class Refused:
+    """A question that the API has not taken, as far as this screen knows, and why.
+
+    When the connection ended before the API answered, the API may have saved it all the same.
+    Then it turns up in the chat, behind the ``known`` messages that were there when it was asked
+    (None: the chat could not be read then, so nothing can be said)."""
+
+    question: str
+    reason: str
+    known: int | None
+
+    def is_in(self, chat: Chat) -> bool:
+        if self.known is None:
+            return False
+        question = self.question.strip()  # as the API saves it
+        return any(m.role == "user" and m.text == question for m in chat.messages[self.known :])
+
+
+def show_question(question: str) -> ReplyPlace:
+    """A question at the end of the chat, and the place for what comes of it."""
     with st.chat_message("user"):
         st.text(question)
     with st.chat_message("assistant"):
-        reply = ReplyPlace()
-        reply.say(WAIT_MESSAGE)
-        try:
-            if "chat_id" not in st.session_state:
-                st.session_state["chat_id"] = client.new_chat()
-            chat_id = st.session_state["chat_id"]
-            # Closed also when Streamlit stops this run: then the API stops the answer.
-            with closing(client.ask(chat_id, question)) as events:
-                follow(events, reply, lambda: look_again(client, chat_id, unfinished))
-        except ApiError as error:
-            if error.status == UNAUTHORIZED:
-                end_session(SIGNED_OUT_NOTICE)
-            reply.fail(str(error))
+        return ReplyPlace()
+
+
+def show_refused(chat: Chat | None) -> None:
+    """The last question, if the API has not taken it. It is in no chat, so it would be gone with
+    the next run, which may come by itself, before anybody has read the reason."""
+    for refused in st.session_state.get("refused", []):
+        if chat is None or not refused.is_in(chat):
+            show_question(refused.question).fail(refused.reason)
+
+
+def ask(client: ApiClient, question: str, chat: Chat | None, unfinished: Unfinished) -> None:
+    # This takes the place of the question that was refused before. The list is in the session
+    # from the beginning, and a refusal is only added to it: when the person has clicked elsewhere
+    # meanwhile, Streamlit stops this run wherever it draws something or writes to the session.
+    refused: list[Refused] = []
+    st.session_state["refused"] = refused
+    known = len(chat.messages) if chat else None if "chat_id" in st.session_state else 0
+    reply = show_question(question)
+    reply.say(WAIT_MESSAGE)
+    try:
+        if "chat_id" not in st.session_state:
+            st.session_state["chat_id"] = client.new_chat()
+        chat_id = st.session_state["chat_id"]
+        # Closed also when Streamlit stops this run: then the API stops the answer.
+        with closing(client.ask(chat_id, question)) as events:
+            follow(events, reply, lambda: look_again(client, chat_id, unfinished))
+    except ApiError as error:
+        if error.status == UNAUTHORIZED:
+            end_session(SIGNED_OUT_NOTICE)
+        if not isinstance(error, AnswerFailed):
+            refused.append(Refused(question, str(error), known))
+        reply.fail(str(error))
 
 
 def follow(events: Iterator[Event], reply: ReplyPlace, between: Callable[[], None]) -> None:
@@ -576,7 +619,9 @@ def main() -> None:
     unfinished = show_chat(chat) if chat is not None else {}
     question = st.chat_input("Ask about your documents")
     if question:
-        ask(client, question, unfinished)
+        ask(client, question, chat, unfinished)
+    else:
+        show_refused(chat)
     if chat is not None and unfinished:
         st.fragment(run_every=LOOK_AGAIN_SECONDS)(wait_for)(client, chat.id, set(unfinished))
 

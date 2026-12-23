@@ -27,6 +27,11 @@ class ApiError(Exception):
         self.status = status
 
 
+class AnswerFailed(ApiError):
+    """The API has saved the question, and then its answer failed or broke off. The chat has the
+    question and says what became of the answer."""
+
+
 @dataclass(frozen=True)
 class Account:
     """What signing in or registering gives back: the token, and the email as the API keeps it."""
@@ -264,7 +269,8 @@ class ApiClient:
         self, chat_id: str, question: str, document_ids: list[str] | None = None
     ) -> Generator[Event, None, None]:
         """Ask, and give what happens as it happens; the last event is the ``Answer``. An answer
-        that fails raises an ``ApiError``, also in the middle.
+        that fails raises an ``AnswerFailed``, also in the middle. Any other ``ApiError`` means
+        that the question was not taken, or that the connection ended before the API said so.
 
         Close it to stop the answer: the API then notices that nobody reads it.
         """
@@ -284,18 +290,25 @@ class ApiClient:
             if response.status_code >= 400:
                 response.read()
                 self._body(response)
-            name = ""
-            for line in response.iter_lines():
-                if line.startswith(":"):  # a comment, which the API sends while nothing happens
-                    yield StillWorking()
-                elif line.startswith("event: "):
-                    name = line.removeprefix("event: ")
-                elif line.startswith("data: "):
-                    event = self._read(line.removeprefix("data: "), partial(_event, name))
-                    if event is not None:
-                        yield event
-                    if isinstance(event, Answer):
-                        return
+            try:
+                with self._plain_errors():
+                    yield from self._events(response)
+            except ApiError as error:
+                raise AnswerFailed(str(error)) from None
+
+    def _events(self, response: httpx.Response) -> Generator[Event, None, None]:
+        name = ""
+        for line in response.iter_lines():
+            if line.startswith(":"):  # a comment, which the API sends while nothing happens
+                yield StillWorking()
+            elif line.startswith("event: "):
+                name = line.removeprefix("event: ")
+            elif line.startswith("data: "):
+                event = self._read(line.removeprefix("data: "), partial(_event, name))
+                if event is not None:
+                    yield event
+                if isinstance(event, Answer):
+                    return
         raise ApiError(LOST.format(address=self._base_url))  # it ended without an end
 
     def _send(self, method: str, path: str, timeout: float, **options: Any) -> Any:
