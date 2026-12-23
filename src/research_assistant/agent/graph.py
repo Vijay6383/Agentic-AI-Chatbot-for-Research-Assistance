@@ -19,8 +19,8 @@ from typing import Any
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import (
     AIMessage,
+    AIMessageChunk,
     BaseMessage,
-    BaseMessageChunk,
     HumanMessage,
     SystemMessage,
     ToolMessage,
@@ -30,6 +30,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 
 from research_assistant.agent.answer import AnswerStream, finish, says_not_found
+from research_assistant.agent.citations import MAX_SOURCE_NUMBER, check_citations
 from research_assistant.agent.events import (
     AgentResult,
     Event,
@@ -48,6 +49,7 @@ from research_assistant.agent.llm import (
 from research_assistant.agent.model_call import BrokenToolCall, Patience, Stopped
 from research_assistant.agent.prompts import (
     NOT_FOUND,
+    QUESTION_NOW,
     fit_history,
     next_step,
     question_text,
@@ -55,6 +57,7 @@ from research_assistant.agent.prompts import (
     without_roles,
 )
 from research_assistant.agent.tools import (
+    MAX_QUERY_CHARS,
     MAX_SEARCHES,
     TOOLS,
     AgentRequest,
@@ -79,9 +82,15 @@ HISTORY_TOKENS = 1500
 EVIDENCE_TOKENS = 3000
 # What a model's own format adds around the messages and the tools, and the last instruction.
 _FORMAT_TOKENS = 350
+# What a model writes before it asks for a tool is short. A longer text is taken for its answer.
+SHORT_REPLY_CHARS = 300
 
 BROKEN_REPLY_MESSAGE = (
     "The language model asked for something that could not be understood, twice. Ask again, or "
+    "rephrase the question."
+)
+ONLY_SEARCHES_MESSAGE = (
+    "The language model kept asking for more searches instead of answering. Ask again, or "
     "rephrase the question."
 )
 EMPTY_ANSWER_MESSAGE = (
@@ -188,9 +197,10 @@ def _decide(state: State, runtime: Runtime[Turn]) -> dict[str, Any]:
         return _broken(state, {"wanted": wanted})
     names = [tool.name for tool in tools]
     if not wanted and not state["searches"] and "search_documents" in names:
-        if says_not_found(reply.text):  # it can't know: nobody has looked yet
-            wanted = [WantedCall("search_documents", {"query": turn.request.question})]
-    update: dict[str, Any] = {"wanted": wanted, "broken": False}
+        if _tells_of_documents(reply.text, sources):  # it can't know: nobody has looked yet
+            query = _question_with_the_last_one(turn.request)
+            wanted = [WantedCall("search_documents", {"query": query})]
+    update: dict[str, Any] = {"wanted": wanted}
     if not wanted:
         reason = reply.response_metadata.get("finish_reason") or reply.response_metadata.get(
             "done_reason"
@@ -200,10 +210,26 @@ def _decide(state: State, runtime: Runtime[Turn]) -> dict[str, Any]:
 
 
 def _broken(state: State, update: dict[str, Any]) -> dict[str, Any]:
-    """A reply that can't be used. The model gets one more try, not two."""
+    """A reply that can't be used. The model gets one more try for a question, not two."""
     if state["broken"]:
-        raise UserFacingError(BROKEN_REPLY_MESSAGE, status=502)
+        no_tool_left = state["calls"] == MAX_TOOL_CALLS
+        message = ONLY_SEARCHES_MESSAGE if no_tool_left else BROKEN_REPLY_MESSAGE
+        raise UserFacingError(message, status=502)
     return {**update, "broken": True}
+
+
+def _tells_of_documents(text: str, sources: dict[int, Source]) -> bool:
+    """Whether a reply says that the documents don't cover the question, or cites a source that
+    does not exist."""
+    unknown = set(range(1, MAX_SOURCE_NUMBER + 1)) - set(sources)
+    return says_not_found(text) or bool(check_citations(text, unknown).used)
+
+
+def _question_with_the_last_one(request: AgentRequest) -> str:
+    """What to search for when the model did not say it: "And at F4?" means nothing alone."""
+    typed = [message.text for message in request.history if isinstance(message, HumanMessage)]
+    last = " ".join(typed[-1].split())[: MAX_QUERY_CHARS // 2] if typed else ""
+    return f"{last} {request.question}".strip()
 
 
 def _prompt(
@@ -214,17 +240,18 @@ def _prompt(
     request, count = turn.request, turn.count
     web = request.web_enabled and turn.web is not None
     system = SystemMessage(system_prompt(state["documents"], web=web, key=turn.key))
-    question = HumanMessage(question_text(request.question, state["documents"]))
+    asked = question_text(request.question, state["documents"])
     steps = state["steps"]
 
-    room = OLLAMA_CONTEXT_TOKENS - OLLAMA_ANSWER_TOKENS - _FORMAT_TOKENS
-    room -= sum(_tokens(message, turn) for message in (system, question, *steps))
+    room = OLLAMA_CONTEXT_TOKENS - OLLAMA_ANSWER_TOKENS - _FORMAT_TOKENS - count(asked)
+    room -= sum(_tokens(message, turn) for message in (system, *steps))
     room -= count(json.dumps([tool.spec for tool in tools]))
     history_room = max(0, min(HISTORY_TOKENS, room - EVIDENCE_TOKENS))
-    history = fit_history(request.history, history_room, count)
-    room -= sum(_tokens(message, turn) for message in history)
+    if earlier := fit_history(request.history, history_room, count, turn.key):
+        room -= count(earlier + QUESTION_NOW)
+    question = HumanMessage(question_text(request.question, state["documents"], earlier))
     if not steps:
-        return [system, *history, question], {}
+        return [system, question], {}
     # All sources stand once, in the newest result, so that no call reads any of them twice.
     selection = turn.evidence.select(min(EVIDENCE_TOKENS, room))
     names = [tool.name for tool in tools]
@@ -237,7 +264,7 @@ def _prompt(
     *before, last = steps
     text = "\n\n".join(part for part in (last.text, selection.text, step) if part)
     last = last.model_copy(update={"content": text})
-    return [system, *history, question, *before, last], selection.sources
+    return [system, question, *before, last], selection.sources
 
 
 def _tokens(message: BaseMessage, turn: Turn) -> int:
@@ -255,29 +282,44 @@ def _stream(
     """Read one reply of the model and pass its words on while they come."""
     turn = runtime.context
     model = turn.llm.bind_tools([tool.spec for tool in tools]) if tools else turn.llm
-
-    def pass_on(text: str) -> None:
-        turn.spoke.set()
-        _send(runtime, TokenEvent(text))
-
-    words = AnswerStream(
-        pass_on,
-        set(sources),
-        turn.evidence.web_addresses,
-        only_weak=found_nothing(state),
-        follows=turn.spoke.is_set(),
-    )
-    whole: BaseMessageChunk | None = None
+    words = _words(state, runtime, tools, sources)
+    whole: AIMessageChunk | None = None
     # Closing it ends the connection to the model, so that it does not write on for nobody.
     with closing(model.stream(messages)) as chunks:  # type: ignore[type-var]
         for chunk in chunks:
             if turn.stopped.is_set():
                 raise Stopped
-            whole = chunk if whole is None else whole + chunk  # type: ignore[assignment]
-            words.feed(chunk.text)
-    words.close()
-    assert isinstance(whole, AIMessage)  # a model that says nothing at all raises an error
+            assert isinstance(chunk, AIMessageChunk)
+            whole = chunk if whole is None else whole + chunk
+            if whole.tool_call_chunks:
+                words = None  # it is not the answer
+            if words is not None:
+                words.feed(chunk.text)
+    if words is not None:
+        words.close()
+    assert whole is not None  # a model that says nothing at all raises an error
     return whole
+
+
+def _words(
+    state: State, runtime: Runtime[Turn], tools: list[Tool], sources: dict[int, Source]
+) -> AnswerStream | None:
+    """Where the words of the next reply go while it is written. None: they only come with the
+    result, because nobody has looked into the documents yet, or because words of another reply
+    were passed on. Two replies in one text could change what each other means as Markdown."""
+    turn = runtime.context
+    can_search = any(tool.name == "search_documents" for tool in tools)
+    if turn.spoke.is_set() or (can_search and not state["searches"]):
+        return None
+
+    def pass_on(text: str) -> None:
+        turn.spoke.set()
+        _send(runtime, TokenEvent(text))
+
+    only_weak = found_nothing(state)
+    after = None if only_weak else SHORT_REPLY_CHARS if tools else 0
+    addresses = turn.evidence.web_addresses
+    return AnswerStream(pass_on, set(sources), addresses, only_weak=only_weak, after=after)
 
 
 def _send(runtime: Runtime[Turn], event: Event) -> None:

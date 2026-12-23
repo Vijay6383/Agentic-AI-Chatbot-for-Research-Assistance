@@ -18,8 +18,12 @@ _AT_THE_START = re.compile(rf"{_MARKS}*{_SENTENCE.pattern}{_MARKS}*", re.IGNOREC
 _MARKER = re.compile(r"\[\d+\]")
 
 
+def _only_letters(text: str) -> str:
+    return re.sub(r"[\W_]+", "", text.casefold())
+
+
 def _letters(text: str) -> str:
-    return re.sub(r"[\W_]+", "", text.casefold()).replace("dont", "donot")
+    return _only_letters(text).replace("dont", "donot")
 
 
 _LETTERS = _letters(NOT_FOUND)
@@ -84,8 +88,9 @@ def finish(
 
 
 class AnswerStream:
-    """Passes the model's words on while they arrive, cleaned, and holds back what may still be
-    replaced by the fixed sentence: see ``finish``."""
+    """Passes the words of one reply on while they arrive, cleaned, once it is known, as far as
+    it can be, that they are the answer. Words that are still held back when the reply ends come
+    with the result, or never."""
 
     def __init__(
         self,
@@ -94,44 +99,61 @@ class AnswerStream:
         addresses: set[str],
         *,
         only_weak: bool,
-        follows: bool,
+        after: int | None,
     ) -> None:
-        """``follows``: words of an earlier reply were sent already, so these begin a new
-        paragraph."""
+        """The words are passed on once they cite one of ``numbers``, or when ``after`` characters
+        have come and they do not begin like the fixed sentence. With None only a source counts.
+        ``only_weak``: as in ``finish``."""
         self._send = send
         self._numbers = numbers
         self._only_weak = only_weak
+        self._after = after
         self._sanitizer = StreamSanitizer(addresses)
-        self._held: str | None = ""  # None once words are passed on
-        self._before = "\n\n" if follows else ""
+        self._held: list[str] | None = []  # None once words are passed on
+        self._length = 0
+        self._start = ""  # the letters at the beginning, enough to know the fixed sentence
+        self._is_new_bracket = False  # one has ended since the held words were last read
+        self._read_at = 0  # the length from which on they may be read again
 
     def feed(self, text: str) -> None:
         if self._held is None:
             self._pass_on(self._sanitizer.feed(text))
             return
-        self._held += text
-        if not self._is_certain(self._held):
+        self._held.append(text)
+        self._length += len(text)
+        if len(self._start) < len(_LETTERS):
+            self._start += _only_letters(text)
+        if not self._is_long_enough() and not self._cites(self._held, text):
             return
-        words, self._held = self._held, None
+        words, self._held = "".join(self._held), None
         if self._only_weak:
-            self._before += f"{NOT_FOUND}\n\n"
+            self._send(f"{NOT_FOUND}\n\n")
             start = _AT_THE_START.match(words)
             words = words[start.end() :] if start else words
         self._pass_on(self._sanitizer.feed(words))
 
     def close(self) -> None:
-        """Send the rest. Words that are still held back come with the result, or never."""
+        """The reply has ended, and it is the answer."""
         if self._held is None:
             self._pass_on(self._sanitizer.close())
 
-    def _is_certain(self, words: str) -> bool:
-        if not self._only_weak:
-            letters = _letters(words)
-            if not _LETTERS.startswith(letters) and not letters.startswith(_LETTERS):
-                return True
-        return bool(check_citations(words, self._numbers).used)
+    def _is_long_enough(self) -> bool:
+        if self._after is None or self._length < self._after:
+            return False
+        start = self._start.replace("dont", "donot")
+        return not _LETTERS.startswith(start) and not start.startswith(_LETTERS)
+
+    def _cites(self, held: list[str], new: str) -> bool:
+        """Whether a source is cited. All held words are read for that, since what is code can
+        depend on their beginning, but only when they are a quarter longer than the last time."""
+        self._is_new_bracket |= "]" in new or "\u3011" in new
+        if not self._is_new_bracket or self._length < self._read_at:
+            return False
+        self._is_new_bracket = False
+        self._read_at = self._length * 5 // 4
+        # With one backtick more, a piece of code that is still open is read as code.
+        return bool(check_citations("".join(held) + "`", self._numbers).used)
 
     def _pass_on(self, words: str) -> None:
         if words:
-            self._send(self._before + words)
-            self._before = ""
+            self._send(words)

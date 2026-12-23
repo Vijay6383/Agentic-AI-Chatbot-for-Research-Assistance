@@ -1,6 +1,7 @@
 """From the model's words to the answer: the label, the fixed sentence, and what is streamed."""
 
 import random
+import time
 
 import pytest
 from test_sanitize import ALLOWED, ATTACKS, GOOD, assert_safe, mixture
@@ -182,11 +183,12 @@ def test_what_the_cleaning_does_to_ordinary_answers(text: str):
 
 
 def streamed(
-    text: str, *, only_weak: bool = False, follows: bool = False, size: int = 3
+    text: str, *, only_weak: bool = False, after: int | None = 0, size: int = 3
 ) -> list[str]:
     sent: list[str] = []
     numbers = {2} if only_weak else {1, 2}
-    stream = AnswerStream(sent.append, numbers, {PAGE}, only_weak=only_weak, follows=follows)
+    after = None if only_weak else after
+    stream = AnswerStream(sent.append, numbers, {PAGE}, only_weak=only_weak, after=after)
     for position in range(0, len(text), size):
         stream.feed(text[position : position + size])
     stream.close()
@@ -223,5 +225,27 @@ def test_after_weak_searches_nothing_is_sent_before_a_web_source_is_cited():
     assert "".join(sent) == f"{NOT_FOUND}\n\nIt is a method [2]. It helps."
 
 
-def test_words_after_earlier_words_begin_a_new_paragraph():
-    assert "".join(streamed("Now I know.", follows=True)) == "\n\nNow I know."
+def test_without_a_source_words_wait_until_the_reply_is_long_enough():
+    """A short text can be what a model says before it asks for a tool."""
+    text = "I will look it up. " * 20
+    assert streamed(text[:299], after=300) == [] == streamed(text, after=None)
+    sent = streamed(text, after=300)
+    assert "".join(sent) == text and len(sent[0]) >= 299 and len(sent) > 10
+    first, *others = streamed("The rate was 0.1 [1], after a short search.", after=300)
+    assert first.startswith("The rate was 0.1 [1]") and len(others) > 5
+    assert streamed("As `x [1]` and [7] say.", after=300) == []
+
+
+def test_a_long_text_that_begins_with_the_sentence_waits_for_a_source():
+    assert streamed(f"{NOT_FOUND} But in general " + "word " * 100, after=300) == []
+
+
+@pytest.mark.parametrize("words", ["word ", "x[2] ", "[7] ", "  ", "`[2]` "])
+def test_held_words_are_not_read_again_for_each_piece(words: str):
+    def seconds(length: int) -> float:
+        started = time.perf_counter()
+        assert streamed((words * length)[:length], only_weak=True, size=4) == []
+        return time.perf_counter() - started
+
+    small, large = min(seconds(6_000) for _ in range(3)), min(seconds(48_000) for _ in range(2))
+    assert large < 25 * small + 0.05, (small, large)  # its square would be 64 times

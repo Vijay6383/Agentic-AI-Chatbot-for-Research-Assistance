@@ -28,7 +28,7 @@ from langchain_groq import ChatGroq
 from langchain_ollama import ChatOllama
 from pydantic import ConfigDict, Field, PrivateAttr
 
-from research_assistant.agent.prompts import SEARCH_FIRST
+from research_assistant.agent.prompts import QUESTION_NOW, SEARCH_FIRST
 from research_assistant.config import Settings, get_settings, redact_url
 
 logger = logging.getLogger(__name__)
@@ -153,7 +153,7 @@ class ScriptedLLM(BaseChatModel):
         if not self.search_first or any(isinstance(m, ToolMessage) for m in messages):
             return None
         last = [m for m in messages if isinstance(m, HumanMessage)][-1]
-        question = str(last.content).removesuffix(SEARCH_FIRST)
+        question = str(last.content).split(QUESTION_NOW)[-1].removesuffix(SEARCH_FIRST)
         search = {"name": "search_documents", "args": {"query": question}, "id": "search-1"}
         return AIMessage("", tool_calls=[search])
 

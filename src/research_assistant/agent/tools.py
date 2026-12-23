@@ -82,7 +82,7 @@ class State(TypedDict):
     searches: list[bool]  # for each search in the documents, whether it found anything
     web_searched: bool
     wanted: list[WantedCall]  # by the last reply, and not run yet
-    broken: bool  # the last reply asked for a tool in a way that can't be used
+    broken: bool  # a reply could not be used; the next such reply ends the question
     sources: dict[int, Source]  # those the model could read for its last reply
     reply: str | None  # the model's last words, when they are its answer
     cut_off: bool  # the answer reached the length limit
@@ -136,9 +136,12 @@ def _search_documents(
     state: State, turn: Turn, arguments: dict[str, str]
 ) -> tuple[str, dict[str, Any]]:
     request = turn.request
-    if state["documents"] == "waiting":  # it may have become ready since
-        if readiness(request.user_id, request.document_ids) != "ready":
+    if state["documents"] == "waiting":  # it may have become ready since, or failed
+        documents = readiness(request.user_id, request.document_ids)
+        if documents == "waiting":
             return "The document is still being processed.", {"fixed": STILL_PROCESSING}
+        if documents == "none":
+            return "Failed: there is no document to search.", {"documents": "none"}
     query = " ".join(arguments["query"].split())[:MAX_QUERY_CHARS]
     result = turn.search.search(request.user_id, query, document_ids=request.document_ids)
     for stage, milliseconds in result.timings_ms.items():

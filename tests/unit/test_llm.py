@@ -94,7 +94,7 @@ def test_scripted_model_asks_for_tools_and_keeps_which_it_was_offered():
 def test_scripted_model_without_answers_searches_first_when_it_can():
     """What the Docker smoke test relies on: a real search, then a sentence that cites [1]."""
     model = ScriptedLLM()
-    asked = [HumanMessage("Earlier?"), HumanMessage(question_text("Rate?", "ready"))]
+    asked = [HumanMessage(question_text("Rate?", "ready", "Person: Earlier?"))]
     first = model.bind_tools([SEARCH]).invoke(asked)
     assert [(c["name"], c["args"]) for c in first.tool_calls] == [
         ("search_documents", {"query": "Rate?"})
