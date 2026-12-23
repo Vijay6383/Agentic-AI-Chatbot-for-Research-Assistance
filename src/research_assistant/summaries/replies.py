@@ -4,13 +4,13 @@ The API links the pending reply of a chat to its summary, and the worker fills i
 is linked when the summary ends. So the answer arrives also when the person has left the page.
 
 Both sides lock the summary before they look: a reply is either linked in time for the worker to
-find it, or the link finds the summary finished and the reply is filled in here at once. Locks are
-always taken in the order document, summary, messages, which is the order of a deletion.
+find it, or the link finds the summary finished and the reply is filled in here at once. All locks
+are taken in the order of ``db/row_locks.py``.
 """
 
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 
 from research_assistant.db.models import (
@@ -23,6 +23,7 @@ from research_assistant.db.models import (
     Summary,
     SummaryStatus,
 )
+from research_assistant.db.row_locks import lock_chats
 from research_assistant.db.session import session_scope
 from research_assistant.documents.service import documents_still_there
 from research_assistant.errors import ChatDeleted, UserFacingError
@@ -36,6 +37,7 @@ def link(reply_id: UUID, summary_id: UUID) -> None:
         summary = lock_summary(session, summary_id)
         if summary is None:
             raise UserFacingError(DOCUMENT_DELETED, status=404)
+        lock_chats(session, Message.id == reply_id)
         reply = session.get(Message, reply_id, with_for_update=True)
         if reply is None:
             raise ChatDeleted
@@ -55,11 +57,10 @@ def lock_summary(session: Session, summary_id: UUID) -> Summary | None:
 
 def end_replies(session: Session, summary: Summary) -> None:
     """Fill in the replies that wait for this summary, which has just ended."""
+    waiting = and_(Message.summary_id == summary.id, Message.status == MessageStatus.PENDING)
+    lock_chats(session, waiting)
     replies = session.scalars(
-        select(Message)
-        .where(Message.summary_id == summary.id, Message.status == MessageStatus.PENDING)
-        .order_by(Message.id)
-        .with_for_update()
+        select(Message).where(waiting).order_by(Message.id).with_for_update()
     ).all()
     if summary.status == SummaryStatus.FAILED:
         for reply in replies:
@@ -88,17 +89,22 @@ def end_replies(session: Session, summary: Summary) -> None:
         )
 
 
-def end_replies_of_deleted(session: Session, document_id: UUID) -> None:
-    """The document is deleted in this transaction, and its summaries with it: nobody would end
-    the replies that wait for them."""
+def let_go_of_document(session: Session, document_id: UUID) -> None:
+    """Before the document is deleted in this transaction, and its summaries with it: its citations
+    lose the excerpts, and the replies that wait for a summary end, which nobody else would do. The
+    caller has locked the document."""
     summaries = session.scalars(
         select(Summary.id)
         .where(Summary.document_id == document_id)
         .order_by(Summary.id)
         .with_for_update()
     ).all()
+    of_summary = Message.summary_id.in_(summaries)
+    cited = Citation.document_id == document_id
+    lock_chats(session, or_(of_summary, Message.id.in_(select(Citation.message_id).where(cited))))
+    session.execute(update(Citation).where(cited).values(excerpt=None))
     session.execute(
         update(Message)
-        .where(Message.summary_id.in_(summaries), Message.status == MessageStatus.PENDING)
+        .where(of_summary, Message.status == MessageStatus.PENDING)
         .values(status=MessageStatus.FAILED, content=DOCUMENT_DELETED)
     )

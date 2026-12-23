@@ -122,7 +122,7 @@ def chat_title(question: str) -> str:
 def save_answer(reply_id: UUID, answer: AgentResult) -> MessageOut:
     """Make ``answer`` the content of the reply, with its sources and images."""
     with session_scope() as session:
-        # Locked before the reply, in the order in which the database deletes an account.
+        # Locked before the reply: the order of ``db/row_locks.py``.
         cited = {source.hit.document_id for source in answer.sources if source.hit is not None}
         alive = documents_still_there(session, cited)
         reply = _lock_reply(session, reply_id)
@@ -184,7 +184,7 @@ def end_abandoned(session: Session, chat_id: UUID, worked_on: Container[UUID]) -
     abandoned = [reply_id for reply_id in found.all() if reply_id not in worked_on]
     if not abandoned:
         return
-    # The chat is locked before its messages, in the order in which it is deleted.
+    # The chat is locked before its messages: the order of ``db/row_locks.py``.
     session.execute(select(Chat.id).where(Chat.id == chat_id).with_for_update(key_share=True))
     session.execute(
         update(Message)

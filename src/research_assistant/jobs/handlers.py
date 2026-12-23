@@ -31,7 +31,6 @@ from research_assistant.config import Settings
 from research_assistant.db.locks import SPLITTING_LOCK, advisory_lock
 from research_assistant.db.models import (
     Chunk,
-    Citation,
     Document,
     DocumentStatus,
     Job,
@@ -47,7 +46,7 @@ from research_assistant.parsing.model import ParsedDocument
 from research_assistant.parsing.reader import read_document
 from research_assistant.search.embedder import Embedder
 from research_assistant.search.index import ChunkIndex, chunk_id
-from research_assistant.summaries.replies import end_replies_of_deleted
+from research_assistant.summaries.replies import let_go_of_document
 from research_assistant.summaries.service import SummaryService, end_in_failure
 
 logger = logging.getLogger(__name__)
@@ -461,10 +460,7 @@ def delete_document(job: Job, run: Run) -> None:
         # Lock the document first: an answer that cites it and is being saved right now finishes
         # (and is blanked below) before this goes on, or has not cited it by then.
         session.execute(select(Document.id).where(Document.id == job.document_id).with_for_update())
-        session.execute(
-            update(Citation).where(Citation.document_id == job.document_id).values(excerpt=None)
-        )
-        end_replies_of_deleted(session, job.document_id)
+        let_go_of_document(session, job.document_id)
         session.execute(
             delete(Document).where(
                 Document.id == job.document_id, Document.status == DocumentStatus.DELETING
