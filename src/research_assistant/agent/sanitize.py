@@ -16,7 +16,10 @@ Its safety is a property of the text it writes, which one pattern can check:
 What is code is decided by ``split_code`` and by nothing else. A link or a diagram in a block of
 code is left as it is, and is safe only because the screen splits the text with the same function.
 
-Only two things are taken out: whole images, and the address of a link to anywhere else. All the
+Three things are taken out: whole images, the address of a link to anywhere else, and of three or
+more backticks in a row all but two. A space between them would let the marks of two pieces of
+inline code pair up across the text between the pieces, and a source number there would be code.
+Two backticks stay where the run was, so what stood on either side of it does not meet. All the
 rest is broken up by a space, so nothing can come together that was not there before.
 
 An email address stays as it is, although the screen makes it clickable: people ask for them,
@@ -98,9 +101,10 @@ _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
 # read escapes and entities, so ``https:\/\/`` and ``https&#58;//`` are addresses too.
 _BREAK = re.compile(
     r"!(?=\[)|\](?=[(:])|<(?=[a-z/!?])|:\\?/\\?/(?=\S)|www\\?(?=\.)"
-    r"|&(?=#)|&(?:colon|sol|period)(?=;)|``(?=`)|~~(?=~)",
+    r"|&(?=#)|&(?:colon|sol|period)(?=;)|~~(?=~)",
     _FLAGS,
 )
+_TOO_MANY = re.compile(r"(?<=``)`+")  # the third backtick of a run and all after it
 _BREAK_IN_CODE = re.compile(r"!(?=\[)")
 _LONGEST_BEFORE = 8  # characters of the first part of one of these
 
@@ -123,6 +127,18 @@ _LIKE_AN_ADDRESS = re.compile(r"[:/#@?%&\\<]|\.[a-z]{2}", _FLAGS)
 _AFTER_ADDRESS = ".,;:!?)'*_~"  # what a sentence puts behind an address
 _WEB_ADDRESS = re.compile(r"https?://\S+", _FLAGS)
 _NOT_IN_ADDRESS = re.compile(r"[\s<>()\"`\\|\[\]【】$]")
+
+
+def _break_up(pattern: re.Pattern[str], text: str, written: int) -> str:
+    """``text`` with the spaces. Its first ``written`` characters are out already, so they are
+    only looked at."""
+    return pattern.sub(lambda m: f"{m.group()} " if m.end() >= written else m.group(), text)
+
+
+def _outside_code(text: str, written: int = 0) -> str:
+    """``text`` as it may stand outside code. ``written``: as in ``_break_up``."""
+    text = _TOO_MANY.sub(lambda m: "" if m.start() >= written else m.group(), text)
+    return _break_up(_BREAK, text, written)
 
 
 class StreamSanitizer:
@@ -209,21 +225,18 @@ class StreamSanitizer:
     # ---- what is written ----
 
     def _write(self, text: str) -> None:
-        """The only way out for text that was read. Puts in the spaces."""
-        pattern = _BREAK if self._mark is None else _BREAK_IN_CODE
-        written = len(self._before)
-
-        # What is out already is only looked at: a space can no longer go into it.
-        def broken(match: re.Match[str]) -> str:
-            return f"{match.group()} " if match.end() >= written else match.group()
-
-        self._out.append(pattern.sub(broken, self._before + text)[written:])
-        self._before = (self._before + self._out[-1])[-_LONGEST_BEFORE:]
+        """The only way out for text that was read."""
+        text, written = self._before + text, len(self._before)
+        if self._mark is None:
+            text = _outside_code(text, written)
+        else:
+            text = _break_up(_BREAK_IN_CODE, text, written)
+        self._out.append(text[written:])
+        self._before = text[-_LONGEST_BEFORE:]
 
     def _write_link(self, name: str, address: str) -> None:
-        name = _BREAK.sub(r"\g<0> ", name)
         self._write("[")
-        self._out.append(f"{name}](<{address}>)")
+        self._out.append(f"{_outside_code(name)}](<{address}>)")
         self._before = ")"
 
     # ---- within a line of text ----

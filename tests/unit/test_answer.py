@@ -168,13 +168,49 @@ def test_what_follows_the_sentence_does_not_become_code_when_it_is_cut_off():
     code = finish(f"{NOT_FOUND}\n```\nx [2]\n```", BOTH, {PAGE}, only_weak=False)
     assert (code.text, code.label, code.sources) == (NOT_FOUND, "not_found", [])
     words = finish(f"{NOT_FOUND} ```\nx [2]", BOTH, {PAGE}, only_weak=False)
-    assert (words.text, words.label) == (f"{NOT_FOUND}\n\n`` `\nx [2]", "web")
+    assert (words.text, words.label) == (f"{NOT_FOUND}\n\n``\nx [2]", "web")
 
 
 def test_what_follows_the_sentence_is_checked_again_when_it_is_cut_off():
     """``_[1]`` is an index and no source; without the ``_`` it would be one that is not there."""
     answer = finish(f"{NOT_FOUND} _[1] It is a method [2].", {2: WEB}, {PAGE}, only_weak=True)
     assert answer.text == f"{NOT_FOUND}\n\nIt is a method [2]."
+
+
+@pytest.mark.parametrize(
+    ("number", "only_weak", "label"), [(1, False, "documents"), (2, True, "web")]
+)
+def test_a_source_between_two_pieces_of_code_counts(number: int, only_weak: bool, label: str):
+    text = f"Run ```pip install foo``` [{number}], then ```foo --init``` to begin."
+    shown = f"Run ``pip install foo`` [{number}], then ``foo --init`` to begin."
+    if only_weak:
+        shown = f"{NOT_FOUND}\n\n{shown}"
+    answer = finish(text, {2: WEB} if only_weak else BOTH, {PAGE}, only_weak=only_weak)
+    assert (answer.text, answer.label) == (shown, label)
+    for size in range(1, len(text) + 1):
+        assert "".join(streamed(text, only_weak=only_weak, after=300, size=size)) == shown
+
+
+def test_no_source_is_lost_between_pieces_of_code():
+    """When marks are taken out of a run, the rest must not pair up across the text."""
+    dice = random.Random(15)
+    for _ in range(3000):
+        text = shown = "So"
+        cited = set()
+        for _ in range(dice.randint(1, 5)):
+            marks = dice.randint(1, 5)
+            code = dice.choice(["pip install foo", "x = 1", "f [1]", "a`b" if marks > 1 else "a"])
+            before = dice.choice([" ", ", ", "\n", "\n- ", " | "])
+            number = dice.choice([0, 1, 2, 7])
+            behind = f" [{number}]" if number else ""
+            text += f"{before}{'`' * marks}{code}{'`' * marks}{behind} then"
+            is_source = number in BOTH
+            cited |= {number} if is_source else set()
+            marks = min(marks, 2)
+            shown += f"{before}{'`' * marks}{code}{'`' * marks}{behind if is_source else ''} then"
+        answer = finish(text, BOTH, {PAGE}, only_weak=False)
+        assert answer.text == shown, text
+        assert {source.marker for source in answer.sources} == cited, text
 
 
 @pytest.mark.parametrize("name", LONG_RUNS)

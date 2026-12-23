@@ -410,11 +410,12 @@ def test_math_and_code_with_angle_brackets_survive():
 @pytest.mark.parametrize(
     ("text", "shown"),
     [
-        ("```x = 1``` on one line\n```y```", "`` `x = 1`` ` on one line\n`` `y`` `"),
-        ("- ```py\n  x\n", "- `` `py\n  x\n"),
-        ("a ~~~~~ b ```` c", "a ~~ ~~ ~ b `` `` c"),
+        ("```x = 1``` on one line\n```y```", "``x = 1`` on one line\n``y``"),
+        ("- ```py\n  x\n", "- ``py\n  x\n"),
+        ("a ~~~~~ b ````` c", "a ~~ ~~ ~ b `` c"),
+        ("a ``![x](y.z)``[7`](//e.f) b", "a ``7` b"),  # the run comes together only here
         ("~~~ a`b\n~~~\nx", "~~ ~ a`b\n~~~\nx"),  # the second line begins a block
-        ("``` `x` ![a](b.c)[d](//e.f)", "`` ` `x` d"),  # a line like any other
+        ("``` `x` ![a](b.c)[d](//e.f)", "`` `x` d"),  # a line like any other
     ],
 )
 def test_outside_a_block_there_are_never_three_marks_in_a_row(text: str, shown: str):
