@@ -92,17 +92,19 @@ about 0.2.
 ### What helps, and what it costs
 
 - **Merging keyword and meaning search helps on both:** nDCG@10 is 0.02 above the better of the two
-  alone (0.727 against 0.707 on SciFact, 0.363 against 0.343 on NFCorpus).
+  alone (0.727 against 0.707 on SciFact, 0.363 against 0.343 on NFCorpus). The differences between
+  the modes on the test questions have not been tested for significance; SciFact's 0.020 may be
+  chance.
 - **The reranking model adds little on top:** 0.734 against 0.727 on SciFact and 0.367 against 0.363
-  on NFCorpus. Differences this small may well be chance; they were not tested on the test
-  questions.
+  on NFCorpus. Differences this small may well be chance.
 - It is also by far the slowest step: about 0.65 s instead of 0.03 s at the median.
 
 ### How the reranking model is used, and how that was chosen
 
 At first the reranking model had the last word: it alone ordered the 20. On the test questions that
-made SciFact worse (0.727 to 0.702 at commit `29f7aa8`; NFCorpus 0.363 to 0.364). So the order was
-chosen again, on practice questions only. Tried: the model alone, and votes, in which a result
+made SciFact worse (0.727 to 0.702 at commit `29f7aa8`; NFCorpus 0.363 to 0.364), probably because
+it was trained on web search queries and SciFact's questions are claims (not tested). So the order
+was chosen again, on practice questions only. Compared on all of them: the model alone, and votes, in which a result
 scores `1/(k + place in meaning) + 1/(k + place in keyword) + n/(k + place given by the model)`,
 with k 10 or 60 and the model counting n = once or twice. nDCG@10 on the practice questions
 (`results/tuning.json`):
@@ -116,12 +118,15 @@ with k 10 or 60 and the model counting n = once or twice. nDCG@10 on the practic
 | **vote, k = 10, reranker counts once** | **0.7590** | **0.3475** |
 | vote, k = 10, reranker counts 2 times | 0.7512 | 0.3458 |
 
-Chosen: **k = 10, the model counting once.** The rule was fixed before these numbers were known,
-after an earlier trial with exact codes (the kind of sections described below) that is not in this
-repository: k = 60 is out, because it lets exact codes drop out of the first 6 the language model
-reads; with k = 10 the model counts twice, unless once is better on either collection with p < 0.05
-(paired randomization test). Once is better on SciFact (0.7590 against 0.7512, p = 0.001) and the two do not
-differ on NFCorpus (p = 0.35).
+Chosen: **k = 10, the model counting once.** First came two trials on samples of 300 practice
+questions per collection (not in this repository; one also tried weight 0.5 and mixing the model's
+order with the merged list). Both found a vote better than the model alone, k = 10 at least as good
+as k = 60 at the same weight, and once already ahead of twice at k = 10 on both collections; they
+disagreed on whether a vote beats hybrid on SciFact. Then the rule was fixed and all questions were
+run once: k = 60 is out, because in an earlier trial it let exact codes drop out of the first 6 the
+language model reads; with k = 10 the model counts twice, unless once is better on either collection
+with p < 0.05 (paired randomization test). Once is better on SciFact (0.7590 against 0.7512,
+p = 0.001) and the two do not differ on NFCorpus (p = 0.35).
 
 On the practice questions the chosen order against the others:
 
@@ -132,14 +137,18 @@ On the practice questions the chosen order against the others:
 
 So it is clearly better than letting the model decide alone. On SciFact it cannot be told from
 hybrid search without the model. The order was chosen on these questions, so they flatter it a
-little; the choice used no test question, though the first test result is what prompted it.
+little; the choice used no test question, though the first test result is what prompted it. Three
+practice questions are worded like test questions (SciFact 871 and 1291, NFCorpus PLAIN-3341);
+without them the choice is the same.
 
 ### Exact codes
 
 `exact_codes` makes 400 near-equal sections about spare parts. Each has a code in its title and
 nowhere else (`Part XK-4400-A`, `Part XK-4401-B`, ...), so that neighbouring codes differ by one
 digit and a letter. Every fourth section is asked for twice, in a sentence ("When is XK-4400-A
-replaced?") and by the code alone (`results/exact_codes.json`):
+replaced?") and by the code alone. The table is one run (`results/exact_codes.json`): many of these
+sections tie in keyword search, and which of the tied ones Qdrant returns among its 50 varies, so
+counts move by a few between runs.
 
 | Order of the 20 | Right section first (of 200) | Among the first 6 |
 |---|---|---|
@@ -151,13 +160,14 @@ replaced?") and by the code alone (`results/exact_codes.json`):
 | vote, k = 10, reranker counts 2 times | 192 | 200 |
 
 - **The model is what tells the codes apart.** Hybrid search without it puts the right section first
-  in 143 of 200 questions and misses the first 6 in 16. The model alone is first in all 200.
-- **The price of the vote:** the chosen order is first in 185, so in 15 questions a look-alike
-  comes before the right section. All 200 are still among the first 6, which the language model
-  reads. Counting the model twice would put 192 first; it scored lower on SciFact's practice
-  questions.
-- This confirms the reason for leaving out k = 60: with it, 5 or 15 questions lose the right section
-  from the first 6. It also scores lower than k = 10 on both sets of practice questions.
+  in about 140 of 200 questions and misses the first 6 in about 16. The model alone is first in all.
+- **The price of the vote:** the chosen order is first in about 185, so in about 15 questions a
+  look-alike comes before the right section. All 200 are still among the first 6, which the language
+  model reads. Counting the model twice would put about 192 first; it scored lower on SciFact's
+  practice questions.
+- This confirms the reason for leaving out k = 60: with it, about 5 or 15 questions lose the right
+  section from the first 6. At the same weight it also scores lower than k = 10 on both sets of
+  practice questions. All of this held in each of five runs.
 
 So the model is kept for this, although it adds little on SciFact and NFCorpus, and for its score,
 which the coming agent will use to recognize clear misses (not measured here). These sections are

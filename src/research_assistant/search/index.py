@@ -439,6 +439,7 @@ def _document_condition(document_ids: list[UUID]) -> models.FieldCondition:
 
 
 def _ordered(points: list[models.ScoredPoint]) -> list[UUID]:
-    """By score, best first; equal scores by ID so they always come out the same way."""
+    """By score, best first; equal scores by ID. That fixes the order of the points Qdrant
+    returned, not which of many equally scored points it returns."""
     ranked = sorted(points, key=lambda point: (-point.score, str(point.id)))
     return [UUID(str(point.id)) for point in ranked]

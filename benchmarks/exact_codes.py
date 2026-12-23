@@ -3,9 +3,12 @@
     uv run python -m benchmarks.exact_codes
 
 The program makes its own collection, without downloads: 400 near-equal sections about spare parts,
-each with a code in its title only; neighbouring codes differ by one digit. The app's search runs
-once per question in the mode "hybrid_rerank", and every variant of ``tune_ranking`` is worked out
-from the places of its 20 results. Services as for ``run_search``.
+each with a code in its title only; neighbouring codes differ by a digit and a letter. The app's
+search runs once per question in the mode "hybrid_rerank", and every variant of ``tune_ranking`` is
+worked out from the places of its 20 results. Services as for ``run_search``.
+
+The counts move by a few between runs: many of these sections tie in BM25, and which of the tied
+ones Qdrant returns among its 50 varies.
 """
 
 import argparse

@@ -48,12 +48,15 @@ Limits of this version:
   "Tables may be incomplete."
 - An answer comes from one search and one call to the model. The first answer from a local model can
   take over a minute, because the model has to be loaded.
+- When very many passages match a question's words equally well, asking it again can bring other,
+  equally good ones.
 - Answers and document text are shown as plain text on the screen, so a Markdown link or image in
   them is never made into a link or an image.
 
 How well the search finds the right passage, measured on two public collections, is in
-[benchmarks/README.md](benchmarks/README.md): merging the two searches helps; the reranking model,
-one vote of three, adds little.
+[benchmarks/README.md](benchmarks/README.md): merging the two searches scored higher on both; the
+reranking model, one vote of three, adds little. These differences were not tested for significance,
+and the gain from merging on one of them (SciFact) may be chance.
 
 ## Start it with Docker
 

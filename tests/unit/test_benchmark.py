@@ -270,7 +270,7 @@ def test_the_variants_are_worked_out_from_the_places_of_each_stage():
     def hit(name: str, meaning, keyword, fused, reranked) -> tune_ranking.Found:
         return tune_ranking.Found(name, meaning, keyword, fused, reranked)
 
-    # As in the search test: both searches say a, b, c; the reranking model says b, c, a.
+    # Both searches say a, b, c; the reranking model says b, c, a.
     found = [hit("b", 2, 2, 2, 1), hit("a", 1, 1, 1, 3), hit("c", 3, 3, 3, 2)]
     orders = {name: tune_ranking.order(found, variant) for name, variant in
               tune_ranking.VARIANTS.items()}  # fmt: skip
