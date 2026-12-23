@@ -136,3 +136,10 @@ def test_a_bracket_after_ordinary_text_is_still_a_citation(text: str):
 def test_a_bracket_after_an_index_that_was_left_alone_is_left_alone_too():
     for text in ["x[1][2] holds both.", "my_list[1][2] too.", "x[i][1][2] too."]:
         assert check_citations(text, {1, 2}) == CheckedAnswer(text, [])
+
+
+def test_a_number_the_program_wrote_for_the_model_is_removed_outside_code():
+    code = "\n\n```\nx (ref. 4-6)\n```\n"
+    text = f"It was 0.1 (ref. 2) [1], as shown(ref. 1, 3).{code}(ref. 7) `(ref. 8)`"
+    assert check_citations(text, {1}).text == f"It was 0.1 [1], as shown.{code} `(ref. 8)`"
+    assert check_citations("(ref. x) and (refs. 2) stay", {1}).text == "(ref. x) and (refs. 2) stay"

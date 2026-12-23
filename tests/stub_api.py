@@ -38,6 +38,7 @@ class StubApi:
         self.pages: tuple[int | None, int | None] = (2, 2)
         self.passage = "We used a dropout rate of 0.1 during training."
         self.label: str | None = None  # set for a passage of a table
+        self.web_address: str | None = None  # of the source, when it is a web page
         self.section: str | None = None
         self.delay = 0.0  # seconds before every answer
         self.accounts: dict[str, str] = {}  # email -> password
@@ -212,6 +213,7 @@ class StubApi:
                     "page_end": self.pages[1],
                     "section": self.section,
                     "label": self.label,
+                    "url": self.web_address,
                     "excerpt": self.passage,
                 }
             ]

@@ -36,10 +36,11 @@ _INVISIBLE = re.compile(
 )
 
 QUERY_PROMPT = f"""\
-Write a query for a web search engine that finds the answer to the last message below. The \
-earlier messages of the same person only show what the last one is about.
+Write a query for a web search engine that finds the answer to the question below. Earlier \
+messages of the same person, if there are any, only show what the question is about.
 Reply with the query alone: one line, at most {MAX_QUERY_CHARS} characters, in the language of \
-the last message, without quotation marks and without an explanation."""
+the question, without quotation marks and without an explanation. Add no date or year that the \
+person did not write."""
 
 
 class WebSearchFailed(Exception):
@@ -133,11 +134,15 @@ def write_web_query(llm: BaseChatModel, user_messages: list[str]) -> str:
         if room < 0:
             break
         messages.insert(0, message)
-    chat = "\n\n".join(f"Message {n}:\n{text}" for n, text in enumerate(messages, start=1))
+    # Not a numbered list: a model may go on with it instead of writing the query.
+    before = "".join(f"- {' '.join(text.split())}\n" for text in messages[:-1])
+    chat = f"Question to search for:\n{question}\n\nSearch query:"
+    if before:
+        chat = f"Earlier messages:\n{before}\n{chat}"
     reply = llm.invoke([SystemMessage(QUERY_PROMPT), HumanMessage(chat)])
     for line in [*reply.text.splitlines(), " ".join(question.split())]:
         query = " ".join(_INVISIBLE.sub("", line).split())
         query = re.sub(r"(?i)^(?:search )?query: ?", "", query).strip("\"'`*“”„«» ")
-        if query:
+        if query and not query.endswith(":"):  # that is a heading
             return query[:MAX_QUERY_CHARS].rstrip()
     return question[:MAX_QUERY_CHARS]

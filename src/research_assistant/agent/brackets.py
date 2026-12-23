@@ -12,7 +12,7 @@ GROUP_BODY = rf"{_NUMBER}(?:{_SEPARATOR}{_NUMBER})*"
 # A bracket directly followed by "(" is the text of a Markdown link.
 SQUARE_GROUP = rf"\[\s*(?P<square>{GROUP_BODY})\s*\](?!\()"
 # The form some models write instead: 【1】 or 【1†L5-L9】.
-WIDE_GROUP = rf"【\s*(?P<wide>{GROUP_BODY})\s*(?:†[^】]*)?】"
+WIDE_GROUP = rf"【\s*(?P<wide>{GROUP_BODY})\s*(?:†[^【】]{{0,200}})?】"
 
 # Before a single letter, these show that it is the end of an ordinary word (doesn't, GPT-J, 25 °C).
 _NOT_A_NAME_START = "'\u2019\u02bc-\u2010\u2011\u2013\u2014\u00b0"

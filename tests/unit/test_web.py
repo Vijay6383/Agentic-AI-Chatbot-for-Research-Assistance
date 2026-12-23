@@ -118,7 +118,9 @@ def query_for(reply: str, messages: list[str]) -> tuple[str, str]:
 def test_the_query_is_written_from_the_messages_of_the_user():
     query, prompt = query_for("dropout large model", ["What is dropout?", "And the large one?"])
     assert query == "dropout large model"
-    assert "What is dropout?" in prompt and "And the large one?" in prompt
+    earlier, last = prompt.split("Question to search for:")
+    assert "What is dropout?" in earlier and "And the large one?" in last
+    assert "Message 1" not in prompt  # a model goes on with a numbered list
 
 
 @pytest.mark.parametrize(
@@ -128,6 +130,8 @@ def test_the_query_is_written_from_the_messages_of_the_user():
         ("\n\n  dropout\t rate \nIt is a good query.", "dropout rate"),
         ("Query: `dropout rate`", "dropout rate"),
         ("dropout\x00 ra\u202ete", "dropout rate"),
+        ("Search query:\ndropout rate", "dropout rate"),
+        ("Message 2:", "And the large one?"),  # qwen3:8b wrote this once
         ("", "And the large one?"),
         ('  ""  ', "And the large one?"),
     ],

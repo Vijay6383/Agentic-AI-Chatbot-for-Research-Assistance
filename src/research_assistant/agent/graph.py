@@ -1,0 +1,387 @@
+"""The agent: a graph in which the model decides what to look up, and then answers.
+
+    decide -> run_tools -> decide -> ... -> finish
+
+``decide`` asks the model, which wants tools or writes the answer; ``run_tools`` runs them;
+``finish`` checks the answer. What the model may do is in ``tools.py``, what it is told in
+``prompts.py``, what it reads in ``evidence.py``, and what becomes of its words in ``answer.py``.
+"""
+
+import json
+import re
+import secrets
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import closing
+from typing import Any
+
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    BaseMessageChunk,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
+from langgraph.config import get_stream_writer
+from langgraph.graph import END, START, StateGraph
+from langgraph.runtime import Runtime
+
+from research_assistant.agent.answer import AnswerStream, finish, says_not_found
+from research_assistant.agent.events import (
+    AgentResult,
+    Event,
+    ResultEvent,
+    Source,
+    TokenEvent,
+    ToolEvent,
+    WaitingEvent,
+)
+from research_assistant.agent.evidence import Evidence, make_counter
+from research_assistant.agent.llm import (
+    OLLAMA_ANSWER_TOKENS,
+    OLLAMA_CONTEXT_TOKENS,
+    no_model_message,
+)
+from research_assistant.agent.model_call import BrokenToolCall, Patience, Stopped
+from research_assistant.agent.prompts import (
+    NOT_FOUND,
+    fit_history,
+    next_step,
+    question_text,
+    system_prompt,
+    without_roles,
+)
+from research_assistant.agent.tools import (
+    MAX_SEARCHES,
+    TOOLS,
+    AgentRequest,
+    State,
+    Tool,
+    Turn,
+    WantedCall,
+    found_nothing,
+    timed,
+)
+from research_assistant.agent.web import WebSearch
+from research_assistant.config import get_settings
+from research_assistant.documents.service import readiness
+from research_assistant.errors import UserFacingError
+from research_assistant.search.service import SearchService
+
+__all__ = ["Agent", "AgentRequest"]
+
+MAX_QUESTION_CHARS = 4000
+MAX_TOOL_CALLS = 6
+HISTORY_TOKENS = 1500
+EVIDENCE_TOKENS = 3000
+# What a model's own format adds around the messages and the tools, and the last instruction.
+_FORMAT_TOKENS = 350
+
+BROKEN_REPLY_MESSAGE = (
+    "The language model asked for something that could not be understood, twice. Ask again, or "
+    "rephrase the question."
+)
+EMPTY_ANSWER_MESSAGE = (
+    "The language model gave an empty answer. Ask again, or rephrase the question."
+)
+CUT_OFF_NOTE = "\n\n(The answer was cut off here because it became too long.)"
+_BY_NAME = {tool.name: tool for tool in TOOLS}
+
+
+class Agent:
+    def __init__(
+        self,
+        search: SearchService,
+        llm: BaseChatModel | None,
+        web: WebSearch | None,
+        evidence_threshold: float,
+    ) -> None:
+        """``web`` is None when no key for the web search is set, ``llm`` when no model is."""
+        self._search, self._llm, self._web = search, llm, web
+        self._threshold = evidence_threshold
+
+    def run(self, request: AgentRequest) -> Iterator[Event]:
+        """Work on a question and tell what happens; the last event is the ``ResultEvent``.
+
+        Closing the iterator stops the work: nothing new is begun, and no more is read from the
+        model. Raises ``UserFacingError`` when there can be no answer.
+        """
+        if len(request.question) > MAX_QUESTION_CHARS:
+            message = f"A question can have at most {MAX_QUESTION_CHARS:,} characters."
+            raise UserFacingError(message, status=422)
+        if self._llm is None:
+            raise UserFacingError(no_model_message(get_settings()), status=503)
+        stopped = threading.Event()
+        turn = self._turn(request, self._llm, stopped)
+        events = _GRAPH.stream(
+            _first_state(request), {"recursion_limit": 50}, context=turn, stream_mode="custom"
+        )
+        try:
+            # Not "yield from": that would close the graph, which waits for the step that is
+            # running, before the step is told to stop.
+            for event in events:  # noqa: UP028
+                yield event
+        finally:
+            stopped.set()
+            events.close()
+
+    def _turn(self, request: AgentRequest, llm: BaseChatModel, stopped: threading.Event) -> Turn:
+        key = secrets.token_hex(6)
+        count = make_counter(self._search.count_tokens)
+        return Turn(
+            request=request,
+            llm=llm,
+            search=self._search,
+            web=self._web,
+            threshold=self._threshold,
+            key=key,
+            count=count,
+            evidence=Evidence(
+                key, count, lambda hit: self._search.expand_table(request.user_id, hit)
+            ),
+            patience=Patience(stopped, lambda seconds: get_stream_writer()(WaitingEvent(seconds))),
+            stopped=stopped,
+        )
+
+
+def _first_state(request: AgentRequest) -> State:
+    return State(
+        documents=readiness(request.user_id, request.document_ids),
+        steps=[],
+        calls=0,
+        searches=[],
+        web_searched=False,
+        wanted=[],
+        broken=False,
+        sources={},
+        reply=None,
+        cut_off=False,
+        fixed=None,
+    )
+
+
+# ---- decide --------------------------------------------------------------------------------------
+
+
+def _decide(state: State, runtime: Runtime[Turn]) -> dict[str, Any]:
+    """Ask the model: it wants tools, or writes the answer."""
+    turn = runtime.context
+    tools = [
+        tool for tool in TOOLS if state["calls"] < MAX_TOOL_CALLS and tool.is_offered(state, turn)
+    ]
+    if found_nothing(state) and not tools and not turn.evidence.web_addresses:
+        return {"fixed": NOT_FOUND}  # whatever the model wrote, it would have no source
+    messages, sources = _prompt(state, turn, tools)
+    try:
+        with timed(turn.timings, "model"):
+            reply = turn.patience.ask(lambda: _stream(state, runtime, tools, messages, sources))
+    except BrokenToolCall:
+        return _broken(state, {"wanted": []})
+    wanted = [WantedCall(call["name"], call["args"]) for call in reply.tool_calls]
+    wanted += [WantedCall(call["name"] or "", None) for call in reply.invalid_tool_calls]
+    if wanted and state["calls"] == MAX_TOOL_CALLS:
+        return _broken(state, {"wanted": []})
+    if any(call.arguments is None or call.name not in _BY_NAME for call in wanted):
+        return _broken(state, {"wanted": wanted})
+    names = [tool.name for tool in tools]
+    if not wanted and not state["searches"] and "search_documents" in names:
+        if says_not_found(reply.text):  # it can't know: nobody has looked yet
+            wanted = [WantedCall("search_documents", {"query": turn.request.question})]
+    update: dict[str, Any] = {"wanted": wanted, "broken": False}
+    if not wanted:
+        reason = reply.response_metadata.get("finish_reason") or reply.response_metadata.get(
+            "done_reason"
+        )
+        update |= {"reply": reply.text, "sources": sources, "cut_off": reason == "length"}
+    return update
+
+
+def _broken(state: State, update: dict[str, Any]) -> dict[str, Any]:
+    """A reply that can't be used. The model gets one more try, not two."""
+    if state["broken"]:
+        raise UserFacingError(BROKEN_REPLY_MESSAGE, status=502)
+    return {**update, "broken": True}
+
+
+def _prompt(
+    state: State, turn: Turn, tools: list[Tool]
+) -> tuple[list[BaseMessage], dict[int, Source]]:
+    """What the model reads, and the sources in it by number. Everything together, with the
+    answer, fits the window of a local model: Ollama would cut a longer prompt without a word."""
+    request, count = turn.request, turn.count
+    web = request.web_enabled and turn.web is not None
+    system = SystemMessage(system_prompt(state["documents"], web=web, key=turn.key))
+    question = HumanMessage(question_text(request.question, state["documents"]))
+    steps = state["steps"]
+
+    room = OLLAMA_CONTEXT_TOKENS - OLLAMA_ANSWER_TOKENS - _FORMAT_TOKENS
+    room -= sum(_tokens(message, turn) for message in (system, question, *steps))
+    room -= count(json.dumps([tool.spec for tool in tools]))
+    history_room = max(0, min(HISTORY_TOKENS, room - EVIDENCE_TOKENS))
+    history = fit_history(request.history, history_room, count)
+    room -= sum(_tokens(message, turn) for message in history)
+    if not steps:
+        return [system, *history, question], {}
+    # All sources stand once, in the newest result, so that no call reads any of them twice.
+    selection = turn.evidence.select(min(EVIDENCE_TOKENS, room))
+    names = [tool.name for tool in tools]
+    step = next_step(
+        sources=bool(selection.sources),
+        searched=bool(state["searches"]),
+        searches_left=MAX_SEARCHES - len(state["searches"]) if "search_documents" in names else 0,
+        web="web_search" in names,
+    )
+    *before, last = steps
+    text = "\n\n".join(part for part in (last.text, selection.text, step) if part)
+    last = last.model_copy(update={"content": text})
+    return [system, *history, question, *before, last], selection.sources
+
+
+def _tokens(message: BaseMessage, turn: Turn) -> int:
+    calls = message.tool_calls if isinstance(message, AIMessage) else []
+    return turn.count(message.text) + (turn.count(json.dumps(calls)) if calls else 0)
+
+
+def _stream(
+    state: State,
+    runtime: Runtime[Turn],
+    tools: list[Tool],
+    messages: list[BaseMessage],
+    sources: dict[int, Source],
+) -> AIMessage:
+    """Read one reply of the model and pass its words on while they come."""
+    turn = runtime.context
+    model = turn.llm.bind_tools([tool.spec for tool in tools]) if tools else turn.llm
+
+    def pass_on(text: str) -> None:
+        turn.spoke.set()
+        _send(runtime, TokenEvent(text))
+
+    words = AnswerStream(
+        pass_on,
+        set(sources),
+        turn.evidence.web_addresses,
+        only_weak=found_nothing(state),
+        follows=turn.spoke.is_set(),
+    )
+    whole: BaseMessageChunk | None = None
+    # Closing it ends the connection to the model, so that it does not write on for nobody.
+    with closing(model.stream(messages)) as chunks:  # type: ignore[type-var]
+        for chunk in chunks:
+            if turn.stopped.is_set():
+                raise Stopped
+            whole = chunk if whole is None else whole + chunk  # type: ignore[assignment]
+            words.feed(chunk.text)
+    words.close()
+    assert isinstance(whole, AIMessage)  # a model that says nothing at all raises an error
+    return whole
+
+
+def _send(runtime: Runtime[Turn], event: Event) -> None:
+    runtime.stream_writer(event)
+
+
+# ---- run_tools -----------------------------------------------------------------------------------
+
+
+def _run_tools(state: State, runtime: Runtime[Turn]) -> dict[str, Any]:
+    """Run what the model asked for, one after the other, up to the limit for a question."""
+    turn = runtime.context
+    after = State(**state)
+    for wanted in state["wanted"]:
+        if turn.stopped.is_set():
+            raise Stopped
+        if after["calls"] == MAX_TOOL_CALLS or after["fixed"] is not None:
+            break
+        note, changes = _run(after, runtime, wanted)
+        after["steps"] = [*after["steps"], *_step(after["calls"], wanted, note)]
+        after["calls"] += 1
+        after.update(changes)  # type: ignore[typeddict-item]
+    after["wanted"] = []
+    return dict(after)
+
+
+def _run(state: State, runtime: Runtime[Turn], wanted: WantedCall) -> tuple[str, dict[str, Any]]:
+    """What the model is told, and what changes in the state. A call that can't be run is an
+    answer to the model like any other."""
+    turn = runtime.context
+    tool = _BY_NAME.get(wanted.name)
+    if tool is None or not tool.is_offered(state, turn):
+        return "Failed: this tool is not available.", {}
+    if not tool.fits(wanted.arguments):
+        names = ", ".join(tool.arguments) or "none"
+        return f"Failed: wrong arguments. This tool takes: {names}.", {}
+    _send(runtime, ToolEvent(tool.name, "started"))
+    outcome = tool.run(state, turn, wanted.arguments or {})
+    _send(runtime, ToolEvent(tool.name, "finished"))
+    return outcome
+
+
+def _step(number: int, wanted: WantedCall, note: str) -> list[BaseMessage]:
+    """The call and its result, for the next prompt. What the model wrote is kept short."""
+    name = re.sub(r"\W", "", wanted.name)[:40] or "unknown"
+    arguments = {
+        re.sub(r"\W", "", key)[:40]: without_roles(str(value))[:300]
+        for key, value in list((wanted.arguments or {}).items())[:3]
+    }
+    identity = f"call_{number + 1}"
+    return [
+        AIMessage("", tool_calls=[{"name": name, "args": arguments, "id": identity}]),
+        ToolMessage(note, tool_call_id=identity, name=name),
+    ]
+
+
+# ---- finish --------------------------------------------------------------------------------------
+
+
+def _finish(state: State, runtime: Runtime[Turn]) -> dict[str, Any]:
+    """Check the answer and send it with its sources and its label."""
+    turn = runtime.context
+    turn.timings["total"] = round(1000 * (time.perf_counter() - turn.started))
+    if state["fixed"] is not None:
+        result = AgentResult(state["fixed"], "not_found", [], [], turn.timings)
+    else:
+        answer = finish(
+            state["reply"] or "",
+            state["sources"],
+            turn.evidence.web_addresses,
+            only_weak=found_nothing(state),
+        )
+        if not answer.text:
+            raise UserFacingError(EMPTY_ANSWER_MESSAGE, status=502)
+        cut_off = state["cut_off"] and answer.label != "not_found"
+        text = answer.text + CUT_OFF_NOTE * cut_off
+        result = AgentResult(text, answer.label, answer.sources, [], turn.timings)
+    _send(runtime, ResultEvent(result))
+    return {}
+
+
+# ---- the graph -----------------------------------------------------------------------------------
+
+
+def _after_decide(state: State) -> str:
+    if state["fixed"] is not None or state["reply"] is not None:
+        return "finish"
+    return "run_tools" if state["wanted"] else "decide"  # again: the reply could not be read
+
+
+def _after_tools(state: State) -> str:
+    return "decide" if state["fixed"] is None else "finish"
+
+
+def _build() -> Any:
+    graph = StateGraph(State, context_schema=Turn)
+    graph.add_node("decide", _decide)
+    graph.add_node("run_tools", _run_tools)
+    graph.add_node("finish", _finish)
+    graph.add_edge(START, "decide")
+    graph.add_conditional_edges("decide", _after_decide, ["decide", "run_tools", "finish"])
+    graph.add_conditional_edges("run_tools", _after_tools, ["decide", "finish"])
+    graph.add_edge("finish", END)
+    return graph.compile()
+
+
+_GRAPH = _build()

@@ -12,7 +12,10 @@ from research_assistant.agent.brackets import (
 
 # The largest source number that can be a citation; a bigger number is something else.
 MAX_SOURCE_NUMBER = 99
-_MARKER = re.compile(rf"(?P<space>[ \t]*)(?:{SQUARE_GROUP}|{WIDE_GROUP})")
+# The spaces before it are taken from their first one on, so a long run is read once.
+_SPACE = r"(?P<space>(?:(?<![ \t])[ \t]++)?+)"
+# The last form is ours: ``protect_references`` writes it for the model, which may copy it.
+_MARKER = re.compile(rf"{_SPACE}(?:{SQUARE_GROUP}|{WIDE_GROUP}|\(ref\. (?P<ours>[\d, \-]+)\))")
 # Fenced code (three or more backticks, also never closed) and inline code with any number of
 # backticks: the closing run must be as long as the opening one. Text inside is not touched.
 _CODE = re.compile(
@@ -29,7 +32,7 @@ class CheckedAnswer:
 
 
 def check_citations(text: str, valid: set[int]) -> CheckedAnswer:
-    """Keep the source numbers in ``valid`` and remove the others.
+    """Keep the source numbers in ``valid`` and remove the others, and every ``(ref. 2)``.
 
     ``[1, 2]`` becomes ``[1][2]`` and ``[1-3]`` becomes ``[1][2][3]``; a marker with no valid
     number is removed with the space in front of it. Left exactly as they are: code, a group
@@ -39,6 +42,8 @@ def check_citations(text: str, valid: set[int]) -> CheckedAnswer:
     used: list[int] = []
 
     def fix(match: re.Match[str], checker: IndexChecker) -> str:
+        if match["ours"]:
+            return ""
         group = parse_group(match["square"] or match["wide"])
         if group is None or max(group.numbers) > MAX_SOURCE_NUMBER:
             return match.group()

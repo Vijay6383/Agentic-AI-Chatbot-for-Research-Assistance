@@ -628,6 +628,7 @@ def test_a_search_in_a_collection_of_another_model_says_that_reindex_is_needed(
 def test_a_question_gets_a_plain_503_when_the_model_was_changed(
     db: Session, client: TestClient, qdrant: QdrantClient, embedder: Embedder
 ):
+    upload(client, "a.txt", b"The dropout rate was 0.1.")  # without a document nothing is searched
     made = ChunkIndex(qdrant, Renamed(embedder), "structural-v1")  # type: ignore[arg-type]
     made.renew()
     made.switch()

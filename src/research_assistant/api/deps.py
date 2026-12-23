@@ -12,7 +12,9 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from langchain_core.language_models import BaseChatModel
 from qdrant_client import QdrantClient
 
+from research_assistant.agent.graph import Agent
 from research_assistant.agent.llm import make_llm
+from research_assistant.agent.web import WebSearch
 from research_assistant.api.database import database_ready
 from research_assistant.auth.tokens import InvalidToken, read_token
 from research_assistant.config import get_settings
@@ -170,6 +172,12 @@ def get_llm() -> BaseChatModel | None:
     return make_llm(get_settings())
 
 
+def get_web_search() -> WebSearch | None:
+    """The web search, or None when no key for it is set."""
+    key = get_settings().tavily_api_key
+    return None if key is None else WebSearch(key)
+
+
 def get_file_store() -> FileStore:
     return FileStore(get_settings().files_dir)
 
@@ -179,6 +187,14 @@ def get_search_service(
 ) -> SearchService:
     load = partial(provide, request.app, get_reranker)
     return SearchService(index, _RerankerWhenNeeded(load))
+
+
+def get_agent(
+    search: Annotated[SearchService, Depends(get_search_service)],
+    llm: Annotated[BaseChatModel | None, Depends(get_llm)],
+    web: Annotated[WebSearch | None, Depends(get_web_search)],
+) -> Agent:
+    return Agent(search, llm, web, get_settings().evidence_threshold)
 
 
 def get_document_service(store: Annotated[FileStore, Depends(get_file_store)]) -> DocumentService:
@@ -212,6 +228,7 @@ def current_user(
 CurrentUser = Annotated[User, Depends(current_user)]
 DocumentServiceDep = Annotated[DocumentService, Depends(get_document_service)]
 Searcher = Annotated[SearchService, Depends(get_search_service)]
+AgentDep = Annotated[Agent, Depends(get_agent)]
 ChatModel = Annotated[BaseChatModel | None, Depends(get_llm)]
 Qdrant = Annotated[QdrantClient, Depends(get_qdrant)]
 

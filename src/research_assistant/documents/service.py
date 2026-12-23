@@ -8,6 +8,7 @@ import hashlib
 import posixpath
 import unicodedata
 from collections.abc import Collection
+from typing import Literal
 from uuid import UUID, uuid4
 
 from sqlalchemy import func, select
@@ -80,6 +81,21 @@ def distinct_name(name: str, taken: set[str]) -> str:
         if candidate not in taken:
             return candidate
         number += 1
+
+
+def readiness(
+    user_id: UUID, document_ids: Collection[UUID] | None = None
+) -> Literal["ready", "waiting", "none"]:
+    """Whether any of this user's documents (or of those named) can be searched, or else will be
+    once it is processed. A failed document counts as none."""
+    query = select(Document.status).where(Document.user_id == user_id).distinct()
+    if document_ids is not None:
+        query = query.where(Document.id.in_(document_ids))
+    with session_scope() as session:
+        found = set(session.scalars(query))
+    if DocumentStatus.READY in found:
+        return "ready"
+    return "waiting" if found & {DocumentStatus.QUEUED, DocumentStatus.PROCESSING} else "none"
 
 
 class DocumentService:

@@ -167,6 +167,10 @@ class SearchService:
         scores = self._reranker.score(query, read)
         return dict(zip(ids, scores, strict=True))
 
+    def count_tokens(self, text: str) -> int:
+        """How many tokens the embedding model sees in ``text``."""
+        return self._index.count_tokens(text)
+
     def expand_table(self, user_id: UUID, hit: SearchHit, max_tokens: int = 1500) -> SearchHit:
         """``hit`` with the whole table as its text, when it is a piece of a table of this
         user's that has at most ``max_tokens`` tokens. Otherwise ``hit`` as it is."""

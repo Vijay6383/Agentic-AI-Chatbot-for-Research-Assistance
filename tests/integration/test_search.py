@@ -14,6 +14,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from fastembed.common.model_management import ModelManagement
+from langchain_core.messages import HumanMessage
 from qdrant_client.http.exceptions import ResponseHandlingException
 from service_support import drain_jobs
 from sqlalchemy import select
@@ -707,7 +708,9 @@ def test_without_the_reranking_model_only_what_needs_it_fails(
                     assert_says_what_to_do(searched, name)
                     asked = client.post(f"/chats/{chat}/messages", json=question)
                     assert_says_what_to_do(asked, name)
-                assert scripted_llm.calls == []
+                # For each question the model asked for the search, and wrote no answer after it.
+                assert len(scripted_llm.calls) == len(scripted_llm.offered) == 2
+                assert all(isinstance(call[-1], HumanMessage) for call in scripted_llm.calls)
                 said = "The reranking model cannot be loaded"
                 assert caplog.text.count(said) == 1 and "OSError" in caplog.text
 

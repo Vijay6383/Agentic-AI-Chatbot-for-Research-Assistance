@@ -104,6 +104,7 @@ class CitationOut(BaseModel):
     section: str | None
     label: str | None
     excerpt: str | None
+    url: str | None  # of a web page
 
 
 class MessageOut(BaseModel):

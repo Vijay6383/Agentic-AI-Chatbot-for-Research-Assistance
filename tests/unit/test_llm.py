@@ -14,6 +14,7 @@ from research_assistant.agent.llm import (
     make_llm,
     no_model_message,
 )
+from research_assistant.agent.prompts import question_text
 from research_assistant.config import Settings
 
 
@@ -93,7 +94,8 @@ def test_scripted_model_asks_for_tools_and_keeps_which_it_was_offered():
 def test_scripted_model_without_answers_searches_first_when_it_can():
     """What the Docker smoke test relies on: a real search, then a sentence that cites [1]."""
     model = ScriptedLLM()
-    first = model.bind_tools([SEARCH]).invoke([HumanMessage("Earlier?"), HumanMessage("Rate?")])
+    asked = [HumanMessage("Earlier?"), HumanMessage(question_text("Rate?", "ready"))]
+    first = model.bind_tools([SEARCH]).invoke(asked)
     assert [(c["name"], c["args"]) for c in first.tool_calls] == [
         ("search_documents", {"query": "Rate?"})
     ]

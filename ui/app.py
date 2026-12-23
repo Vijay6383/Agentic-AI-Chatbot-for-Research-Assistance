@@ -148,7 +148,8 @@ def show_passage(passage: str, is_table: bool) -> None:
 def show_citations(citations: list[Citation]) -> None:
     for citation in citations:
         source = citation.filename or "a document"
-        st.text(f"[{citation.marker}] {source}{place(citation)}")
+        address = f", {citation.url}" if citation.url else ""
+        st.text(f"[{citation.marker}] {source}{place(citation)}{address}")
         if citation.excerpt:
             with st.expander("Show the passage"):
                 show_passage(citation.excerpt, is_table=citation.label is not None)

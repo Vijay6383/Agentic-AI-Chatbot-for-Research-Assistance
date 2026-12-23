@@ -50,3 +50,31 @@ def test_the_reference_protection_is_fast_on_long_text(name: str):
         assert result[0] == text
     else:
         assert "(ref. 1)" in result[0] and "[1]" not in result[0]
+
+
+HOSTILE = {
+    "wide brackets without end": "【1†",
+    "one wide bracket": "【1†" + "x" * 97,
+    "spaces": " ",
+    "tabs and spaces": " \t",
+    "brackets without end": "[1",
+    "brackets with spaces": "[1 ,",
+    "a list without end": "1, ",
+    "closing brackets": "]",
+    "references without end": "(ref. 1, ",
+    "backticks": "` `` ",
+    "fences": "``` ",
+    "blank lines": "`\n \n",
+}
+
+
+@pytest.mark.parametrize("name", HOSTILE)
+def test_eight_times_the_text_does_not_take_sixty_four_times_as_long(name: str):
+    def seconds(check: Callable[[str], object], size: int) -> float:
+        start = "[" if name == "a list without end" else ""
+        text = start + (HOSTILE[name] * size)[:size]
+        return min(timed(lambda: check(text)) for _ in range(3))
+
+    for check in (lambda text: check_citations(text, {1}), protect_references):
+        small, large = seconds(check, 10_000), seconds(check, 80_000)
+        assert large < 30 * small + 0.05, (name, small, large)

@@ -26,7 +26,7 @@ api = [
     "langgraph>=0.2",
     "langchain-groq>=0.2",
     "langchain-ollama>=0.2",
-    "tavily-python>=0.5",
+    "httpx>=0.27",
 ]
 worker = [
     "docling>=2.0",

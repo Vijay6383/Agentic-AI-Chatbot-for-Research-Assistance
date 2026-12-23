@@ -28,6 +28,7 @@ from langchain_groq import ChatGroq
 from langchain_ollama import ChatOllama
 from pydantic import ConfigDict, Field, PrivateAttr
 
+from research_assistant.agent.prompts import SEARCH_FIRST
 from research_assistant.config import Settings, get_settings, redact_url
 
 logger = logging.getLogger(__name__)
@@ -151,7 +152,8 @@ class ScriptedLLM(BaseChatModel):
     def _search(self, messages: list[BaseMessage]) -> AIMessage | None:
         if not self.search_first or any(isinstance(m, ToolMessage) for m in messages):
             return None
-        question = [m for m in messages if isinstance(m, HumanMessage)][-1].content
+        last = [m for m in messages if isinstance(m, HumanMessage)][-1]
+        question = str(last.content).removesuffix(SEARCH_FIRST)
         search = {"name": "search_documents", "args": {"query": question}, "id": "search-1"}
         return AIMessage("", tool_calls=[search])
 
@@ -164,7 +166,11 @@ def _as_chunk(message: AIMessage) -> AIMessageChunk:
         {"name": call["name"], "args": call["args"], "id": call["id"], "index": index}
         for index, call in enumerate(calls)
     ]
-    return AIMessageChunk(content=message.content, tool_call_chunks=chunks)
+    return AIMessageChunk(
+        content=message.content,
+        tool_call_chunks=chunks,
+        response_metadata=message.response_metadata,
+    )
 
 
 _working_ollama: dict[tuple[str, str], BaseChatModel] = {}

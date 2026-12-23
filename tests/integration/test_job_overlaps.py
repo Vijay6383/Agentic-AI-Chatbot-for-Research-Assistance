@@ -3,7 +3,7 @@ holding a step (a thread waits on an event the test sets), never by sleeping."""
 
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import timedelta
 from typing import Any
 from uuid import UUID, uuid4
@@ -26,6 +26,8 @@ from test_jobs import (
 )
 from test_thin_path import ask, upload
 
+from research_assistant.agent.events import Event
+from research_assistant.agent.graph import Agent, AgentRequest
 from research_assistant.api.routes import chats
 from research_assistant.db.models import (
     Chat,
@@ -217,14 +219,13 @@ def test_a_citation_that_is_not_committed_yet_is_blanked_when_the_document_is_de
 
 def answer_then(monkeypatch: pytest.MonkeyPatch, between: Callable[[], None]) -> None:
     """Run ``between`` after the answer is made and before it is saved."""
-    real = chats.answer_question
+    real = Agent.run
 
-    def answer_question(*args: Any, **kwargs: Any) -> Any:
-        answer = real(*args, **kwargs)
+    def run(self: Agent, request: AgentRequest) -> Iterator[Event]:
+        yield from real(self, request)
         between()
-        return answer
 
-    monkeypatch.setattr(chats, "answer_question", answer_question)
+    monkeypatch.setattr(Agent, "run", run)
 
 
 def test_an_answer_citing_a_document_that_is_gone_is_saved_without_it(

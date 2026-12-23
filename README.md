@@ -2,8 +2,9 @@
 
 Ask questions about your own documents and get answers that name the page they came from.
 
-This repository is being rebuilt. It started as a chatbot with web search and a Python tool; those two
-features are not in this version and come back with the agent (see "What is coming").
+This repository is being rebuilt. It started as a chatbot with web search and a Python tool. The web
+search is back, with an agent that decides when to use it; the Python tool still has to come back (see
+"What is coming").
 
 ## What works now
 
@@ -16,15 +17,28 @@ features are not in this version and come back with the agent (see "What is comi
   passage, between sentences. A table is never mixed with text. A large one is split between rows,
   and every piece repeats its caption and header row. A source from a table is named
   ("paper.pdf, page 8, Table 3") and its passage is shown as a table.
-- Ask a question. The program searches your documents by meaning and by keywords, merges the two
-  lists, lets a small reranking model on your computer read the best 20, and orders them by all
-  three, one vote each. The best 6 go to a language model. It shows the answer with the file and
-  page of each source it cites. If the documents do not contain the answer, it says so.
+- Ask a question. An agent (a LangGraph graph) lets the language model decide what to look up: it
+  searches your documents, up to two more times with other words when the first search finds nothing
+  useful, and then answers with the file and page of each source it cites. Follow-up questions
+  ("And in the South?") are understood from the chat. The server checks every answer: a number that
+  belongs to no source is removed, and so is every link that does not lead to a web page found for
+  this question. If the documents do not contain the answer, it says so. While a document is still
+  being processed, a question about it gets that as the answer, and other questions are answered.
+- Each answer has a label in the API: from your documents, from the web, from both, from the
+  model's own knowledge, or not found.
+- Web search, when you put a `TAVILY_API_KEY` in `.env`. It is used when your documents do not
+  answer the question. The query is written from what you typed in this chat, never from a document
+  or an earlier answer, so a text hidden in a document cannot send anything out. The query goes to
+  Tavily.
+- A search looks by meaning and by keywords, merges the two lists, lets a small reranking model on
+  your computer read the best 20, and orders them by all three, one vote each. The best 6 are used.
 - `POST /search` on the API (signed in) searches without a language model:
   `{"query": "...", "mode": "hybrid_rerank", "limit": 6}`, optionally with `document_ids`. It returns
   the passages with their place after each stage and their score, and how long each stage took. The
   modes are `keyword`, `meaning`, `hybrid` and `hybrid_rerank`.
-- The language model is Groq (put a `GROQ_API_KEY` in `.env`) or a local Ollama with `qwen3:8b`.
+- The language model is Groq (put a `GROQ_API_KEY` in `.env`) or a local Ollama with `qwen3:8b`. When
+  Groq's limit is reached, the app waits if that takes at most 30 seconds; otherwise it says when to
+  try again.
 - Everything is stored in Postgres and Qdrant on your own computer.
 - People create an account with an email and a password (at least 10 characters) and sign in. Each
   person sees only their own documents and chats; asking for someone else's gives "not found".
@@ -46,8 +60,18 @@ Limits of this version:
   PDF of more than 20 pages an unnumbered heading may get a different level in another batch of
   20 pages. If Docling cannot read a PDF, the plain reader takes over and the document says
   "Tables may be incomplete."
-- An answer comes from one search and one call to the model. The first answer from a local model can
-  take over a minute, because the model has to be loaded.
+- The agent makes at most 6 tool calls for a question, 3 of them searches in your documents and 1 in
+  the web. The model reads about 3,000 tokens of passages and 1,500 of the earlier chat, so in a long
+  chat it forgets the beginning. It answers from passages: it cannot summarize a whole document yet.
+- An answer appears when it is complete, not word by word. The first one from a local model can take
+  over a minute, because the model has to be loaded.
+- With the web search on but no document uploaded, a local model often answers from its memory
+  instead of searching the web. Such an answer has the label "general".
+- Documents and questions should be in English. The search models know only English: a question in
+  another language about an English document often ends with "Your documents don't cover this
+  question."
+- The server checks that a cited source exists, not that it says what the answer says. A local model
+  in particular can be wrong: open the passage under the answer.
 - When very many passages match a question's words equally well, asking it again can bring other,
   equally good ones.
 - Answers and document text are shown as plain text on the screen, so a Markdown link or image in
@@ -173,9 +197,8 @@ uv run pytest tests/smoke --compose       # builds and starts everything with Do
 
 ## What is coming
 
-An agent that brings back web search and Python with plots;
-streamed answers and a saved chat list; summaries of whole documents; a sandbox for the Python tool; a
-finished screen.
+Streamed answers and a saved chat list; summaries of whole documents; the Python tool with plots, in a
+sandbox; a finished screen.
 
 ## Licence
 

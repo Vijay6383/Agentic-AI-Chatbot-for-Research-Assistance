@@ -55,6 +55,7 @@ class Citation:
     section: str | None
     excerpt: str | None
     label: str | None = None  # "Table 3", for a passage of a table
+    url: str | None = None  # of a web page
 
 
 @dataclass(frozen=True)
@@ -91,6 +92,7 @@ def _citation(data: dict[str, Any]) -> Citation:
         section=data.get("section"),
         excerpt=data.get("excerpt"),
         label=data.get("label"),
+        url=data.get("url"),
     )
 
 

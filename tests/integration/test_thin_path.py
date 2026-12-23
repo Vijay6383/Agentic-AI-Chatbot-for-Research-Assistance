@@ -12,7 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from research_assistant.agent.llm import ScriptedLLM
-from research_assistant.agent.prompts import NOT_COVERED
+from research_assistant.agent.prompts import NOT_FOUND
 from research_assistant.config import get_settings
 from research_assistant.db.models import Chunk, Document, Message
 
@@ -161,21 +161,23 @@ def test_health_ready_reports_each_dependency(client: TestClient, client_without
     assert "GROQ_API_KEY" in no_model.json()["checks"]["model"]["detail"]
 
 
-def test_a_question_with_no_results_never_calls_the_model(
+def test_without_documents_the_model_answers_and_searches_nothing(
     client: TestClient, scripted_llm: ScriptedLLM
 ):
-    body = ask(client, "Anything about birds?")  # no documents at all
-    assert body["content"] == NOT_COVERED == "Your documents don't cover this question."
-    assert body["citations"] == [] and body["label"] == "not_found"
-    assert scripted_llm.calls == []
+    scripted_llm.responses[:] = ["Upload a document first."]
+    body = ask(client, "Anything about birds?")
+    assert body["content"] == "Upload a document first."
+    assert body["citations"] == [] and body["label"] == "general"
+    assert scripted_llm.offered == [[]]
 
 
-def test_an_answer_that_cites_nothing_is_labelled_not_found(
+def test_the_sentence_for_not_found_is_labelled_so(
     client: TestClient, scripted_llm: ScriptedLLM, two_page_pdf_bytes: bytes
 ):
     upload(client, "paper.pdf", two_page_pdf_bytes)
-    scripted_llm.responses[:] = ["The sources do not say."]
+    scripted_llm.responses[:] = ["Your documents don't cover this question"]
     body = ask(client, "What colour were the birds?")
+    assert body["content"] == NOT_FOUND == "Your documents don't cover this question."
     assert body["label"] == "not_found" and body["citations"] == []
 
 
@@ -190,8 +192,8 @@ def test_documents_that_are_not_ready_are_not_searched(
     assert document is not None
     document.status = "failed"
     db.commit()
-    assert ask(client, "What dropout rate was used?")["content"] == NOT_COVERED
-    assert scripted_llm.calls == []
+    assert ask(client, "What dropout rate was used?")["citations"] == []
+    assert scripted_llm.offered == [[]]  # there is nothing to search
 
 
 def test_the_model_reads_the_documents_own_numbers_changed_but_the_excerpt_keeps_them(
@@ -200,7 +202,7 @@ def test_the_model_reads_the_documents_own_numbers_changed_but_the_excerpt_keeps
     text = "Dropout regularisation (Srivastava et al. [2]) used a rate of 0.1 in our model."
     upload(client, "refs.txt", text.encode())
     body = ask(client, "What dropout rate was used?")
-    prompt = str(scripted_llm.calls[0][1].content)
+    prompt = str(scripted_llm.calls[1][-1].content)
     assert "(Srivastava et al. (ref. 2))" in prompt and "[2]" not in prompt
     assert body["citations"][0]["excerpt"] == text
 

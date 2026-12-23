@@ -327,6 +327,15 @@ def test_a_source_names_its_place_once_and_as_plain_text(
     assert not [m for m in markdown_texts(app) if "evil" in m]
 
 
+def test_a_web_source_shows_its_address_as_plain_text(api: StubApi):
+    api.documents.append(DOCUMENT)
+    api.pages, api.section, api.label = (None, None), None, None
+    api.web_address = "https://web.example/a?b=1"
+    app = ask(open_screen(), "Where?")
+    assert "[1] paper.pdf, https://web.example/a?b=1" in texts(app)
+    assert not [m for m in markdown_texts(app) if "web.example" in m]
+
+
 # ---- a passage of a table --------------------------------------------------------------------
 
 TABLE_PASSAGE = (

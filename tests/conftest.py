@@ -411,9 +411,10 @@ def files_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.fixture
 def scripted_llm() -> "ScriptedLLM":
+    """A model that searches with the question first, and then gives its answers in order."""
     from research_assistant.agent.llm import ScriptedLLM
 
-    return ScriptedLLM(["The dropout rate was 0.1 [1]."])
+    return ScriptedLLM(["The dropout rate was 0.1 [1]."], search_first=True)
 
 
 @pytest.fixture
