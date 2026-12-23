@@ -163,9 +163,11 @@ def test_a_text_that_does_not_settle_loses_its_brackets():
     assert not set("[]()") & set(shown.text) and shown.sources == []
 
 
-def test_a_source_that_is_code_once_the_sentence_is_cut_off_does_not_count():
-    answer = finish(f"{NOT_FOUND} ```\nx [2]\n```", BOTH, {PAGE}, only_weak=False)
-    assert (answer.text, answer.label, answer.sources) == (NOT_FOUND, "not_found", [])
+def test_what_follows_the_sentence_does_not_become_code_when_it_is_cut_off():
+    code = finish(f"{NOT_FOUND}\n```\nx [2]\n```", BOTH, {PAGE}, only_weak=False)
+    assert (code.text, code.label, code.sources) == (NOT_FOUND, "not_found", [])
+    words = finish(f"{NOT_FOUND} ```\nx [2]", BOTH, {PAGE}, only_weak=False)
+    assert (words.text, words.label) == (f"{NOT_FOUND}\n\n`` `\nx [2]", "web")
 
 
 ORDINARY = {

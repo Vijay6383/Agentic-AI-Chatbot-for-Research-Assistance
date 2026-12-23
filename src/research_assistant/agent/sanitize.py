@@ -4,14 +4,17 @@ A document can tell the model to write an image whose address holds something pr
 answer would then send it out. This module does not guess what a reader of Markdown will see.
 Its safety is a property of the text it writes, which one pattern can check:
 
-- ``![`` stands nowhere, not even in code. Without it nothing becomes an image.
+- ``![`` stands nowhere, not even in code. Without it Markdown makes no image.
+- Outside code there are never three backticks or three tildes in a row, so nothing there is a
+  block of code for the screen either, whatever stands before it. Streamlit draws a block in the
+  language ``mermaid`` as a diagram, and a diagram loads the images it names.
 - Outside code there is no ``](``, no ``]:``, no ``<`` before a letter, ``/``, ``!`` or ``?``, no
   ``://`` with something straight after it, and no ``www.``. So there is no link, no definition of
   one, no HTML, and no address that the screen would make clickable by itself. The one exception
   is a whole link ``[text](<address>)`` that is written here, to a web result of this question.
 
-What is code is decided by ``split_code`` and by nothing else. A link in a block of code is left
-as it is, and is safe only because the screen splits the text with the same function.
+What is code is decided by ``split_code`` and by nothing else. A link or a diagram in a block of
+code is left as it is, and is safe only because the screen splits the text with the same function.
 
 Only two things are taken out: whole images, and the address of a link to anywhere else. All the
 rest is broken up by a space, so nothing can come together that was not there before.
@@ -51,9 +54,11 @@ def split_code(text: str) -> list[Piece]:
     many of the same character, or with the text. Nothing else is code: not what stands between
     backticks on one line, nor a block that is indented or in a quote.
 
-    The screen (Task 14) splits an answer with this function too. It gives the code to ``st.code``
-    and everything else to ``st.markdown``, so nothing that is called code here is ever read as
-    Markdown. The safety of the links in a block of code rests on that.
+    The screen (Task 14) has to split an answer with this function too, also while it is still
+    arriving. ``code`` goes to ``st.code`` and the ``raw`` text of all other pieces to
+    ``st.markdown``. Code never goes into ``st.markdown``, not as a fence written again either.
+    But for ``![`` it is left as it is: its links could be clicked there, and a block in the
+    language ``mermaid`` would be drawn and could load an image from anywhere.
     """
     pieces: list[Piece] = []
     lines: list[str] = []
@@ -89,16 +94,15 @@ _FLAGS = re.ASCII | re.IGNORECASE
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
 
 # Each is what stands before the place where a space goes, and the character after it. So it can
-# still be put in when that character arrives later. The last one keeps a line of text from
-# becoming the first line of a block. The screen looks for addresses after it has read escapes
-# and entities, so ``https:\/\/`` and ``https&#58;//`` are addresses too.
+# still be put in when that character arrives later. The screen looks for addresses after it has
+# read escapes and entities, so ``https:\/\/`` and ``https&#58;//`` are addresses too.
 _BREAK = re.compile(
     r"!(?=\[)|\](?=[(:])|<(?=[a-z/!?])|:\\?/\\?/(?=\S)|www\\?(?=\.)"
-    r"|&(?=#)|&(?:colon|sol|period)(?=;)|\n[ \t]*(?:``(?=`)|~~(?=~))",
+    r"|&(?=#)|&(?:colon|sol|period)(?=;)|``(?=`)|~~(?=~)",
     _FLAGS,
 )
 _BREAK_IN_CODE = re.compile(r"!(?=\[)")
-_LONGEST_BEFORE = 8  # characters of the first part of one of these, but for the last
+_LONGEST_BEFORE = 8  # characters of the first part of one of these
 
 # The parts of a line that are looked at as a whole. A link has no bracket in its text and no more
 # than two pairs of them in its address.
@@ -110,7 +114,7 @@ _PART = re.compile(
     rf"|(?P<address>https?://{_IN_ADDRESS}{{1,1000}}+)(?!\Z)"
     # What may still become one of these when more text comes.
     rf"|(?P<open>(?:!|!?\[{_NAME}(?:\](?:\({_IN}(?:\({_IN}\){_IN}){{0,2}}+(?:\({_IN})?)?)?"
-    rf"|h|ht|htt|http{_IN_ADDRESS}{{0,1000}}+)\Z)",
+    rf"|h|ht|htt|http{_IN_ADDRESS}{{0,1004}}+)\Z)",  # "s://" and the 1,000 from above
     _FLAGS,
 )
 _NUMBERS = re.compile(rf"\s*{GROUP_BODY}\s*")
@@ -135,7 +139,7 @@ class StreamSanitizer:
                 written = _NOT_IN_ADDRESS.sub(lambda match: quote(match.group(), safe=""), url)
                 self._links[url] = self._links[written] = written
         self._out: list[str] = []
-        self._before = "\n"  # the end of what was written, as far as ``_BREAK`` looks back
+        self._before = ""  # the end of what was written, as far as ``_BREAK`` looks back
         self._mark: str | None = None  # of the block of code that is open
         self._begin_line()
 
@@ -199,11 +203,8 @@ class StreamSanitizer:
         elif opens := _OPENS.fullmatch(line):
             self._mark = opens["mark"]
             self._write(line)
-        else:
-            # A backtick later in the line keeps it from opening a block. So that this stays true,
-            # nothing is taken out of it, and its marks need no space.
-            self._before = ""
-            self._write(line)
+        else:  # a backtick later in the line keeps it from opening a block
+            self._read_parts(f"{line}\n")
 
     # ---- what is written ----
 
@@ -217,13 +218,7 @@ class StreamSanitizer:
             return f"{match.group()} " if match.end() >= written else match.group()
 
         self._out.append(pattern.sub(broken, self._before + text)[written:])
-        self._look_back(self._before + self._out[-1])
-
-    def _look_back(self, written: str) -> None:
-        start = written.rfind("\n")
-        marks = written[start + 1 :].lstrip(" \t") if start >= 0 else None
-        at_the_start = marks in ("", "`", "``", "~", "~~")
-        self._before = f"\n{marks}" if at_the_start else written[-_LONGEST_BEFORE:]
+        self._before = (self._before + self._out[-1])[-_LONGEST_BEFORE:]
 
     def _write_link(self, name: str, address: str) -> None:
         name = _BREAK.sub(r"\g<0> ", name)
