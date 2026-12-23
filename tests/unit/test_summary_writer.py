@@ -332,3 +332,14 @@ def test_a_shorter_text_without_a_source_is_not_taken(second: str):
     llm = model(lambda prompt: second if prompt == SHORTEN else lines)
     summary = writer(llm).whole(document(1, 9)[0].cited)
     assert summary.cited and "It is about" not in summary.text
+
+
+def test_statements_without_a_space_between_them():
+    """As in Chinese."""
+    text = "昨天下雨了[1]。港口在1912年建成[2]。没有人来[3]。"
+    summary = writer(model(lambda prompt: " ")).combined([Written(text, document(1, 3)[0].cited)])
+    assert summary.text.splitlines() == [
+        "- 昨天下雨了[1]。",
+        "- 港口在1912年建成[2]。",
+        "- 没有人来[3]。",
+    ]

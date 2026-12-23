@@ -13,7 +13,7 @@ from research_assistant.agent.evidence import Counter
 from research_assistant.agent.prompts import cut_to_tokens
 
 _BULLET = re.compile(r"^[ \t]*(?:[-*•]|\d+[.)])[ \t]+", re.MULTILINE)
-_BETWEEN_STATEMENTS = re.compile(r"(?<=\][.!?。])\s+")
+_BETWEEN_STATEMENTS = re.compile(r"(?<=\][.!?])\s+|(?<=\]。)\s*")
 
 
 @dataclass(frozen=True)
