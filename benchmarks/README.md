@@ -119,16 +119,16 @@ questions (`results/tuning.json`):
 | vote, k = 10, reranker counts 2 times | 0.7512 | 0.3458 |
 
 Chosen: **k = 10, the model counting once.** First came two trials on samples of 300 practice
-questions per collection (not in this repository). Both found a vote better than the model alone,
-k = 10 better than k = 60 at the same weight except for one near-tie, and once already ahead of
-twice at k = 10 on both collections; they disagreed on whether a vote beats hybrid on SciFact. One
-also mixed the model's order with the merged list and tried weight 0.5, which scored slightly above
-weight 1 on SciFact (0.7757 against 0.7728) and slightly below on NFCorpus (0.3458 against 0.3478)
-and was not taken further. Then the rule was fixed and all questions were run once: k = 60 is
-out, because in an earlier trial it let exact codes drop out of the first 6 the
-language model reads; with k = 10 the model counts twice, unless once is better on either collection
-with p < 0.05 (paired randomization test). Once is better on SciFact (0.7590 against 0.7512,
-p = 0.001) and the two do not differ on NFCorpus (p = 0.35).
+questions per collection (not in this repository). Both found a vote better than the model alone, k
+= 10 better than k = 60 at the same weight except for one near-tie, and once already ahead of twice
+at k = 10 on both collections; they disagreed on whether a vote beats hybrid on SciFact. One also
+mixed the model's order with the merged list and tried weight 0.5, which at k = 10 scored slightly
+above weight 1 on SciFact (0.7757 against 0.7728) and slightly below on NFCorpus (0.3458 against
+0.3478) and was not taken further. Then the rule was fixed and all questions were run: k = 60 is
+out, because in an earlier trial it let exact codes drop out of the first 6 the language model
+reads; with k = 10 the model counts twice, unless once is better on either collection with p < 0.05
+(paired randomization test). Once is better on SciFact (0.7590 against 0.7512, p = 0.001) and the
+two do not differ on NFCorpus (p = 0.35).
 
 On the practice questions the chosen order against the others:
 
