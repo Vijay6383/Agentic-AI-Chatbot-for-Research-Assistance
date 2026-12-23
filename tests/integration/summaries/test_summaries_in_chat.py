@@ -27,6 +27,7 @@ from research_assistant.agent.evidence import Selection, make_counter
 from research_assistant.agent.graph import Agent, AgentRequest
 from research_assistant.agent.llm import OLLAMA_ANSWER_TOKENS, OLLAMA_CONTEXT_TOKENS, ScriptedLLM
 from research_assistant.agent.prompts import CITE_AGAIN, HOW_TO_COMPARE, STILL_PROCESSING
+from research_assistant.agent.which_document import Named
 from research_assistant.db.models import Job, Summary, User
 from research_assistant.errors import UserFacingError
 from research_assistant.search.index import ChunkIndex
@@ -393,7 +394,7 @@ def cited_passages(count: int) -> dict[int, Source]:
 def compared(cited: dict[int, Source], found: dict[int, Source]) -> tuple[str, dict[int, Source]]:
     """What the model reads of one summary that cites all of these, and the sources it can cite."""
     text = " ".join(f"Fact [{number}]." for number in cited)
-    summary = waiting.Summarized(waiting.Named(uuid4(), "a.pdf", True), text, cited)
+    summary = waiting.Summarized(Named(uuid4(), "a.pdf", True), text, cited)
     passages = Selection("<found>", found)
     (_, asked), sources = waiting.comparison("Same?", [], [summary], passages, 100_000, "key", len)
     return str(asked.content), sources
@@ -418,7 +419,7 @@ def test_a_comparison_gives_no_number_above_99():
 
 def test_the_list_of_the_numbers_has_its_place_in_the_room():
     """The longest one: with too little room a local model does not see the end of the prompt."""
-    document = waiting.Named(uuid4(), "a.pdf", True)
+    document = Named(uuid4(), "a.pdf", True)
     text = " ".join(f"Fact [{number}]." for number in range(1, 100))
     summary = waiting.Summarized(document, text, cited_passages(99))
     nothing, room = Selection("", {}), 2000

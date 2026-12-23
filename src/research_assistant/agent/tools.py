@@ -21,15 +21,9 @@ from research_assistant.agent.events import Source
 from research_assistant.agent.evidence import Counter, Evidence
 from research_assistant.agent.model_call import BrokenToolCall, Patience, pause
 from research_assistant.agent.prompts import STILL_PROCESSING, Readiness
-from research_assistant.agent.summaries import (
-    choose,
-    comparison,
-    documents_to_choose,
-    room_to_compare,
-    shown_name,
-    wait_for,
-)
+from research_assistant.agent.summaries import comparison, room_to_compare, wait_for
 from research_assistant.agent.web import WebSearch, WebSearchFailed, write_web_query
+from research_assistant.agent.which_document import choose, documents_to_choose, shown_name
 from research_assistant.documents.service import readiness
 from research_assistant.search.service import SearchService
 from research_assistant.summaries.replies import link

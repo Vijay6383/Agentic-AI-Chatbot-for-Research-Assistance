@@ -67,11 +67,7 @@ from research_assistant.agent.prompts import (
     system_prompt,
     without_roles,
 )
-from research_assistant.agent.summaries import (
-    ask_for_sources,
-    documents_to_choose,
-    names_to_tell,
-)
+from research_assistant.agent.summaries import ask_for_sources
 from research_assistant.agent.tools import (
     MAX_QUERY_CHARS,
     MAX_SEARCHES,
@@ -85,6 +81,7 @@ from research_assistant.agent.tools import (
     timed,
 )
 from research_assistant.agent.web import WebSearch
+from research_assistant.agent.which_document import documents_to_choose, names_to_tell
 from research_assistant.agent.whole_document import asks_about_unnamed
 from research_assistant.config import get_settings
 from research_assistant.documents.service import readiness

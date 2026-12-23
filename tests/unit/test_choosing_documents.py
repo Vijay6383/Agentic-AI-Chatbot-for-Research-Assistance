@@ -3,7 +3,7 @@ from uuid import uuid4
 import pytest
 
 from research_assistant.agent.prompts import STILL_PROCESSING, system_prompt
-from research_assistant.agent.summaries import (
+from research_assistant.agent.which_document import (
     TOO_MANY,
     WHICH_ONE,
     Named,
