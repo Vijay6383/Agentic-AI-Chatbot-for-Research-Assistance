@@ -339,14 +339,16 @@ def test_nothing_is_sent_before_the_documents_were_searched(
     assert told.streamed == "" and told.result.label == "general"
 
 
-def test_words_before_a_call_are_not_sent(
+def test_words_of_a_reply_that_asks_for_a_tool_are_not_sent(
     agent: Agent, scripted_llm: ScriptedLLM, add: Callable[..., UUID], alice: UUID
 ):
     add(alice, DROPOUT)
-    again = AIMessage("Let me look again.", tool_calls=search("other").tool_calls)
     scripted_llm.responses[:] = [
-        AIMessage("Let me look.\n```\n", tool_calls=search().tool_calls), again, "It was 0.1 [1].",
-    ]  # fmt: skip
+        AIMessage("Let me look.\n```\n", tool_calls=search().tool_calls),
+        ["Let me look again.", search("other")],
+        [search("more"), "For now it is 0.7 [1]."],  # the call comes first
+        "It was 0.1 [1].",
+    ]
     told = ask(agent, alice)
     assert told.streamed == told.result.text == "It was 0.1 [1]."
 
@@ -375,6 +377,20 @@ def test_a_long_answer_without_a_source_is_sent_after_a_good_search(
     assert told.streamed.strip() == told.result.text == text.strip()
     scripted_llm.responses[:], scripted_llm._position = [search(), text[:250]], 0
     assert ask(agent, alice).streamed == ""
+
+
+def test_after_weak_searches_not_even_a_long_answer_without_a_source_is_sent(
+    agent: Agent,
+    scripted_llm: ScriptedLLM,
+    scorer: Scorer,
+    add: Callable[..., UUID],
+    alice: UUID,
+):
+    add(alice, BIRDS)
+    scorer.default = WEAK
+    scripted_llm.responses[:] = [search(), "In general this is a matter of taste. " * 20]
+    told = ask(agent, alice)
+    assert (told.streamed, told.result.text) == ("", NOT_FOUND)
 
 
 def test_general_question_is_labeled_general(
