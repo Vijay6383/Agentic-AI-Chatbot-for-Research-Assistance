@@ -34,6 +34,7 @@ from research_assistant.agent.llm import (
     OLLAMA_CONTEXT_TOKENS,
     ScriptedLLM,
 )
+from research_assistant.agent.prompts import CITE_AGAIN
 from research_assistant.config import get_settings
 from research_assistant.db.models import (
     Chat,
@@ -449,6 +450,9 @@ def test_a_summary_without_a_source_is_tried_once_more_and_then_saved(
     scripted_llm.responses[:] = ["No number.", "Now with one [1]."]
     work_until_idle(worker)
     assert reload(db, first.id).text == "Now with one [1]."
+    one_try, next_try = scripted_llm.calls  # the second time it hears what was missing
+    assert next_try[:2] == one_try
+    assert [str(message.content) for message in next_try[2:]] == ["No number.", CITE_AGAIN]
     second = service.request(alice, add(alice, Piece("Finches.")))
     scripted_llm.responses[:] = ["Again [9].", "None at all [9].", "Never asked for."]
     scripted_llm._position = 0

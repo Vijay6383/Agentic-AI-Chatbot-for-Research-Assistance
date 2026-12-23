@@ -10,9 +10,16 @@ import secrets
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, replace
+from functools import partial
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessageChunk, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import (
+    AIMessage,
+    AIMessageChunk,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+)
 
 from research_assistant.agent.answer import (
     CUT_OFF_NOTE,
@@ -24,6 +31,7 @@ from research_assistant.agent.citations import MAX_SOURCE_NUMBER, check_citation
 from research_assistant.agent.evidence import Counter, document_place
 from research_assistant.agent.model_call import Patience
 from research_assistant.agent.prompts import (
+    CITE_AGAIN,
     combine_summaries,
     cut_to_tokens,
     source_block,
@@ -122,12 +130,17 @@ class Writer:
     def _write(self, task: str, numbered: dict[int, Passage], *, is_whole: bool) -> Written:
         """The model's text, cleaned, with its source numbers from 1 in the order in which they
         appear. One that cites nothing is asked for once more, and then taken as it is."""
-        messages = [SystemMessage(summarizing_prompt(self._key)), HumanMessage(task)]
+        messages: list[BaseMessage] = [
+            SystemMessage(summarizing_prompt(self._key)),
+            HumanMessage(task),
+        ]
         for _ in range(2):
-            reply = self._patience.ask(lambda: self._read(messages))
+            reply = self._patience.ask(partial(self._read, messages))
             checked = clean(reply.text, set(numbered), set())
             if checked.used or (checked.text and not numbered):
                 break
+            if checked.text:
+                messages = [*messages, AIMessage(checked.text), HumanMessage(CITE_AGAIN)]
         if not checked.text:
             raise UserFacingError(EMPTY_ANSWER_MESSAGE, status=502)
         new = {old: number for number, old in enumerate(checked.used, start=1)}
