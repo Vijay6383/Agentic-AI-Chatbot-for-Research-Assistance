@@ -58,6 +58,9 @@ class Settings(BaseSettings):
     max_file_mb: int = 50
     max_pages: int = 1000
     max_documents: int = 200
+    # The longest document that is summarized as a whole; roughly 100 pages. More would use up most
+    # of what Groq's free plan gives for a day. Fewer than one part (``PART_TOKENS``) make no sense.
+    max_summary_tokens: int = Field(default=60_000, ge=3_000)
     # The lowest score of the reranking model that counts as a find. It drops only the clearest
     # misses: texts about nothing of the kind score -10.9 to -11.3, and the right table for a short
     # question scored -9.9. A higher score proves nothing: passages without the answer scored up

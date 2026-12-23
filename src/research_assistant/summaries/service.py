@@ -45,7 +45,6 @@ from research_assistant.summaries.writer import (
     tokens_for_part,
 )
 
-MAX_SUMMARY_TOKENS = 60_000  # more would use up most of what Groq's free plan gives for a day
 PART_TOKENS = 3000
 TOKENS_FOR_A_PAGE = 400  # of a document that has no pages
 GROQ_TOKENS_FOR_A_MINUTE = 8000  # of the free plan
@@ -155,7 +154,7 @@ class SummaryService:
                 )
             )
             assert tokens is not None
-            if tokens > MAX_SUMMARY_TOKENS:
+            if tokens > self._settings.max_summary_tokens:
                 raise TooLongToSummarize(document.page_count, tokens)
             if summary is None:
                 summary = Summary(document_id=document_id, model=model)

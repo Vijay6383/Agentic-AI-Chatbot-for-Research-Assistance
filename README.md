@@ -76,9 +76,10 @@ Limits of this version:
   comparison of two or three documents is made from their summaries and from passages that fit your
   question; if you close the page, the summaries are kept, but you have to ask for the comparison again.
 - There is one summary for each document and language model. It is saved, so the second time it is there
-  at once, and "in three sentences" gives you the same text. A document can have about 150 pages (60,000
-  tokens); in a longer one, ask about a section. Groq's free plan allows 8,000 tokens a minute, so a
-  summary takes a minute or more for every 20 pages. The screen says about how long it will take.
+  at once, and "in three sentences" gives you the same text. A document can have 60,000 tokens,
+  which are roughly 100 pages of a paper; in a longer one, ask about a section, or set
+  `MAX_SUMMARY_TOKENS` higher in `.env`. Groq's free plan allows 8,000 tokens a minute, so a 15-page
+  paper takes 2 to 3 minutes. The screen says about how long it will take.
 - A local model sometimes takes a request for a summary for an ordinary question and answers from
   passages. "Summarize" with the name of the file is the surest way to ask.
 - The first answer from a local model can take over a minute to begin, because the model has to be

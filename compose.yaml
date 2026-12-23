@@ -24,6 +24,7 @@ x-api: &api
     LLM_PROVIDER: ${LLM_PROVIDER:-auto}
     GROQ_API_KEY: ${GROQ_API_KEY:-}
     OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:8b}
+    MAX_SUMMARY_TOKENS: ${MAX_SUMMARY_TOKENS:-}
     # An Ollama on this computer. With --profile local-llm, set DOCKER_OLLAMA_URL=http://ollama:11434
     OLLAMA_BASE_URL: ${DOCKER_OLLAMA_URL:-http://host.docker.internal:11434}
 

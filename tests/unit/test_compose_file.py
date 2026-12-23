@@ -138,6 +138,7 @@ def test_app_env_and_the_model_can_be_set_from_the_shell_and_default_to_the_norm
     env = environment(services["api"])
     assert env["APP_ENV"] == "${APP_ENV:-local}"
     assert env["LLM_PROVIDER"] == "${LLM_PROVIDER:-auto}"
+    assert env["MAX_SUMMARY_TOKENS"] == "${MAX_SUMMARY_TOKENS:-}"  # empty: the default of the app
     assert env["HF_HUB_OFFLINE"] == "1"
 
 

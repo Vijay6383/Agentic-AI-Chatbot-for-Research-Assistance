@@ -586,10 +586,10 @@ def test_only_a_ready_document_of_this_person_is_summarized(
 
 
 @pytest.mark.parametrize(
-    ("pages", "tokens", "length"), [(212, 60_001, "212 pages"), (None, 80_000, "about 200 pages")]
+    ("pages", "tokens", "length"), [(212, 90_001, "212 pages"), (None, 96_000, "about 240 pages")]
 )
 def test_a_document_over_the_limit_is_refused(
-    service: SummaryService,
+    index: ChunkIndex,
     db: Session,
     add: Callable[..., UUID],
     alice: UUID,
@@ -597,6 +597,8 @@ def test_a_document_over_the_limit_is_refused(
     tokens: int,
     length: str,
 ):
+    settings = get_settings().model_copy(update={"max_summary_tokens": 90_000})
+    service = SummaryService(index, settings)
     document = add(alice, Piece("Sparrows."), pages=pages, tokens=tokens)
     with pytest.raises(UserFacingError) as refused:
         service.request(alice, document)
@@ -604,7 +606,7 @@ def test_a_document_over_the_limit_is_refused(
         f"This document is too long to summarize in one go ({length}). Ask about a section instead."
     )
     assert db.scalars(select(Job)).all() == []
-    assert service.request(alice, add(alice, Piece("Finches."), tokens=60_000)).status == "queued"
+    assert service.request(alice, add(alice, Piece("Finches."), tokens=90_000)).status == "queued"
 
 
 def test_two_who_ask_at_once_get_one_summary(
