@@ -91,6 +91,22 @@ def test_every_kind_of_error_has_the_same_shape(client: TestClient, client_witho
     assert "question" in only_message(responses["no question"])  # names the field in plain words
 
 
+@pytest.mark.parametrize("body", [b'{"question": "Why?"', b"Why?", b'{"question": "\xff"}'])
+def test_a_body_that_is_not_json_is_explained_in_plain_words(client: TestClient, body: bytes):
+    address = f"/chats/{client.post('/chats').json()['id']}/messages"
+    response = client.post(address, content=body, headers={"Content-Type": "application/json"})
+    assert response.status_code in (400, 422)
+    assert only_message(response) == (
+        "The request could not be read: its body is not valid JSON. Correct it and send it again."
+    )
+
+
+def test_a_wrong_method_is_answered_with_the_ones_there_are(client: TestClient):
+    response = client.put(f"/documents/{uuid4()}/retry")
+    assert response.status_code == 405 and only_message(response) == "Method Not Allowed."
+    assert response.headers["Allow"] == "POST"
+
+
 def test_an_unexpected_error_shows_one_generic_sentence_and_logs_the_rest(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):

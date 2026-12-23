@@ -2,7 +2,7 @@
 
 import http
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 
 import uvicorn
@@ -23,6 +23,7 @@ from research_assistant.api.deps import (
     get_reranker,
     provide,
 )
+from research_assistant.api.errors import plain_error
 from research_assistant.api.routes import auth, chats, documents, health, search
 from research_assistant.api.schemas import ErrorOut
 from research_assistant.auth.passwords import dummy_hash
@@ -74,11 +75,40 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     yield
 
 
-_QDRANT_DOWN = "The search index (Qdrant) is not reachable. Start it and try again."
+NOT_JSON = (
+    "The request could not be read: its body is not valid JSON. Correct it and send it again."
+)
 
 
-def _error(message: str, status: int, headers: dict[str, str] | None = None) -> JSONResponse:
+def _error(message: str, status: int, headers: Mapping[str, str] | None = None) -> JSONResponse:
     return JSONResponse(ErrorOut(message=message).model_dump(), status, headers)
+
+
+async def _failed(_: Request, error: Exception) -> JSONResponse:
+    plain = plain_error(error)
+    headers = dict(plain.headers or {})
+    if plain.retry_after is not None:
+        headers["Retry-After"] = str(plain.retry_after)
+    return _error(plain.message, plain.status, headers)
+
+
+async def _invalid_request(_: Request, error: Exception) -> JSONResponse:
+    assert isinstance(error, RequestValidationError)
+    if any(item["type"] == "json_invalid" for item in error.errors()):
+        return _error(NOT_JSON, 422)
+    problems = [
+        f"{'.'.join(str(part) for part in item['loc'][1:]) or item['loc'][0]}: {item['msg']}"
+        for item in error.errors()
+    ]
+    return _error("The request is not valid. " + "; ".join(problems) + ".", 422)
+
+
+async def _http_error(_: Request, error: Exception) -> JSONResponse:
+    assert isinstance(error, StarletteHTTPException)
+    if error.status_code == 400:  # FastAPI's only one: a body that is not even text
+        return _error(NOT_JSON, 400)
+    message = http.HTTPStatus(error.status_code).phrase + "."
+    return _error(message, error.status_code, error.headers)  # a 405 names what is allowed
 
 
 def create_app() -> FastAPI:
@@ -90,59 +120,19 @@ def create_app() -> FastAPI:
     app = FastAPI(title="Research Assistant", lifespan=_lifespan)
     app.state.database = DatabaseSetup()
 
-    @app.exception_handler(UserFacingError)
-    async def user_facing(_: Request, error: UserFacingError) -> JSONResponse:
-        headers = dict(error.headers or {})
-        if error.retry_after is not None:
-            headers["Retry-After"] = str(error.retry_after)
-        return _error(error.message, error.status, headers or None)
-
-    @app.exception_handler(RequestValidationError)
-    async def invalid_request(_: Request, error: RequestValidationError) -> JSONResponse:
-        problems = [
-            f"{'.'.join(str(part) for part in item['loc'][1:]) or item['loc'][0]}: {item['msg']}"
-            for item in error.errors()
-        ]
-        return _error("The request is not valid. " + "; ".join(problems) + ".", 422)
-
-    @app.exception_handler(StarletteHTTPException)
-    async def http_error(_: Request, error: StarletteHTTPException) -> JSONResponse:
-        return _error(http.HTTPStatus(error.status_code).phrase + ".", error.status_code)
-
-    @app.exception_handler(ResponseHandlingException)
-    async def qdrant_down(_: Request, error: ResponseHandlingException) -> JSONResponse:
-        logger.error("Qdrant did not answer", exc_info=error)
-        return _error(_QDRANT_DOWN, 503)
-
-    @app.exception_handler(UnexpectedResponse)
-    async def qdrant_unexpected(_: Request, error: UnexpectedResponse) -> JSONResponse:
-        """Qdrant answered, but not as it should (it is not ready, say): the same answer as for
-        the requests that waited for the attempt that failed this way."""
-        logger.error("Qdrant did not answer", exc_info=error)  # the error that was raised
-        return _error(_QDRANT_DOWN, 503)
-
-    @app.exception_handler(OperationalError)
-    async def database_down(_: Request, error: OperationalError) -> JSONResponse:
-        logger.error("The database did not answer", exc_info=error)
-        return _error("The database is not reachable. Start Postgres and try again.", 503)
-
-    @app.exception_handler(Exception)
-    async def unexpected(_: Request, error: Exception) -> JSONResponse:
-        logger.error("Unexpected error", exc_info=error)
-        return _error("Something went wrong on our side. Try again in a moment.", 500)
-
-    @app.exception_handler(AttemptFailed)
-    async def attempt_failed(request: Request, error: AttemptFailed) -> JSONResponse:
-        """This request waited for an attempt (to set the index up, say), and it failed."""
-        if isinstance(error.cause, UserFacingError):
-            return await user_facing(request, error.cause)
-        if isinstance(error.cause, ResponseHandlingException):
-            return await qdrant_down(request, error.cause)
-        if isinstance(error.cause, UnexpectedResponse):
-            return await qdrant_unexpected(request, error.cause)
-        return await unexpected(
-            request, error.cause if isinstance(error.cause, Exception) else error
-        )
+    app.add_exception_handler(RequestValidationError, _invalid_request)
+    app.add_exception_handler(StarletteHTTPException, _http_error)
+    # The last one alone would do, but Starlette raises an error again after the handler of
+    # ``Exception`` has answered it, and these are expected.
+    for kind in (
+        UserFacingError,
+        AttemptFailed,
+        ResponseHandlingException,
+        UnexpectedResponse,
+        OperationalError,
+        Exception,
+    ):
+        app.add_exception_handler(kind, _failed)
 
     needs_database = [Depends(database_ready)]
     app.include_router(auth.router, dependencies=needs_database)
