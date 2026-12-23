@@ -81,7 +81,12 @@ from research_assistant.agent.tools import (
     timed,
 )
 from research_assistant.agent.web import WebSearch
-from research_assistant.agent.which_document import documents_to_choose, names_to_tell
+from research_assistant.agent.which_document import (
+    documents_to_choose,
+    meant_by,
+    names_to_tell,
+    which_one,
+)
 from research_assistant.agent.whole_document import asks_about_unnamed
 from research_assistant.config import get_settings
 from research_assistant.documents.service import readiness
@@ -211,6 +216,8 @@ def _decide(state: State, runtime: Runtime[Turn]) -> dict[str, Any]:
     unnamed = _summary_of_unnamed(state, turn)
     if unnamed and not _may_know_which_one(state, turn):
         return {"wanted": [unnamed]}
+    if not unnamed and (answered := _answer_to_which_one(state, turn)):
+        return answered
     messages, sources = state["prompt"] or _prompt(state, turn, tools)
     try:
         with timed(turn.timings, "model"):
@@ -256,6 +263,22 @@ def _summary_of_unnamed(state: State, turn: Turn) -> WantedCall | None:
     if not asks_about_unnamed(turn.request.question, is_first=not turn.request.history):
         return None
     return WantedCall("summarize_documents", {"names": []})
+
+
+def _answer_to_which_one(state: State, turn: Turn) -> dict[str, Any] | None:
+    """What to do when the person was asked which document they mean, and says it: go on as if the
+    name had been in their request. When it fits several of them, or one that has gone since, they
+    are asked again."""
+    said = [message.text for message in turn.request.history if isinstance(message, AIMessage)]
+    if state["steps"] or not said:
+        return None
+    choices = state["choices"]
+    meant = meant_by(turn.request.question, said[-1], choices) if choices else None
+    if meant is None:
+        return None
+    if len(meant) == 1:
+        return {"wanted": [WantedCall("summarize_documents", {"names": [meant[0].filename]})]}
+    return {"fixed": Answer(which_one(meant or choices), "not_found", [])}
 
 
 def _may_know_which_one(state: State, turn: Turn) -> bool:

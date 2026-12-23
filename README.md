@@ -76,7 +76,8 @@ Limits of this version:
   comparison of two or three documents is made from their summaries and from passages that fit your
   question; if you close the page, the summaries are kept, but you have to ask for the comparison again.
 - "What is this document about?" is enough with one document, or with one ticked. With several, the
-  program asks which one you mean.
+  program asks which one you mean and lists them, also those that are still being processed. Answer
+  with the name, a part of it, or its place in the list ("the second one").
 - There is one summary for each document and language model. It is saved, so the second time it is there
   at once, and "in three sentences" gives you the same text. A document can have 60,000 tokens,
   which are roughly 100 pages of a paper; in a longer one, ask about a section, or set

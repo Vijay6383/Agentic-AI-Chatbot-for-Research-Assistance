@@ -13,7 +13,8 @@ import unicodedata
 LONGEST = 200  # characters; such a request is short
 
 _POLITE = r"(?:hi|hello|hey|there|ok|okay|please|kindly|(?:can|could|would|will) you)"
-_KIND = "document|doc|file|text|paper|pdf|report|article"
+KINDS = ("document", "doc", "file", "text", "paper", "pdf", "report", "article")
+_KIND = "|".join(KINDS)
 _DOCUMENT = (
     r"(?:this|that|the|my|our) "
     r"(?:(?:whole|entire|full|uploaded|attached|research|pdf|word|text) ){0,2}"

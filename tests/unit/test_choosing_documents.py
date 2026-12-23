@@ -6,6 +6,7 @@ from research_assistant.agent.prompts import STILL_PROCESSING, system_prompt
 from research_assistant.agent.which_document import (
     TOO_MANY,
     WHICH_ONE,
+    WHICH_ONES,
     Named,
     choose,
     names_to_tell,
@@ -63,6 +64,8 @@ def test_the_very_name_wins_over_names_that_contain_it():
         ),  # as a Mac writes it: the accent is a letter of its own
         ("Re\u0301sume\u0301.pdf", "Résumé.pdf"),
         ("paper - final", "paper – final.pdf"),  # nobody types the long dash
+        ("library handbook", "library-handbook_2024.pdf"),
+        ("Bridge report (final)", "bridge_report-final.pdf"),
     ],
 )
 def test_letters_of_every_kind_are_recognized(said: str, filename: str):
@@ -100,7 +103,7 @@ def test_a_name_that_fits_nothing_means_the_only_document():
     for names in (["thesis"], [], ["", " "]):
         assert choose(documents, names) == [only]
     # Of two that are named one is not there, so a comparison is not what the person wants.
-    assert choose(documents, ["handbook", "thesis"]) == f"{WHICH_ONE}\n\n- `Handbook.md`"
+    assert choose(documents, ["handbook", "thesis"]) == f"{WHICH_ONES}\n\n- `Handbook.md`"
 
 
 def test_at_most_ten_names_are_listed():

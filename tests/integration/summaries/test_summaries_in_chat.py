@@ -17,6 +17,7 @@ from summary_support import Piece, ask, prompt, says, summarize_call
 from research_assistant.agent import summaries as waiting
 from research_assistant.agent.answer import clean
 from research_assistant.agent.events import (
+    AgentResult,
     ProgressEvent,
     ResultEvent,
     Source,
@@ -28,7 +29,7 @@ from research_assistant.agent.graph import Agent, AgentRequest
 from research_assistant.agent.llm import OLLAMA_ANSWER_TOKENS, OLLAMA_CONTEXT_TOKENS, ScriptedLLM
 from research_assistant.agent.prompts import CITE_AGAIN, HOW_TO_COMPARE, STILL_PROCESSING
 from research_assistant.agent.which_document import Named
-from research_assistant.db.models import Job, Summary, User
+from research_assistant.db.models import Document, Job, Summary, User
 from research_assistant.errors import UserFacingError
 from research_assistant.search.index import ChunkIndex
 from research_assistant.search.service import SearchHit
@@ -151,6 +152,120 @@ def test_a_document_that_failed_can_not_be_meant(
     add(alice, filename="broken.pdf", status="failed")
     says(scripted_llm, "Sparrows [1].")
     assert ask(agent, alice, UNNAMED[0])[0].text == "Sparrows [1]."
+
+
+def chat(*texts: str) -> list[HumanMessage | AIMessage]:
+    """What was said so far, in turns, beginning with the person."""
+    return [AIMessage(t) if n % 2 else HumanMessage(t) for n, t in enumerate(texts)]
+
+
+@pytest.fixture
+def three(add: Callable[..., UUID], alice: UUID) -> dict[str, UUID]:
+    names = ("birds 2021.pdf", "birds 2022.pdf", "handbook.md")
+    return {name: add(alice, Piece(f"In {name}."), filename=name) for name in names}
+
+
+def summarized(result: AgentResult) -> UUID:
+    """The document that this is the summary of."""
+    [source] = result.sources
+    assert source.hit is not None
+    return source.hit.document_id
+
+
+@pytest.mark.parametrize(
+    ("answer", "meant"), [("the handbook", "handbook.md"), ("the second one", "birds 2022.pdf")]
+)
+def test_the_person_can_say_which_document_they_mean(
+    agent: Agent,
+    working: None,
+    scripted_llm: ScriptedLLM,
+    alice: UUID,
+    three: dict[str, UUID],
+    answer: str,
+    meant: str,
+):
+    question = UNNAMED[0]
+    asked = ask(agent, alice, question)[0].text
+    says(scripted_llm, "The summary [1].")
+    result, events = ask(agent, alice, answer, history=chat(question, asked))
+    assert result.text == "The summary [1]." and summarized(result) == three[meant]
+    assert len(scripted_llm.calls) == 1  # by the worker
+    assert events[0] == ToolEvent("summarize_documents", "started")
+    # It broke off, and they say it once more: that is still the last answer.
+    history = [*chat(question, asked), HumanMessage(answer)]
+    assert summarized(ask(agent, alice, answer, history=history)[0]) == three[meant]
+
+
+def test_an_answer_that_fits_two_is_asked_about_again(
+    agent: Agent, working: None, scripted_llm: ScriptedLLM, alice: UUID, three: dict[str, UUID]
+):
+    """The model wanted the summary here, and the program had to ask back."""
+    question = "Summarize my text about animals"
+    says(scripted_llm, summarize_call("animals"), "The summary [1].")
+    asked = ask(agent, alice, question)[0].text
+    again = ask(agent, alice, "birds", history=chat(question, asked))[0]
+    assert again.text == "Which document do you mean?\n\n- `birds 2022.pdf`\n- `birds 2021.pdf`"
+    assert again.label == "not_found" and len(scripted_llm.calls) == 1
+    history = chat(question, asked, "birds", again.text)
+    result, _ = ask(agent, alice, "the last one", history=history)
+    assert summarized(result) == three["birds 2021.pdf"]
+
+
+@pytest.mark.parametrize("answer", ["never mind", "When does the library open?", "all of them"])
+def test_what_is_no_answer_goes_to_the_model(
+    agent: Agent, scripted_llm: ScriptedLLM, alice: UUID, three: dict[str, UUID], answer: str
+):
+    asked = ask(agent, alice, UNNAMED[0])[0].text
+    says(scripted_llm, "As you like.")
+    result, _ = ask(agent, alice, answer, history=chat(UNNAMED[0], asked))
+    assert result.text == "As you like."
+    assert scripted_llm.offered == [["search_documents", "summarize_documents"]]
+
+
+def test_the_answer_after_a_comparison_that_was_not_clear_is_for_the_model(
+    agent: Agent, scripted_llm: ScriptedLLM, alice: UUID, three: dict[str, UUID]
+):
+    """One document is not what the person wants there."""
+    question = "Compare the birds with the handbook."
+    says(scripted_llm, summarize_call("birds", "handbook"), "As you like.")
+    asked = ask(agent, alice, question)[0].text
+    assert asked == "Which documents do you mean?\n\n- `birds 2022.pdf`\n- `birds 2021.pdf`"
+    result, _ = ask(agent, alice, "2021", history=chat(question, asked))
+    assert result.text == "As you like."
+
+
+def test_the_list_may_be_an_old_one(
+    agent: Agent,
+    working: None,
+    scripted_llm: ScriptedLLM,
+    add: Callable[..., UUID],
+    alice: UUID,
+    db: Session,
+    three: dict[str, UUID],
+):
+    asked = ask(agent, alice, UNNAMED[0])[0].text
+    history = chat(UNNAMED[0], asked)
+    add(alice, filename="new.pdf", status="processing")
+    db.execute(
+        update(Document).where(Document.id == three["birds 2022.pdf"]).values(status="deleting")
+    )
+    db.commit()
+    says(scripted_llm, "The summary [1].")
+    # The third of that list is not the third any more.
+    last, _ = ask(agent, alice, "3", history=history)
+    assert summarized(last) == three["birds 2021.pdf"]
+    # The second one is not there any more.
+    gone, _ = ask(agent, alice, "the second one", history=history)
+    assert gone.text == (
+        "Which document do you mean?\n\n- `new.pdf` (still being processed)\n- `handbook.md`\n"
+        "- `birds 2021.pdf`"
+    )
+    waiting_for, _ = ask(agent, alice, "the first one", history=chat(UNNAMED[0], gone.text))
+    assert waiting_for.text == STILL_PROCESSING
+    db.execute(update(Document).values(status="deleting"))
+    db.commit()
+    says(scripted_llm, "There is no document.")
+    assert ask(agent, alice, "the handbook", history=history)[0].text == "There is no document."
 
 
 @pytest.mark.parametrize("question", ["Summarize the article.", "What is my article about?"])
