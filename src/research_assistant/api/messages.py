@@ -7,6 +7,7 @@ beside their own answers, and a chat that is opened meanwhile shows that one is 
 
 from base64 import b64encode
 from collections import defaultdict
+from collections.abc import Container
 from dataclasses import asdict
 from uuid import UUID
 
@@ -97,19 +98,22 @@ def _message_out(message: Message, citations: list[Citation], images: list[bytes
 # ---- saving --------------------------------------------------------------------------------------
 
 
-def save_question(session: Session, chat: Chat, question: str) -> UUID:
-    """Save the question and the reply that is still to come. Returns the reply's ID. The caller
-    has locked the chat."""
+def save_question(session: Session, chat: Chat, question: str, reply_id: UUID) -> None:
+    """Save the question and the reply that is still to come. The caller has locked the chat."""
     if chat.title == DEFAULT_TITLE:
         chat.title = chat_title(question)
     session.add(Message(chat_id=chat.id, role=MessageRole.USER, content=question))
     session.flush()  # the question gets the earlier time stamp
-    reply = Message(
-        chat_id=chat.id, role=MessageRole.ASSISTANT, content="", status=MessageStatus.PENDING
+    session.add(
+        Message(
+            id=reply_id,
+            chat_id=chat.id,
+            role=MessageRole.ASSISTANT,
+            content="",
+            status=MessageStatus.PENDING,
+        )
     )
-    session.add(reply)
     session.flush()
-    return reply.id
 
 
 def chat_title(question: str) -> str:
@@ -161,17 +165,39 @@ def _lock_reply(session: Session, reply_id: UUID) -> Message:
     return reply
 
 
+# The replies that the API has to end. Those of a summary belong to the worker.
+_UNFINISHED = (Message.status == MessageStatus.PENDING, Message.summary_id.is_(None))
+
+
 def interrupt_unfinished() -> None:
-    """End the replies that an earlier process of the API has left unfinished. Those of a summary
-    belong to the worker. This runs before the first question of this process, and relies on being
-    the only one: a second API on the same database would interrupt the answers of the first. One
-    API process is what this project runs."""
+    """End the replies that an earlier process of the API has left unfinished. This runs before
+    the first question of this process, and relies on being the only one, as ``end_abandoned``
+    does: a second API on the same database would interrupt the answers of the first. One API
+    process is what this project runs."""
     with session_scope() as session:
         session.execute(
-            update(Message)
-            .where(Message.status == MessageStatus.PENDING, Message.summary_id.is_(None))
-            .values(status=MessageStatus.INTERRUPTED)
+            update(Message).where(*_UNFINISHED).values(status=MessageStatus.INTERRUPTED)
         )
+
+
+def end_abandoned(session: Session, chat_id: UUID, worked_on: Container[UUID]) -> None:
+    """End the replies of this chat that nobody works on any more: the database was away for so
+    long that their end could not be saved. Nothing is written when there are none.
+
+    A reply is in ``worked_on`` before it can be found here, and until its end is saved. So each
+    is looked up after it was found, never before."""
+    found = session.scalars(select(Message.id).where(Message.chat_id == chat_id, *_UNFINISHED))
+    abandoned = [reply_id for reply_id in found.all() if reply_id not in worked_on]
+    if not abandoned:
+        return
+    # The chat is locked before its messages, in the order in which it is deleted.
+    session.execute(select(Chat.id).where(Chat.id == chat_id).with_for_update(key_share=True))
+    session.execute(
+        update(Message)
+        # Once more: its end may have been saved after it was found.
+        .where(Message.id.in_(abandoned), *_UNFINISHED)
+        .values(status=MessageStatus.INTERRUPTED)
+    )
 
 
 def _citation(message_id: UUID, source: Source, alive: set[UUID]) -> Citation:

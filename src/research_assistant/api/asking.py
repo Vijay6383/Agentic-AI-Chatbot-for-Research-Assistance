@@ -13,12 +13,11 @@ import json
 import logging
 import threading
 import time
-from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from dataclasses import asdict
 from functools import partial
 from typing import Annotated, Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import Depends, Request
 from fastapi.responses import StreamingResponse
@@ -72,30 +71,38 @@ _NAMES = {
 
 
 class Places:
-    """Whose questions are being worked on in this process."""
+    """The replies that this process works on: there are only so many places. ``reply_id in
+    places`` says whether anybody will still end this reply (``messages.end_abandoned``)."""
 
     def __init__(self) -> None:
         self._guard = threading.Lock()
-        self._taken: Counter[UUID] = Counter()  # by user
+        self._taken: dict[UUID, UUID] = {}  # the ID of the reply -> the user who has asked
 
     @property
     def taken(self) -> int:
         with self._guard:
-            return self._taken.total()
+            return len(self._taken)
 
-    def take(self, user_id: UUID) -> None:
-        """Take a place, or raise a 429. Whoever takes one gives it back."""
+    def __contains__(self, reply_id: object) -> bool:
         with self._guard:
-            if self._taken[user_id] >= MAX_FOR_ONE_PERSON:
+            return reply_id in self._taken
+
+    def take(self, user_id: UUID) -> UUID:
+        """Take a place, or raise a 429. Returns the ID that the reply will have: so it is known
+        here before anybody can see it. Whoever takes a place gives it back, once the end of the
+        reply is saved or given up."""
+        with self._guard:
+            if list(self._taken.values()).count(user_id) >= MAX_FOR_ONE_PERSON:
                 raise _too_many(TOO_MANY_OF_YOURS)
-            if self._taken.total() >= MAX_AT_ONCE:
+            if len(self._taken) >= MAX_AT_ONCE:
                 raise _too_many(TOO_MANY)
-            self._taken[user_id] += 1
+            reply_id = uuid4()
+            self._taken[reply_id] = user_id
+            return reply_id
 
-    def give_back(self, user_id: UUID) -> None:
+    def give_back(self, reply_id: UUID) -> None:
         with self._guard:
-            self._taken[user_id] -= 1
-            self._taken += Counter()  # forgets those with none
+            del self._taken[reply_id]
 
 
 def _too_many(message: str) -> UserFacingError:
@@ -208,8 +215,8 @@ class Answering:
 
 
 def _save[T](save: Callable[[], T]) -> T:
-    """Do ``save``, and do it again for a few seconds while the database is away. Nobody else
-    ends this reply: it would say that it is being answered until the API starts again."""
+    """Do ``save``, and do it again for a few seconds while the database is away. After that the
+    answer is lost, and ``messages.end_abandoned`` ends the reply."""
     for pause in SAVE_AGAIN_AFTER:
         try:
             return save()

@@ -75,9 +75,10 @@ def list_chats(user: CurrentUser) -> list[ChatInfoOut]:
 
 
 @router.get("/{chat_id}", response_model=ChatOut)
-def get_chat(chat_id: UUID, user: CurrentUser) -> ChatOut:
+def get_chat(chat_id: UUID, user: CurrentUser, places: PlacesDep) -> ChatOut:
     with session_scope() as session:
         chat = _owned_chat(session, user, chat_id)
+        messages.end_abandoned(session, chat_id, places)
         return _chat_out(chat, messages.messages_of(session, chat.id))
 
 
@@ -113,17 +114,18 @@ def ask(
     What is wrong with the question itself is an ordinary error, and nothing is saved.
     """
     documents.check_owned(user.id, body.document_ids or [])
-    places.take(user.id)
+    reply_id = places.take(user.id)
     try:
         with session_scope() as session:
             chat = _owned_chat(session, user, chat_id, lock=True)
+            messages.end_abandoned(session, chat_id, places)
             earlier = messages.history(session, chat_id)
             web_enabled = chat.web_enabled
-            reply_id = messages.save_question(session, chat, body.question)
+            messages.save_question(session, chat, body.question, reply_id)
         request = AgentRequest(user.id, body.question, earlier, body.document_ids, web_enabled)
-        answering = Answering(agent, request, reply_id, loop, partial(places.give_back, user.id))
+        answering = Answering(agent, request, reply_id, loop, partial(places.give_back, reply_id))
     except BaseException:
-        places.give_back(user.id)
+        places.give_back(reply_id)
         raise
     answering.start()  # from here on the place is given back there
     return EventStream(answering)

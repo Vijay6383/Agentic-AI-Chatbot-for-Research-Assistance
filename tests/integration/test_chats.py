@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from types import SimpleNamespace
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -28,7 +28,7 @@ from service_support import (
     wait_until,
     waiting_for_a_lock,
 )
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, event, func, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.selectable import ForUpdateArg
@@ -185,6 +185,13 @@ def test_nobody_waits_for_the_lock_of_a_chat_that_is_not_theirs(
 def saved(client: TestClient, chat_id: str) -> list[tuple[str, str, str]]:
     messages = client.get(f"/chats/{chat_id}").json()["messages"]
     return [(m["role"], m["status"], m["text"]) for m in messages]
+
+
+def in_database(db: Session) -> list[str]:
+    """How all messages stand, oldest first. Unlike ``saved``, this only looks: the API ends
+    what nobody works on when it reads a chat."""
+    db.rollback()  # see what others have committed
+    return list(db.scalars(select(Message.status).order_by(Message.created_at, Message.id)))
 
 
 def places(client: TestClient) -> Places:
@@ -362,7 +369,8 @@ def test_a_question_waits_until_the_one_before_it_in_the_chat_is_saved(
     chat = new_chat(client, title="Birds")  # so that no question gives it its title
     with Session(get_engine()) as other:  # in the middle of saving another question
         locked = other.get_one(Chat, UUID(chat), with_for_update=ForUpdateArg(key_share=True))
-        reply_id = messages.save_question(other, locked, "First?")
+        reply_id = uuid4()
+        messages.save_question(other, locked, "First?", reply_id)
         second = in_thread.submit(stream, client, chat, "Second?")
         wait_until(waiting_for_a_lock, "the second question waiting")
         assert saved(client, chat) == []  # who only reads the chat does not wait
@@ -400,6 +408,10 @@ def test_an_error_says_when_to_try_again(client: TestClient, monkeypatch: pytest
     monkeypatch.setattr(Agent, "run", run)
     expected = [("error", {"message": "Try again in 90 seconds.", "retry_after": 90})]
     assert stream(client, new_chat(client)) == expected
+
+
+def raise_it(error: Exception) -> Any:
+    raise error
 
 
 def refused(sqlstate: str | None = None) -> OperationalError:
@@ -482,7 +494,7 @@ def test_a_failure_in_a_deleted_chat_says_that_it_was_deleted(
 def test_a_database_that_comes_back_soon_costs_no_answer(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ):
-    """Otherwise the reply would say that it is being answered until the API starts again."""
+    """Otherwise the answer would be lost, although it is ready."""
     monkeypatch.setattr(asking, "SAVE_AGAIN_AFTER", (0.0, 0.0))
     real, failures = messages.save_answer, [refused(), refused("57P01")]
 
@@ -573,9 +585,8 @@ def test_replies_of_an_earlier_process_are_interrupted_at_the_start_but_not_thos
         )  # fmt: skip
         db.flush()
     db.commit()
-    assert [status for _, status, _ in saved(client, chat)] == ["pending", "pending"]
     with TestClient(make_app(None)):  # the API starts again
-        assert [status for _, status, _ in saved(client, chat)] == ["interrupted", "pending"]
+        assert in_database(db) == ["interrupted", "pending"]
 
 
 def test_the_worker_does_not_touch_the_replies_when_it_sets_up_the_database(
@@ -585,7 +596,138 @@ def test_the_worker_does_not_touch_the_replies_when_it_sets_up_the_database(
     db.add(Message(chat_id=UUID(chat), role="assistant", content="", status="pending"))
     db.commit()
     DatabaseSetup().ensure()  # as ``jobs/worker.py`` does
+    assert in_database(db) == ["pending"]
+
+
+@pytest.mark.parametrize("then", ["the chat is read", "a question is asked"])
+def test_a_reply_whose_end_could_not_be_saved_is_interrupted_when_its_chat_is_used(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch, then: str
+):
+    monkeypatch.setattr(asking, "SAVE_AGAIN_AFTER", (0.0,))
+    chat, other = new_chat(client), new_chat(client)
+    with monkeypatch.context() as away:
+        for name in ("save_answer", "save_ending"):
+            away.setattr(messages, name, lambda *_: raise_it(refused()))
+        assert stream(client, chat)[-1][0] == "error"
+    assert in_database(db) == ["done", "pending"]
+    saved(client, other)
+    stream(client, other)  # another chat: that would mean a search through all messages
+    assert in_database(db)[:2] == ["done", "pending"]
+    if then == "the chat is read":
+        assert saved(client, chat)[1] == ("assistant", "interrupted", "")
+    else:
+        assert stream(client, chat)[-1][0] == "result"
+    assert in_database(db)[:2] == ["done", "interrupted"]
+
+
+def test_a_reply_that_is_worked_on_stays_pending_from_the_moment_it_can_be_seen(
+    client: TestClient, scripted_llm: ScriptedLLM, db: Session, in_thread: ThreadPoolExecutor
+):
+    chat, held = new_chat(client), Held("One ", "two.")
+    scripted_llm.responses[:] = [held, "Another."]
+    pending = [("user", "done", "What is dropout?"), ("assistant", "pending", "")]
+    seen: list[Any] = []
+    looking = threading.Lock()  # the reading ends with a commit too
+
+    def look(session: Session) -> None:
+        if not seen and looking.acquire(blocking=False):
+            seen.extend(in_thread.submit(saved, client, chat).result(20))
+            looking.release()
+
+    try:
+        event.listen(Session, "after_commit", look)  # the earliest moment for anybody else
+        try:
+            answer = in_thread.submit(stream, client, chat, "What is dropout?")
+            assert held.begun.wait(20)
+        finally:
+            event.remove(Session, "after_commit", look)
+        assert seen == pending
+        assert saved(client, chat) == pending
+        stream(client, chat, "And now?")  # saves a question in the same chat
+        assert saved(client, chat)[:2] == pending
+    finally:
+        held.go_on.set()
+    assert answer.result(20)[-1][0] == "result"
+    assert [status for _, status, _ in saved(client, chat)] == ["done"] * 4
+
+
+def left_behind(chat: str) -> None:
+    """A pending reply that nobody works on."""
+    with Session(get_engine()) as session:
+        session.add(Message(chat_id=UUID(chat), role="assistant", content="", status="pending"))
+        session.commit()
+
+
+def test_an_end_that_is_saved_in_this_very_moment_is_kept(client: TestClient):
+    chat = new_chat(client)
+    left_behind(chat)
+
+    class Ending:
+        def __contains__(self, reply_id: Any) -> bool:
+            messages.save_ending(reply_id, MessageStatus.FAILED, "Why.")
+            return False  # and nobody works on it any more
+
+    with Session(get_engine()) as session:
+        messages.end_abandoned(session, UUID(chat), Ending())
+        session.commit()
+    assert saved(client, chat) == [("assistant", "failed", "Why.")]
+
+
+def test_a_reply_is_ended_in_the_order_in_which_a_chat_is_deleted(
+    client: TestClient, in_thread: ThreadPoolExecutor
+):
+    """The chat first, then its messages: otherwise each could wait for the other for ever."""
+    chat = new_chat(client)
+    left_behind(chat)
+    with Session(get_engine()) as other:
+        other.get_one(Chat, UUID(chat), with_for_update=True)
+        reading = in_thread.submit(saved, client, chat)
+        wait_until(waiting_for_a_lock, "the reading waiting for the chat")
+        other.scalars(select(Message).with_for_update(nowait=True)).all()  # they are free
+        other.commit()
+    assert reading.result(20) == [("assistant", "interrupted", "")]
+
+
+def test_the_replies_of_the_worker_are_left_alone(
+    client: TestClient, db: Session, two_page_pdf_bytes: bytes
+):
+    document = upload(client, "paper.pdf", two_page_pdf_bytes)
+    chat, summary = new_chat(client), Summary(document_id=UUID(document["id"]), model="m")
+    db.add(summary)
+    db.flush()
+    db.add(
+        Message(
+            chat_id=UUID(chat), role="assistant", content="", status="pending",
+            summary_id=summary.id,
+        )
+    )  # fmt: skip
+    db.commit()
     assert saved(client, chat) == [("assistant", "pending", "")]
+    stream(client, chat)
+    assert in_database(db) == ["pending", "done", "done"]
+
+
+def test_reading_a_chat_writes_nothing_and_waits_for_nobody(client: TestClient):
+    """Only a reply that nobody works on is written, once."""
+    chat = new_chat(client)
+    stream(client, chat)
+    written: list[str] = []
+
+    def watch(*arguments: Any) -> None:
+        statement = arguments[2]
+        if not statement.startswith("SELECT") or " FOR " in statement:
+            written.append(statement)
+
+    event.listen(get_engine(), "before_cursor_execute", watch)
+    try:
+        assert len(saved(client, chat)) == 2 and written == []
+        left_behind(chat)
+        for _ in range(2):
+            written.clear()
+            assert saved(client, chat)[2] == ("assistant", "interrupted", "")
+        assert written == []
+    finally:
+        event.remove(get_engine(), "before_cursor_execute", watch)
 
 
 # ---- how many at once ------------------------------------------------------------------------
