@@ -205,6 +205,8 @@ NO_KIND = "Budget.pdf|Garden.pdf|Handbook.pdf"
         (MINUTES, "document 1|the first document|file 1|doc 1|1", "Minutes 2024-03-01.pdf"),
         ("Garden.md|Budget.md|Document 1.pdf", "document 1", "Document 1.pdf"),
         ("Garden.md|Budget.md|file_1.txt", "file 1", "file_1.txt"),
+        ("Document 3.pdf|Document 2.pdf|Document 1.pdf", "1|number 1", "Document 3.pdf"),
+        ("Garden.md|New document.docx", "the first document|document 1", "Garden.md"),
         # A name that is the same letter for letter means no other.
         ("The notes.csv|notes.csv", "1|The notes.csv", "The notes.csv"),
         ("The notes.csv|notes.csv", "2|notes.csv", "notes.csv"),
