@@ -194,20 +194,26 @@ def fit_history(
     """The newest turns that fit in ``room`` tokens as one text, oldest first; empty when none do.
 
     A question stays with its answer; of the last turn that is taken, the answer may be cut. An
-    answer can quote a document, so all of it is made safe like the text of a source. The answers
-    lose their source numbers, which mean nothing any more.
+    answer can quote a document, so all of it is made safe like the text of a source. Only the
+    first line of a message begins with who wrote it, and the others with two spaces, so none of
+    them can pass for another message. The answers lose their source numbers, which mean nothing
+    any more.
     """
+
+    def said(who: str, text: str) -> str:
+        return f"{who}: " + "\n  ".join(text.splitlines())
+
     turns: list[tuple[str, list[str]]] = []
     for message in history:
         if isinstance(message, HumanMessage):
-            turns.append((f"Person: {as_data(message.text, key)}", []))
+            turns.append((said("Person", as_data(message.text, key)), []))
         elif turns:
             answer = check_citations(message.text, set()).text
             turns[-1][1].append(as_data(answer, key))
     kept: list[str] = []
     for question, answers in reversed(turns):
         room -= count(question)
-        answer = "You: " + "\n\n".join(answers) if answers else ""
+        answer = said("You", "\n\n".join(answers)) if answers else ""
         needed = count(answer)
         if room < min(needed, _SMALLEST_CUT):
             break
