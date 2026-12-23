@@ -328,6 +328,21 @@ def test_a_summary_without_a_source_is_tried_once_more_and_then_saved(
     assert (summary.status, summary.text, summary.citations) == ("ready", "None at all.", [])
 
 
+def test_a_text_without_a_source_is_better_than_an_empty_one(
+    db: Session,
+    scripted_llm: ScriptedLLM,
+    service: SummaryService,
+    worker: Services,
+    add: Callable[..., UUID],
+    alice: UUID,
+):
+    asked = service.request(alice, add(alice, Piece("Sparrows.")))
+    scripted_llm.responses[:] = ["No number.", " "]
+    work_until_idle(worker)
+    summary = reload(db, asked.id)
+    assert (summary.status, summary.text, summary.error) == ("ready", "No number.", None)
+
+
 def test_nothing_unsafe_of_the_model_or_the_document_gets_through(
     db: Session,
     scripted_llm: ScriptedLLM,

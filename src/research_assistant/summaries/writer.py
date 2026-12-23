@@ -129,23 +129,27 @@ class Writer:
 
     def _write(self, task: str, numbered: dict[int, Passage], *, is_whole: bool) -> Written:
         """The model's text, cleaned, with its source numbers from 1 in the order in which they
-        appear. One that cites nothing is asked for once more, and then taken as it is."""
+        appear. One that cites nothing is asked for once more; the last that is not empty is then
+        taken as it is."""
         messages: list[BaseMessage] = [
             SystemMessage(summarizing_prompt(self._key)),
             HumanMessage(task),
         ]
+        usable = None
         for _ in range(2):
             reply = self._patience.ask(partial(self._read, messages))
             checked = clean(reply.text, set(numbered), set())
+            if checked.text:
+                usable = checked, was_cut_off(reply)
+                messages = [*messages, AIMessage(checked.text), HumanMessage(CITE_AGAIN)]
             if checked.used or (checked.text and not numbered):
                 break
-            if checked.text:
-                messages = [*messages, AIMessage(checked.text), HumanMessage(CITE_AGAIN)]
-        if not checked.text:
+        if usable is None:
             raise UserFacingError(EMPTY_ANSWER_MESSAGE, status=502)
+        checked, cut_off = usable
         new = {old: number for number, old in enumerate(checked.used, start=1)}
         text = check_citations(checked.text, set(numbered), new).text
-        if is_whole and was_cut_off(reply):
+        if is_whole and cut_off:
             text += CUT_OFF_NOTE
         return Written(text, [numbered[old] for old in checked.used])
 
