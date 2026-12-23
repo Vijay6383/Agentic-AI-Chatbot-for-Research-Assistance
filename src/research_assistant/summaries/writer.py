@@ -53,6 +53,7 @@ from research_assistant.summaries.statements import (
     Written,
     first_statements,
     numbered_anew,
+    only_statements,
     whole_statements,
     with_numbers_from,
     without_bullets,
@@ -150,6 +151,7 @@ class Writer:
         for to_read in (texts, self._first(texts, most)):
             read, numbered = self._numbered(to_read, parts)
             reply = self._ask(combine_summaries(read, parts, lines, self._key), numbered)
+            reply = _only_statements(reply, set(numbered))
             if reply.checked.used and not self._is_too_long(reply, most):
                 break
         else:
@@ -185,7 +187,10 @@ class Writer:
         reply = self._ask(say_what_it_is_about(without_numbers, self._key), {})
         first_line = without_bullets(reply.checked.text).partition("\n")[0].strip()
         is_copied = first_line in without_bullets(without_numbers)
-        return "" if is_copied or self._count(first_line) > 2 * _TOKENS_OF_A_LINE else first_line
+        is_too_long = reply.was_cut_off or self._count(first_line) > 2 * _TOKENS_OF_A_LINE
+        # "Here is the sentence:", or the beginning of a block of code
+        is_none = first_line.rstrip("*_ ").endswith((":", "\uff1a")) or first_line.startswith("```")
+        return "" if is_copied or is_too_long or is_none else first_line
 
     def _is_too_long(self, reply: _Reply, most: int) -> bool:
         """Whether it has more than ``most`` lines, or as many tokens, or never came to its end."""
@@ -241,6 +246,13 @@ class Writer:
                 whole = piece if whole is None else whole + piece
         assert whole is not None  # a model that says nothing at all raises an error
         return whole
+
+
+def _only_statements(reply: _Reply, numbers: set[int]) -> _Reply:
+    """What a model writes around the statements goes, and is not counted. The text is cleaned
+    again, because without its marks a block of code is none any more."""
+    text = only_statements(reply.checked.text, numbers)
+    return replace(reply, checked=clean(text, numbers, set()))
 
 
 def _in_thirds[T](items: list[T]) -> list[list[T]]:

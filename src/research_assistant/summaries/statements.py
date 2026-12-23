@@ -54,6 +54,22 @@ def without_bullets(text: str) -> str:
     return _BULLET.sub("", text)
 
 
+def only_statements(text: str, numbers: set[int]) -> str:
+    """The text without lines that have none of these sources, such as "Part 1:" or "```", and
+    without a statement that it has already. A text without any source stays as it is."""
+    kept = []
+    said = {""}
+    for line in text.splitlines():
+        words = check_citations(without_bullets(line), set()).text.casefold()
+        letters = "".join(filter(str.isalnum, words))
+        if not line.strip():
+            kept.append(line)
+        elif letters not in said and check_citations(line, numbers).used:
+            kept.append(line)
+            said.add(letters)
+    return "\n".join(kept) if len(said) > 1 else text
+
+
 def whole_statements(text: str, room: int, count: Counter) -> str:
     """The lines that fit in ``room`` tokens. A torn statement can be a wrong one: "15 …" is not
     the "153,000 crowns" that it was."""
@@ -83,14 +99,10 @@ def first_statements(
 
 def _statements(written: Written) -> list[str]:
     """Those that have a source, or all when none has one."""
+    lines = without_bullets(written.text).splitlines()
+    found = [s for line in lines for s in _BETWEEN_STATEMENTS.split(line.strip()) if s]
     numbers = set(range(1, len(written.cited) + 1))
-    found = [
-        statement
-        for line in without_bullets(written.text).splitlines()
-        for statement in _BETWEEN_STATEMENTS.split(line.strip())
-        if statement
-    ]
-    return [s for s in found if check_citations(s, numbers).used] or found
+    return only_statements("\n".join(found), numbers).splitlines()
 
 
 def _shortened(statement: str, room: int, count: Counter) -> str:

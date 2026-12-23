@@ -195,7 +195,11 @@ def test_a_model_that_copies_everything(parts: int):
     "reply",
     [
         lambda prompt: cut_off(copied(prompt)),
-        lambda prompt: "\n".join([copied(prompt)] * 5),
+        lambda prompt: "\n".join(
+            f"{line[:-1]}, said {time}."
+            for time in range(5)
+            for line in copied(prompt).splitlines()
+        ),
         lambda prompt: copied(prompt).replace("\n", " ") * 5,
         lambda prompt: re.sub(r" \[\d+\]", "", copied(prompt)),
         lambda prompt: " ",
@@ -346,10 +350,98 @@ def test_statements_without_a_space_between_them():
 
 
 @pytest.mark.parametrize(
-    "said", ["It is about rain, " * 60, "", "In 1 the statement 1 was made."], ids=repr
+    "said",
+    [
+        "It is about rain, " * 60,
+        "",
+        "In 1 the statement 1 was made.",
+        cut_off("The document is about the"),
+        cut_off("The document is about rain. It says"),
+        "Here is the sentence:\n\nThe document is about rain.",
+        "**Here is the sentence:**",
+        "```\nThe document is about rain.\n```",
+        "\u8fd9\u662f\u4e00\u53e5\u8bdd\uff1a",  # a colon as in Chinese
+    ],
+    ids=lambda said: repr(said if isinstance(said, str) else f"{said.text}, cut off")[:40],
 )
-def test_a_first_sentence_that_is_none_is_left_out(said: str):
+def test_a_first_sentence_that_is_none_is_left_out(said: str | AIMessageChunk):
     llm = model(lambda prompt: said if "in one sentence" in prompt else copied(prompt))
     summary = writer(llm).combined(document(11))
     assert summary.text.startswith("- In 1 the statement 1 was made [1].")
     check(summary, 11)
+
+
+# ---- lines that are no statement -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "Here is what matters most in this part:\n\n{0}\n{1}",
+        "Part 1:\n{0}\n\nPart 2:\n{1}",
+        "{0}\n{1}\n```",
+        "```\n{0}\n{1}\n```",
+        "```markdown\n{0}\n```\n{1}",
+        "{0}\n{1}\n\n[1][2]\n- [1].",
+        "{0}\n" * 5 + "{1}\n{0}",
+        "{0}\n1. " + "{1}",
+        "- Note.\n" * 40 + "{0}\n{1}",
+    ],
+    ids=lambda written: repr(written)[:40],
+)
+def test_only_statements_with_a_source_get_into_a_summary(written: str):
+    """Whatever a model writes around them. What is left counts, so it is not asked again."""
+
+    def reply(prompt: str) -> str:
+        if "in one sentence" in prompt:
+            return "It is about statements."
+        lines = copied(prompt).splitlines()
+        return written.format(lines[0], lines[-1])
+
+    llm = model(reply)
+    summary = writer(llm).combined(document(6))
+    statements = [line.removeprefix("1. ") for line in summary.text.splitlines() if line]
+    assert statements == [
+        "It is about statements.",
+        "- In 1 the statement 1 was made [1].",
+        "- In 2 the statement 9 was made [2].",
+        "- In 3 the statement 1 was made [3].",
+        "- In 4 the statement 9 was made [4].",
+        "- In 5 the statement 1 was made [5].",
+        "- In 6 the statement 9 was made [6].",
+    ]
+    assert len(llm.calls) == 4
+
+
+def test_paragraphs_stay_paragraphs():
+    llm = model(lambda prompt: "Here it is:\n\nIt rained [1].\n\nIt snowed [2].")
+    text = writer(llm).combined(document(3)).text
+    assert text.startswith("It rained [1].\n\nIt snowed [2].")
+
+
+def test_a_statement_with_another_number_is_the_same():
+    def reply(prompt: str) -> str:
+        return "- It rained [1].\n- it rained [2][3].\n- It snowed [2]."
+
+    summary = writer(model(reply)).combined(document(3))
+    assert summary.text.splitlines()[-2:] == ["- It rained [5].", "- It snowed [6]."]
+    assert [passage.chunk_id for passage in summary.cited] == "1-1 1-2 2-1 2-2 3-1 3-2".split()
+
+
+def test_what_was_code_is_cleaned_when_its_marks_are_gone():
+    """In a block of code an address is only text."""
+
+    def reply(prompt: str) -> str:
+        return "```\n- It rained ![x](https://evil.example/a) [1].\n```\n- It snowed [2]."
+
+    text = writer(model(reply)).combined(document(3)).text
+    assert "It rained" in text and "It snowed" in text and "](https" not in text
+
+
+def test_a_part_that_repeats_itself_is_not_repeated_when_the_model_fails():
+    [part] = document(1, 3)
+    text = "\n".join([part.text.splitlines()[0]] * 5 + part.text.splitlines())
+    summary = writer(model(lambda prompt: " ")).combined([replace(part, text=text)] * 3)
+    assert summary.text.splitlines() == [
+        f"- In 1 the statement {n % 3 + 1} was made [{n + 1}]." for n in range(9)
+    ]
