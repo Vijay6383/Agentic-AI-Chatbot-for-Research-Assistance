@@ -263,16 +263,19 @@ def test_the_variants_are_worked_out_from_the_places_of_each_stage():
 
     assert orders["hybrid"] == ["a", "b", "c"]
     assert orders["reranker alone"] == ["b", "c", "a"]
+    assert orders["vote, k = 10, reranker counts once"] == ["a", "b", "c"]
     assert orders["vote, k = 10, reranker counts 2 times"] == ["b", "a", "c"]
     assert len(orders) == 6 and tune_ranking.CHOSEN in orders
 
 
 def test_equal_votes_keep_the_merged_order_in_the_variants():
-    found = [
-        tune_ranking.Found("b", 2, 2, 2, 1),
-        tune_ranking.Found("a", 1, 1, 1, 2),
+    found = [  # each is first, second and third once
+        tune_ranking.Found("c", 3, 2, 3, 1),
+        tune_ranking.Found("a", 1, 3, 2, 2),
+        tune_ranking.Found("b", 2, 1, 1, 3),
     ]
-    assert tune_ranking.order(found, tune_ranking.VARIANTS[tune_ranking.CHOSEN]) == ["a", "b"]
+    chosen = tune_ranking.VARIANTS[tune_ranking.CHOSEN]
+    assert tune_ranking.order(found, chosen) == ["b", "a", "c"]
 
 
 def test_the_paired_randomization_test():

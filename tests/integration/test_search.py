@@ -252,20 +252,21 @@ def test_the_vote_orders_differently_from_the_reranker_alone_and_from_hybrid(
     alice: UUID,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Both searches list A, B, C; the reranking model says B, C, A. With k = 10 and the model
-    counting twice: A = 2/11 + 2/13 = 0.336, B = 2/12 + 2/11 = 0.348, C = 2/13 + 2/12 = 0.321."""
+    """Meaning lists A, B, C and keyword C, A, B; the reranking model says B, A, C. With k = 10
+    and one vote each: A = 1/11 + 1/12 + 1/12 = 0.258, B = 1/12 + 1/13 + 1/11 = 0.251,
+    C = 1/13 + 1/11 + 1/13 = 0.245."""
     document = add(alice, "A", "B", "C")
-    ids = [chunk_id(document, index.chunker, ordinal) for ordinal in range(3)]
-    monkeypatch.setattr(index, "search", lambda *args, **kwargs: (ids, ids))
-    liked = {"A": 1.0, "B": 3.0, "C": 2.0}
+    a, b, c = (chunk_id(document, index.chunker, ordinal) for ordinal in range(3))
+    monkeypatch.setattr(index, "search", lambda *args, **kwargs: ([a, b, c], [c, a, b]))
+    liked = {"A": 2.0, "B": 3.0, "C": 1.0}
     service = SearchService(index, FakeReranker(lambda text: liked[text[-1]]))  # type: ignore[arg-type]
 
     hits = service.search(alice, "q").hits
 
-    assert texts(service.search(alice, "q", mode="hybrid").hits) == ["A", "B", "C"]
-    assert [hit.text for hit in sorted(hits, key=lambda hit: -hit.score)] == ["B", "C", "A"]
-    assert texts(hits) == ["B", "A", "C"]
-    assert [(hit.ranks.reranked, hit.ranks.final) for hit in hits] == [(1, 1), (3, 2), (2, 3)]
+    assert texts(service.search(alice, "q", mode="hybrid").hits) == ["A", "C", "B"]
+    assert [hit.text for hit in sorted(hits, key=lambda hit: -hit.score)] == ["B", "A", "C"]
+    assert texts(hits) == ["A", "B", "C"]
+    assert [(hit.ranks.reranked, hit.ranks.final) for hit in hits] == [(2, 1), (1, 2), (3, 3)]
 
 
 def test_equal_votes_keep_the_merged_order(
@@ -274,17 +275,18 @@ def test_equal_votes_keep_the_merged_order(
     alice: UUID,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """A is first in both searches and B second; the reranking model says the opposite. Both
-    then have 2/11 + 2/12."""
-    document = add(alice, "A", "B")
-    ids = [chunk_id(document, index.chunker, ordinal) for ordinal in range(2)]
-    monkeypatch.setattr(index, "search", lambda *args, **kwargs: (ids, ids))
-    fake = FakeReranker(lambda text: 1.0 if text.endswith("B") else 0.0)
+    """Each of A, B, C is first, second and third once: 1/11 + 1/12 + 1/13 for all of them.
+    Merged, the two searches say B, A, C."""
+    document = add(alice, "A", "B", "C")
+    a, b, c = (chunk_id(document, index.chunker, ordinal) for ordinal in range(3))
+    monkeypatch.setattr(index, "search", lambda *args, **kwargs: ([a, b, c], [b, c, a]))
+    liked = {"A": 2.0, "B": 1.0, "C": 3.0}
+    fake = FakeReranker(lambda text: liked[text[-1]])
 
     hits = SearchService(index, fake).search(alice, "q").hits  # type: ignore[arg-type]
 
-    assert texts(hits) == ["A", "B"]
-    assert [hit.score for hit in hits] == [0.0, 1.0]  # the answer is not in the order of score
+    assert texts(hits) == ["B", "A", "C"]
+    assert [hit.score for hit in hits] == [1.0, 2.0, 3.0]  # not in the order of score
 
 
 def test_equal_scores_of_the_reranker_leave_it_the_merged_order(

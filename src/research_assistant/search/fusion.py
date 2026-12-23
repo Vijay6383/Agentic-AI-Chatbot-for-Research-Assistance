@@ -7,10 +7,11 @@ from fractions import Fraction
 from uuid import UUID
 
 # How the reranking model's order is merged with the two searches' (``vote``). Chosen on practice
-# questions: alone, the model made the order worse on claims, and counting it twice keeps exact
-# codes found. The numbers are in benchmarks/README.md.
+# questions: alone, the model made the order worse on claims; as one vote of three it does not.
+# Counting it twice keeps more exact codes in first place, but scored lower on claims. The numbers
+# are in benchmarks/README.md.
 VOTE_K = 10
-RERANKER_VOTES = 2
+RERANKER_VOTES = 1
 
 
 def fuse(rankings: list[list[UUID]], k: int = 60) -> list[tuple[UUID, float]]:
