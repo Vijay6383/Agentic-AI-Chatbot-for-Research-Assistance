@@ -7,8 +7,7 @@ from qdrant_client import QdrantClient
 from sqlalchemy import text
 from starlette.datastructures import State
 
-from research_assistant.agent.ask import no_model_message
-from research_assistant.agent.llm import model_still_available
+from research_assistant.agent.llm import model_still_available, no_model_message
 from research_assistant.api.database import UNUSABLE_MESSAGE, DatabaseSetup, is_connection_failure
 from research_assistant.api.deps import ChatModel, Qdrant
 from research_assistant.api.schemas import CheckOut, ReadyOut

@@ -3,7 +3,7 @@
 This is the thin version (search, then one model call). Task 13 replaces it with the agent.
 """
 
-import logging
+import threading
 import time
 from dataclasses import dataclass
 from uuid import UUID
@@ -11,38 +11,14 @@ from uuid import UUID
 from langchain_core.language_models import BaseChatModel
 
 from research_assistant.agent.citations import check_citations
+from research_assistant.agent.llm import no_model_message
+from research_assistant.agent.model_call import Patience
 from research_assistant.agent.prompts import NOT_COVERED, build_prompt
-from research_assistant.config import Settings, get_settings, redact_url
+from research_assistant.config import get_settings
 from research_assistant.db.models import AnswerLabel
 from research_assistant.errors import UserFacingError
 from research_assistant.search.service import SearchHit, SearchService
 
-logger = logging.getLogger(__name__)
-
-
-def no_model_message(settings: Settings) -> str:
-    """What to do when no model works, naming only what ``LLM_PROVIDER`` allows."""
-    intro = "No language model is set up, so questions can't be answered yet. "
-    groq = "Put a GROQ_API_KEY in the .env file and restart the app."
-    ollama = (
-        f"Start Ollama and run `ollama pull {settings.ollama_model}` "
-        f"(Ollama must answer at {redact_url(settings.ollama_base_url)}); no restart is needed."
-    )
-    if settings.llm_provider == "groq":
-        return intro + "LLM_PROVIDER is 'groq'. " + groq
-    if settings.llm_provider == "ollama":
-        return intro + "LLM_PROVIDER is 'ollama'. " + ollama
-    return intro + f"Either: {groq} Or: {ollama}"
-
-
-TIMEOUT_MESSAGE = (
-    "The language model took too long to answer. It may still be loading; "
-    "wait a minute and ask again."
-)
-MODEL_FAILED_MESSAGE = (
-    "The language model could not answer. Check that Ollama is running, or that your "
-    "GROQ_API_KEY is valid, and ask again."
-)
 EMPTY_ANSWER_MESSAGE = (
     "The language model gave an empty answer. Ask again, or rephrase the question."
 )
@@ -74,10 +50,8 @@ def answer_question(
         return Answer(NOT_COVERED, AnswerLabel.NOT_FOUND, [], timings)
 
     asked = time.perf_counter()
-    try:
-        reply = llm.invoke(build_prompt(question, result.hits))
-    except Exception as error:
-        raise _model_error(error) from error
+    prompt = build_prompt(question, result.hits)
+    reply = Patience(threading.Event(), lambda _: None).ask(lambda: llm.invoke(prompt))
     timings["model"] = _since(asked)
 
     text = _text_of(reply.content).strip()
@@ -103,17 +77,3 @@ def _text_of(content: str | list[str | dict[str, object]]) -> str:
         for part in content
         if isinstance(part, str) or part.get("type", "text") == "text"
     )
-
-
-def _model_error(error: Exception) -> UserFacingError:
-    """A plain message for a failed model call. Timeouts are told apart from other failures."""
-    cause: BaseException | None = error
-    seen: set[int] = set()
-    while cause is not None and id(cause) not in seen:
-        seen.add(id(cause))
-        if isinstance(cause, TimeoutError) or "Timeout" in type(cause).__name__:
-            logger.warning("The language model did not answer in time (%s)", type(cause).__name__)
-            return UserFacingError(TIMEOUT_MESSAGE, status=504)
-        cause = cause.__cause__ or cause.__context__
-    logger.error("The language model call failed", exc_info=error)
-    return UserFacingError(MODEL_FAILED_MESSAGE, status=502)

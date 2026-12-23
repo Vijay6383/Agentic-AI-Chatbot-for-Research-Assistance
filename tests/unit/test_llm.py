@@ -3,13 +3,17 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 from fake_ollama import FakeOllama
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_groq import ChatGroq
 from langchain_ollama import ChatOllama
 
 from research_assistant.agent import llm as llm_module
-from research_assistant.agent.ask import no_model_message
-from research_assistant.agent.llm import DEFAULT_SCRIPTED_ANSWER, ScriptedLLM, make_llm
+from research_assistant.agent.llm import (
+    DEFAULT_SCRIPTED_ANSWER,
+    ScriptedLLM,
+    make_llm,
+    no_model_message,
+)
 from research_assistant.config import Settings
 
 
@@ -44,6 +48,59 @@ def test_scripted_model_raises_an_exception_it_was_given():
         ScriptedLLM([TimeoutError("slow")]).invoke("hi")
 
 
+SEARCH = {
+    "type": "function",
+    "function": {
+        "name": "search_documents",
+        "description": "Search.",
+        "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+    },
+}
+
+
+def test_scripted_model_streams_its_answer_in_pieces():
+    model = ScriptedLLM(["The rate was 0.1 [1].", ["It ", "bro", RuntimeError("cut off")]])
+    pieces = [str(chunk.content) for chunk in model.stream("a")]
+    assert len(pieces) > 3 and "".join(pieces) == "The rate was 0.1 [1]."
+    seen: list[str] = []
+    with pytest.raises(RuntimeError, match="cut off"):
+        for chunk in model.stream("b"):
+            seen.append(str(chunk.content))
+    assert seen == ["It ", "bro"]
+
+
+def test_scripted_model_asks_for_tools_and_keeps_which_it_was_offered():
+    wanted = {
+        "name": "search_documents",
+        "args": {"query": "rate"},
+        "id": "c1",
+        "type": "tool_call",
+    }
+    broken = {"name": "x", "args": "no", "id": "c2", "error": None, "type": "invalid_tool_call"}
+    model = ScriptedLLM(
+        [AIMessage("", tool_calls=[wanted]), AIMessage("", invalid_tool_calls=[broken]), "Done."]
+    )
+    whole = None
+    for chunk in model.bind_tools([SEARCH]).stream("a"):
+        whole = chunk if whole is None else whole + chunk
+    assert whole is not None and whole.tool_calls == [wanted]
+    reply = model.bind_tools([SEARCH]).invoke("b")
+    assert [c["name"] for c in reply.invalid_tool_calls] == ["x"]
+    assert model.invoke("c").content == "Done."
+    assert model.offered == [["search_documents"], ["search_documents"], []]
+
+
+def test_scripted_model_without_answers_searches_first_when_it_can():
+    """What the Docker smoke test relies on: a real search, then a sentence that cites [1]."""
+    model = ScriptedLLM()
+    first = model.bind_tools([SEARCH]).invoke([HumanMessage("Earlier?"), HumanMessage("Rate?")])
+    assert [(c["name"], c["args"]) for c in first.tool_calls] == [
+        ("search_documents", {"query": "Rate?"})
+    ]
+    found = [HumanMessage("Rate?"), first, ToolMessage("[1] ...", tool_call_id="x")]
+    assert model.bind_tools([SEARCH]).invoke(found).content == DEFAULT_SCRIPTED_ANSWER
+
+
 def test_scripted_model_is_refused_outside_tests(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("APP_ENV", "local")
     llm_module.get_settings.cache_clear()
@@ -64,6 +121,8 @@ def test_groq_runs_with_low_reasoning_effort_and_a_timeout():
     assert isinstance(model, ChatGroq)
     assert model.reasoning_effort == "low"
     assert model.request_timeout == 60
+    assert model.max_retries == 0  # the app waits itself, and tells the person
+    assert model.max_tokens == 1500
 
 
 def test_ollama_model_is_set_up_for_short_grounded_answers(fake_ollama: FakeOllama):
@@ -72,6 +131,7 @@ def test_ollama_model_is_set_up_for_short_grounded_answers(fake_ollama: FakeOlla
     assert model.model == "qwen3:8b"
     assert model.reasoning is False
     assert model.num_ctx == 8192
+    assert model.num_predict == 1000
     assert model.keep_alive == "24h"
     assert model.client_kwargs == {"timeout": 180}
 
