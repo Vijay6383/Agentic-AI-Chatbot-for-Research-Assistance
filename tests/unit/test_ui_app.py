@@ -339,6 +339,9 @@ def test_the_screen_says_what_is_going_on_until_the_first_words(
     assert drawn(app)[0] == [api.answer_text]
 
 
+MANY = 500  # comments: more than are sent before a slow computer notices the first
+
+
 @pytest.mark.parametrize("words", [0, 3])
 def test_a_person_can_go_on_while_an_answer_is_written(
     api: StubApi, monkeypatch: pytest.MonkeyPatch, words: int
@@ -347,7 +350,7 @@ def test_a_person_can_go_on_while_an_answer_is_written(
     script calls one of its functions. A comment line from the API has to be enough for that,
     before the first words and after them, and then the connection is closed."""
     runners: list[Any] = []
-    gone = threading.Event()
+    gone, comments = threading.Event(), 0
 
     class Runner(app_test.LocalScriptRunner):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -355,12 +358,14 @@ def test_a_person_can_go_on_while_an_answer_is_written(
             runners.append(self)
 
     def events() -> Iterator[bytes]:
+        nonlocal comments
         for _ in range(words):
             yield event("token", text="word ")
             time.sleep(0.15)  # so that all of them but the first are drawn before the comments
         runners[-1].request_stop()  # what Streamlit does when the tab is closed
         try:
-            for _ in range(200):
+            while comments < MANY:
+                comments += 1
                 yield COMMENT
                 time.sleep(0.02)
         finally:
@@ -368,10 +373,8 @@ def test_a_person_can_go_on_while_an_answer_is_written(
 
     monkeypatch.setattr(app_test, "LocalScriptRunner", Runner)
     answer_with(api, events)
-    app = open_screen()
-    started = time.monotonic()
-    ask(app, "Q?")
-    assert gone.wait(10) and time.monotonic() - started < 3  # not all 200 comments
+    app = ask(open_screen(), "Q?")
+    assert gone.wait(20) and comments < MANY
     assert api.answer_text not in markdown_texts(app)
 
 

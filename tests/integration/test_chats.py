@@ -253,12 +253,21 @@ def test_the_other_events_and_the_images_of_a_result(
 
 
 def test_a_comment_is_sent_while_the_agent_is_silent(
-    client: TestClient, scripted_llm: ScriptedLLM, monkeypatch: pytest.MonkeyPatch
+    client: TestClient,
+    scripted_llm: ScriptedLLM,
+    monkeypatch: pytest.MonkeyPatch,
+    in_thread: ThreadPoolExecutor,
 ):
     monkeypatch.setattr(asking, "COMMENT_SECONDS", 0.05)
     held = Held("One ", "two.")
     scripted_llm.responses[:] = [held]
-    threading.Timer(1.0, held.go_on.set).start()
+
+    def go_on() -> None:
+        assert held.begun.wait(20)  # the silence begins here, however long the request took
+        time.sleep(1.0)
+        held.go_on.set()
+
+    in_thread.submit(go_on)
     response = client.post(f"/chats/{new_chat(client)}/messages", json={"question": "Hi?"})
     blocks = response.text.removesuffix("\n\n").split("\n\n")
     comments = [block for block in blocks if block.startswith(":")]
