@@ -4,7 +4,6 @@ from uuid import UUID
 from fastapi import APIRouter
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
-from sqlalchemy.sql.selectable import ForUpdateArg
 
 from research_assistant.agent.graph import AgentRequest
 from research_assistant.api import messages
@@ -28,9 +27,13 @@ router = APIRouter(prefix="/chats", tags=["chats"])
 def _owned_chat(session: Session, user: User, chat_id: UUID, *, lock: bool = False) -> Chat:
     """``lock``: nobody else changes the chat until this transaction ends. The next question waits
     too, so that each question is followed by its own reply. Everything that only reads goes on."""
-    key_share = ForUpdateArg(key_share=True)  # FOR NO KEY UPDATE
-    chat = session.get(Chat, chat_id, with_for_update=key_share if lock else None)
-    if chat is None or chat.user_id != user.id:  # someone else's chat looks like no chat
+    # The owner is part of the search: someone else's chat looks like no chat, and nobody locks
+    # it or waits for its lock.
+    wanted = select(Chat).where(Chat.id == chat_id, Chat.user_id == user.id)
+    if lock:
+        wanted = wanted.with_for_update(key_share=True)  # FOR NO KEY UPDATE
+    chat = session.scalar(wanted)
+    if chat is None:
         raise UserFacingError("Chat not found.", status=404)
     return chat
 

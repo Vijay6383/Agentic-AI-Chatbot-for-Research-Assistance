@@ -159,6 +159,26 @@ def test_a_chat_that_is_not_there_is_not_found(client: TestClient, method: str):
     assert (response.status_code, response.json()) == (404, {"message": "Chat not found."})
 
 
+@pytest.mark.parametrize(("method", "path"), [("PATCH", ""), ("DELETE", ""), ("POST", "/messages")])
+def test_nobody_waits_for_the_lock_of_a_chat_that_is_not_theirs(
+    client: TestClient,
+    sign_up: Callable[..., dict[str, str]],
+    in_thread: ThreadPoolExecutor,
+    method: str,
+    path: str,
+):
+    """How long a request takes would say that this chat exists, and is being used."""
+    chat, other = new_chat(client), sign_up(client, "other@example.com")
+    body = {"web_enabled": True, "question": "Hi?"}
+    with Session(get_engine()) as owner:  # in the middle of a change
+        owner.get_one(Chat, UUID(chat), with_for_update=ForUpdateArg(key_share=True))
+        answer = in_thread.submit(
+            client.request, method, f"/chats/{chat}{path}", json=body, headers=other
+        )
+        response = answer.result(10)
+    assert (response.status_code, response.json()) == (404, {"message": "Chat not found."})
+
+
 # ---- the stream ------------------------------------------------------------------------------
 
 
