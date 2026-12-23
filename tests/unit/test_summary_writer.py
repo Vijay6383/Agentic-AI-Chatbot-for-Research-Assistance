@@ -19,7 +19,7 @@ from research_assistant.config import Settings
 from research_assistant.parsing.model import Block, ParsedDocument
 from research_assistant.summaries.service import PART_TOKENS, split_for_summary
 from research_assistant.summaries.statements import Passage, Written
-from research_assistant.summaries.writer import Writer
+from research_assistant.summaries.writer import Writer, tokens_for_part
 
 LONGEST = Settings.model_json_schema()["properties"]["max_summary_tokens"]["maximum"]
 FIRST = (
@@ -445,3 +445,90 @@ def test_a_part_that_repeats_itself_is_not_repeated_when_the_model_fails():
     assert summary.text.splitlines() == [
         f"- In 1 the statement {n % 3 + 1} was made [{n + 1}]." for n in range(9)
     ]
+
+
+# ---- a text about a part in one line -------------------------------------------------------------
+
+RUNNING = [
+    f"In {1900 + n} the harbour was dredged for {n + 1} million crowns [{n}]." for n in range(1, 41)
+]
+CHINESE = [f"{1900 + n}年，港口疏浚工程花费了{n + 1}53,000克朗[{n}]。" for n in range(1, 41)]
+
+
+def read_by_the_model(text: str, parts: int = 60) -> str:
+    """The text about the first part, as the model reads it."""
+    passages = [Passage(str(n), "text", "Rain.", n, n, None, None) for n in range(1, 41)]
+    llm = ScriptedLLM(["All of it [1]."])
+    writer(llm).combined([Written(text, passages)] * parts)
+    return dict(TEXT_OF_PART.findall(prompts(llm)[0]))["1"]
+
+
+@pytest.mark.parametrize("before", ["", "- ", "About this part:\n"], ids=repr)
+@pytest.mark.parametrize(
+    ("statements", "between"), [(RUNNING, " "), (CHINESE, "")], ids=["English", "Chinese"]
+)
+def test_of_one_long_line_whole_statements_are_taken(
+    statements: list[str], between: str, before: str
+):
+    """The torn one had the sources of the first three."""
+    read = read_by_the_model(before + between.join(statements))
+    taken = read.count("[")
+    assert 1 <= taken < 10
+    assert read == before.replace("About this part:\n", "") + between.join(statements[:taken])
+
+
+@pytest.mark.parametrize(
+    ("long", "beginning"),
+    [
+        ("The harbour, which cost 153,000 crowns, " * 40, "- The harbour, which cost 153,000"),
+        (
+            "\u6e2f\u53e3\u82b1\u8d39153,000\u514b\u6717\uff0c" * 60,
+            "- \u6e2f\u53e3\u82b1\u8d39153,000",
+        ),
+        (
+            "\u6e2f\u53e3\u82b1\u8d39153,000\u514b\u6717" * 60,
+            "- \u6e2f\u53e3\u82b1\u8d39153,000",
+        ),
+        ("Rain" * 800, "- RainRain"),
+    ],
+    ids=["English", "Chinese", "Chinese without a comma", "one word"],
+)
+def test_a_single_statement_that_is_too_long_keeps_its_own_sources(long: str, beginning: str):
+    for parts in range(30, 70, 3):  # each time there is another room for the text
+        read = read_by_the_model(f"- {long} was dredged [7][8]. It rained [9].", parts)
+        assert read.startswith(beginning) and read.endswith(" \u2026 [1][2]")
+        assert count(read) <= tokens_for_part(parts)
+        assert all(number == "153,000" for number in re.findall(r"\d[\d,]*(?<!,)", read[:-6]))
+
+
+def test_a_statement_that_is_shortened_keeps_three_sources_at_most():
+    read = read_by_the_model("- " + "The harbour was dredged, " * 40 + "[1][2][3][4][5].")
+    assert read.endswith(" \u2026 [1][2][3]")
+
+
+def test_of_a_text_without_any_source_the_lines_that_fit_are_read():
+    lines = [f"- It rained {n} times in the harbour." for n in range(1, 41)]
+    read = read_by_the_model("\n".join(lines)).splitlines()
+    assert len(read) > 3 and read == lines[: len(read)]
+
+
+@pytest.mark.parametrize("parts", [3, 12, 20, 30, 45, 60])
+@pytest.mark.parametrize("statements", [RUNNING, CHINESE], ids=["English", "Chinese"])
+@pytest.mark.parametrize("comes_after", [False, True], ids=["in the sentence", "after it"])
+def test_no_statement_has_the_source_of_another_one(
+    parts: int, statements: list[str], comes_after: bool
+):
+    """Also when the numbers stand behind the full stop, where a line can't be divided."""
+    stop = statements[0][-1]
+    said = [re.sub(r" ?\[\d+\].$", "", statement) for statement in statements]
+    if comes_after:
+        statements = [f"{words}{stop} [{n}]" for n, words in enumerate(said, start=1)]
+    read = read_by_the_model(" ".join(statements), parts)
+    pieces = re.split(r"\s*\[(\d+)\]\W*", read)
+    numbers = [int(number) for number in pieces[1::2]]
+    assert numbers == list(range(1, len(numbers) + 1)) and len(numbers) >= 1 and pieces[-1] == ""
+    for words, number in zip(pieces[::2], numbers, strict=False):
+        beginning = words.rstrip(f" {stop}\u2026")
+        assert beginning and said[number - 1].startswith(beginning)
+        torn = beginning[-1] + said[number - 1][len(beginning) :]
+        assert not re.match(r"\d,?\d", torn)  # not "15" of "153,000"
