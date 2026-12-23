@@ -18,6 +18,10 @@ def ready(*names: str) -> list[Named]:
     return [Named(uuid4(), name, True) for name in names]
 
 
+def processed(name: str) -> Named:
+    return Named(uuid4(), name, False)
+
+
 THREE = ready("Birds 2021.pdf", "Birds 2022.PDF", "Handbook.md")
 
 
@@ -109,11 +113,31 @@ def test_more_than_three_are_too_many():
     assert choose(ready("a.pdf", "b.pdf", "c.pdf"), ["a", "b", "c", "a"]) != TOO_MANY
 
 
-def test_a_document_that_is_still_processed_is_not_mistaken_for_another():
-    documents = [*ready("old.pdf"), Named(uuid4(), "new.pdf", False)]
+@pytest.mark.parametrize("names", [[], ["thesis"]])
+def test_the_only_ready_document_is_not_taken_for_one_that_is_still_processed(names: list[str]):
+    """Whoever has just added a document most likely means that one."""
+    documents = [processed("new.pdf"), *ready("old.pdf")]
+    assert choose(documents, names) == (
+        f"{WHICH_ONE}\n\n- `new.pdf` (still being processed)\n- `old.pdf`"
+    )
+    assert choose(documents, ["old"]) == documents[1:]
     assert choose(documents, ["new"]) == STILL_PROCESSING
-    assert choose(documents, ["thesis"]) == documents[:1]
-    assert choose(documents[1:], ["thesis"]) == STILL_PROCESSING
+    assert choose(documents[:1], names) == STILL_PROCESSING
+
+
+def test_a_name_that_fits_a_ready_document_and_one_still_processed_is_not_clear():
+    documents = [processed("Report 2024.pdf"), *ready("Report 2023.pdf", "notes.md")]
+    assert choose(documents, ["report"]) == (
+        f"{WHICH_ONE}\n\n- `Report 2024.pdf` (still being processed)\n- `Report 2023.pdf`"
+    )
+    assert choose(documents, ["report 2023"]) == documents[1:2]
+
+
+def test_a_short_name_that_the_model_is_told_does_not_mean_one_still_processed_too():
+    [known] = ready(f"{BEGINNING} 2021.pdf")
+    documents = [processed(f"{BEGINNING} 2022.pdf"), known]
+    assert names_to_tell(documents) == [known.filename]
+    assert choose(documents, names_to_tell(documents)) == [known]
 
 
 def test_documents_that_went_away_meanwhile():

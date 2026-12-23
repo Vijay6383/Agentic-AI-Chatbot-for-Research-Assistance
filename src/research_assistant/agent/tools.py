@@ -23,7 +23,12 @@ from research_assistant.agent.model_call import BrokenToolCall, Patience, pause
 from research_assistant.agent.prompts import STILL_PROCESSING, Readiness
 from research_assistant.agent.summaries import comparison, room_to_compare, wait_for
 from research_assistant.agent.web import WebSearch, WebSearchFailed, write_web_query
-from research_assistant.agent.which_document import choose, documents_to_choose, shown_name
+from research_assistant.agent.which_document import (
+    Named,
+    choose,
+    documents_to_choose,
+    shown_name,
+)
 from research_assistant.documents.service import readiness
 from research_assistant.search.service import SearchService
 from research_assistant.summaries.replies import link
@@ -85,7 +90,8 @@ class State(TypedDict):
     """How far the work on a question is."""
 
     documents: Readiness
-    names: list[str]  # of the documents that can be summarized, as the model is told them
+    choices: list[Named]  # the documents that can be meant; none before the first one is ready
+    names: list[str]  # of those that can be summarized, as the model is told them
     steps: list[BaseMessage]  # the calls of tools so far, each followed by what came back
     calls: int  # of tools, failed ones included
     searches: list[bool]  # for each search in the documents, whether it found anything

@@ -175,12 +175,13 @@ class Agent:
 
 def _first_state(request: AgentRequest) -> State:
     documents = readiness(request.user_id, request.document_ids)
-    names = []
+    choices = []
     if documents == "ready":
-        names = names_to_tell(documents_to_choose(request.user_id, request.document_ids))
+        choices = documents_to_choose(request.user_id, request.document_ids)
     return State(
         documents=documents,
-        names=names,
+        choices=choices,
+        names=names_to_tell(choices),
         steps=[],
         calls=0,
         searches=[],
@@ -208,7 +209,7 @@ def _decide(state: State, runtime: Runtime[Turn]) -> dict[str, Any]:
         # Whatever the model wrote, it would have no source.
         return {"fixed": Answer(NOT_FOUND, "not_found", [])}
     unnamed = _summary_of_unnamed(state, turn)
-    if unnamed and (not turn.request.history or len(state["names"]) == 1):
+    if unnamed and not _may_know_which_one(state, turn):
         return {"wanted": [unnamed]}
     messages, sources = state["prompt"] or _prompt(state, turn, tools)
     try:
@@ -255,6 +256,14 @@ def _summary_of_unnamed(state: State, turn: Turn) -> WantedCall | None:
     if not asks_about_unnamed(turn.request.question, is_first=not turn.request.history):
         return None
     return WantedCall("summarize_documents", {"names": []})
+
+
+def _may_know_which_one(state: State, turn: Turn) -> bool:
+    """Whether the model may know from the chat which document is meant. It hears only of those
+    that are ready, so it would take one of them for one that is still processed."""
+    choices = state["choices"]
+    are_ready = all(document.is_ready for document in choices)
+    return bool(turn.request.history) and len(choices) > 1 and are_ready
 
 
 def _names_one_document(wanted: list[WantedCall]) -> bool:

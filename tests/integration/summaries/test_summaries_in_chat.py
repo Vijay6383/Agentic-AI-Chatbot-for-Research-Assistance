@@ -125,6 +125,34 @@ def test_with_one_document_the_model_is_not_asked_what_is_meant(
     assert result.text == "Sparrows [1]." and len(scripted_llm.calls) == 1  # by the worker
 
 
+@pytest.mark.parametrize("which", ["all", "ticked", "in a chat"])
+def test_the_program_asks_too_when_the_other_document_is_still_processed(
+    agent: Agent, scripted_llm: ScriptedLLM, add: Callable[..., UUID], alice: UUID, which: str
+):
+    """The person has added it a moment ago and most likely means it."""
+    documents = [add(alice, Piece("Sparrows."), filename="old.pdf")]
+    documents.append(add(alice, filename="new.pdf", status="processing"))
+    extra: dict[str, Any] = {}
+    if which == "ticked":
+        extra["document_ids"] = documents
+    if which == "in a chat":  # the model is told only the names of those that are ready
+        extra["history"] = [HumanMessage("What is in old.pdf?"), AIMessage("Sparrows [1].")]
+    asked = ask(agent, alice, UNNAMED[0], **extra)[0].text
+    assert asked == (
+        "Which document do you mean?\n\n- `new.pdf` (still being processed)\n- `old.pdf`"
+    )
+    assert scripted_llm.calls == []
+
+
+def test_a_document_that_failed_can_not_be_meant(
+    agent: Agent, working: None, scripted_llm: ScriptedLLM, add: Callable[..., UUID], alice: UUID
+):
+    add(alice, Piece("Sparrows."), filename="good.pdf")
+    add(alice, filename="broken.pdf", status="failed")
+    says(scripted_llm, "Sparrows [1].")
+    assert ask(agent, alice, UNNAMED[0])[0].text == "Sparrows [1]."
+
+
 @pytest.mark.parametrize("question", ["Summarize the article.", "What is my article about?"])
 def test_a_document_is_not_guessed_from_a_piece_of_its_name(
     agent: Agent, scripted_llm: ScriptedLLM, add: Callable[..., UUID], alice: UUID, question: str

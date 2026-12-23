@@ -47,35 +47,44 @@ def documents_to_choose(user_id: UUID, document_ids: list[UUID] | None) -> list[
 
 def names_to_tell(documents: list[Named]) -> list[str]:
     """What the model is told of them, so that it can name the one that the person describes.
-    A long name is cut when what is left still means this document and no other."""
+    Those that are not ready can't be summarized yet, so it does not hear of them. A long name is
+    cut when what is left still means this document and no other."""
     ready = [document for document in documents if document.is_ready]
     told = []
     for document in ready[:MAX_NAMES]:
         cut = document.filename[:TOLD_CHARS]
-        told.append(cut if _fitting(cut, ready) == [document] else document.filename)
+        told.append(cut if _fitting(cut, documents) == [document] else document.filename)
     return told
 
 
 def choose(documents: list[Named], names: list[str]) -> list[Named] | str:
-    """The documents that are meant by these names, or what to say when that is not clear."""
+    """The documents that are meant by these names, or what to say when that is not clear. One that
+    is still processed can be meant too, and most likely is when it was added a moment ago."""
     names = list(dict.fromkeys(name for name in names if name.strip()))
     if len(names) > MAX_COMPARED:
         return TOO_MANY
-    ready = [document for document in documents if document.is_ready]
-    if not ready:
+    if not any(document.is_ready for document in documents):
         return STILL_PROCESSING if documents else DOCUMENT_DELETED
     chosen: list[Named] = []
     for name in names or [""]:
-        fitting = _fitting(name, ready)
-        if not fitting and _fitting(name, [d for d in documents if not d.is_ready]):
-            return STILL_PROCESSING
-        if not fitting and len(ready) == 1 and len(names) < 2:
-            fitting = ready
+        fitting = _fitting(name, documents)
+        if not fitting and len(documents) == 1 and len(names) < 2:
+            fitting = documents
         if len(fitting) != 1:
-            shown = "\n".join(f"- {shown_name(d.filename)}" for d in (fitting or ready)[:MAX_NAMES])
-            return f"{WHICH_ONE}\n\n{shown}"
+            return which_one(fitting or documents)
+        if not fitting[0].is_ready:
+            return STILL_PROCESSING
         chosen += [document for document in fitting if document not in chosen]
     return chosen
+
+
+def which_one(documents: list[Named]) -> str:
+    """The question which of these documents is meant."""
+    shown = [
+        f"- {shown_name(d.filename)}" + (" (still being processed)" if not d.is_ready else "")
+        for d in documents[:MAX_NAMES]
+    ]
+    return "\n".join([WHICH_ONE, "", *shown])
 
 
 def _fitting(name: str, documents: list[Named]) -> list[Named]:
