@@ -60,6 +60,7 @@ from research_assistant.agent.model_call import BrokenToolCall, Patience, Stoppe
 from research_assistant.agent.prompts import (
     NOT_FOUND,
     QUESTION_NOW,
+    STILL_PROCESSING,
     WEB_FAILED,
     fit_history,
     next_step,
@@ -268,8 +269,9 @@ def _summary_of_unnamed(state: State, turn: Turn) -> WantedCall | None:
 def _answer_to_which_one(state: State, turn: Turn) -> dict[str, Any] | None:
     """What to do when the person was asked which document they mean, and says it: go on as if the
     name had been in their request. When it fits several of them, or one that has gone since, they
-    are asked again."""
+    are asked again. They can say it once more when the document was still processed."""
     said = [message.text for message in turn.request.history if isinstance(message, AIMessage)]
+    said = [text for text in said if text != STILL_PROCESSING]
     if state["steps"] or not said:
         return None
     choices = state["choices"]

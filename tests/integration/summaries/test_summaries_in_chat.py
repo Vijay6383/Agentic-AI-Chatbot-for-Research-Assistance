@@ -262,6 +262,11 @@ def test_the_list_may_be_an_old_one(
     )
     waiting_for, _ = ask(agent, alice, "the first one", history=chat(UNNAMED[0], gone.text))
     assert waiting_for.text == STILL_PROCESSING
+    # "Try again when it shows Ready": they say it again, or choose another one.
+    history = chat(UNNAMED[0], gone.text, "the first one", waiting_for.text)
+    assert ask(agent, alice, "the first one", history=history)[0].text == STILL_PROCESSING
+    other, _ = ask(agent, alice, "the handbook", history=history)
+    assert summarized(other) == three["handbook.md"]
     db.execute(update(Document).values(status="deleting"))
     db.commit()
     says(scripted_llm, "There is no document.")
