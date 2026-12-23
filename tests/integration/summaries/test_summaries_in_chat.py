@@ -71,12 +71,13 @@ def test_unclear_document_name_asks_which_one(
         add(alice, Piece("Sparrows."), filename=name)
     says(scripted_llm, summarize_call("Birds"), summarize_call("thesis"), summarize_call())
     result, _ = ask(agent, alice)
-    assert result.text == "Which document do you mean?\n\n- `birds 2022.pdf`\n- `birds 2021.pdf`"
+    assert result.text == "Which document do you mean?\n\n1. `birds 2022.pdf`\n2. `birds 2021.pdf`"
     assert result.sources == [] and len(scripted_llm.calls) == 1  # the program says it
     for _ in range(2):  # a name that fits nothing, and none at all
         everything, _ = ask(agent, alice)
         assert everything.text == (
-            "Which document do you mean?\n\n- `handbook.md`\n- `birds 2022.pdf`\n- `birds 2021.pdf`"
+            "Which document do you mean?\n\n"
+            "1. `handbook.md`\n2. `birds 2022.pdf`\n3. `birds 2021.pdf`"
         )
     assert db.scalars(select(Job)).all() == []
 
@@ -92,7 +93,7 @@ def test_with_several_documents_the_program_asks_which_one(
         add(alice, Piece("Sparrows."), filename=name)
     result, events = ask(agent, alice, question)
     assert result.text == (
-        "Which document do you mean?\n\n- `handbook.md`\n- `boats.pdf`\n- `birds.pdf`"
+        "Which document do you mean?\n\n1. `handbook.md`\n2. `boats.pdf`\n3. `birds.pdf`"
     )
     assert scripted_llm.calls == [] and result.label == "not_found"
     assert events[0] == ToolEvent("summarize_documents", "started")
@@ -140,7 +141,7 @@ def test_the_program_asks_too_when_the_other_document_is_still_processed(
         extra["history"] = [HumanMessage("What is in old.pdf?"), AIMessage("Sparrows [1].")]
     asked = ask(agent, alice, UNNAMED[0], **extra)[0].text
     assert asked == (
-        "Which document do you mean?\n\n- `new.pdf` (still being processed)\n- `old.pdf`"
+        "Which document do you mean?\n\n1. `new.pdf` (still being processed)\n2. `old.pdf`"
     )
     assert scripted_llm.calls == []
 
@@ -205,7 +206,7 @@ def test_an_answer_that_fits_two_is_asked_about_again(
     says(scripted_llm, summarize_call("animals"), "The summary [1].")
     asked = ask(agent, alice, question)[0].text
     again = ask(agent, alice, "birds", history=chat(question, asked))[0]
-    assert again.text == "Which document do you mean?\n\n- `birds 2022.pdf`\n- `birds 2021.pdf`"
+    assert again.text == "Which document do you mean?\n\n1. `birds 2022.pdf`\n2. `birds 2021.pdf`"
     assert again.label == "not_found" and len(scripted_llm.calls) == 1
     history = chat(question, asked, "birds", again.text)
     result, _ = ask(agent, alice, "the last one", history=history)
@@ -230,7 +231,7 @@ def test_the_answer_after_a_comparison_that_was_not_clear_is_for_the_model(
     question = "Compare the birds with the handbook."
     says(scripted_llm, summarize_call("birds", "handbook"), "As you like.")
     asked = ask(agent, alice, question)[0].text
-    assert asked == "Which documents do you mean?\n\n- `birds 2022.pdf`\n- `birds 2021.pdf`"
+    assert asked == "Which documents do you mean?\n\n1. `birds 2022.pdf`\n2. `birds 2021.pdf`"
     result, _ = ask(agent, alice, "2021", history=chat(question, asked))
     assert result.text == "As you like."
 
@@ -258,8 +259,8 @@ def test_the_list_may_be_an_old_one(
     # The second one is not there any more.
     gone, _ = ask(agent, alice, "the second one", history=history)
     assert gone.text == (
-        "Which document do you mean?\n\n- `new.pdf` (still being processed)\n- `handbook.md`\n"
-        "- `birds 2021.pdf`"
+        "Which document do you mean?\n\n1. `new.pdf` (still being processed)\n2. `handbook.md`\n"
+        "3. `birds 2021.pdf`"
     )
     waiting_for, _ = ask(agent, alice, "the first one", history=chat(UNNAMED[0], gone.text))
     assert waiting_for.text == STILL_PROCESSING
@@ -282,7 +283,7 @@ def test_a_document_is_not_guessed_from_a_piece_of_its_name(
     for name in ("thesis.pdf", "particles.pdf"):
         add(alice, Piece("Sparrows."), filename=name)
     asked = ask(agent, alice, question)[0].text
-    assert asked == "Which document do you mean?\n\n- `particles.pdf`\n- `thesis.pdf`"
+    assert asked == "Which document do you mean?\n\n1. `particles.pdf`\n2. `thesis.pdf`"
     assert scripted_llm.calls == []
 
 

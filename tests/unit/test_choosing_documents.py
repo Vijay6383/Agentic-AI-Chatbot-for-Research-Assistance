@@ -11,6 +11,7 @@ from research_assistant.agent.which_document import (
     choose,
     names_to_tell,
     shown_name,
+    which_one,
 )
 from research_assistant.summaries.replies import DOCUMENT_DELETED
 
@@ -49,7 +50,7 @@ def test_the_very_name_wins_over_names_that_contain_it():
     for name in ("notes.txt", "notes.md"):
         chosen = choose(documents, [name])
         assert not isinstance(chosen, str) and [d.filename for d in chosen] == [name]
-    assert choose(documents, ["notes"]) == f"{WHICH_ONE}\n\n- `notes.txt`\n- `notes.md`"
+    assert choose(documents, ["notes"]) == f"{WHICH_ONE}\n\n1. `notes.txt`\n2. `notes.md`"
 
 
 @pytest.mark.parametrize(
@@ -103,12 +104,57 @@ def test_a_name_that_fits_nothing_means_the_only_document():
     for names in (["thesis"], [], ["", " "]):
         assert choose(documents, names) == [only]
     # Of two that are named one is not there, so a comparison is not what the person wants.
-    assert choose(documents, ["handbook", "thesis"]) == f"{WHICH_ONES}\n\n- `Handbook.md`"
+    assert choose(documents, ["handbook", "thesis"]) == f"{WHICH_ONES}\n\n1. `Handbook.md`"
 
 
-def test_at_most_ten_names_are_listed():
-    said = choose(ready(*(f"{n}.pdf" for n in range(12))), [])
-    assert isinstance(said, str) and said.count("\n- ") == 10
+def test_ten_names_are_listed_and_how_many_more_there_are():
+    said = choose(ready(*(f"{n}.pdf" for n in range(14))), [])
+    assert isinstance(said, str)
+    assert said.splitlines()[2:] == [
+        *(f"{place}. `{place - 1}.pdf`" for place in range(1, 11)),
+        "",  # without it the line would belong to the tenth name
+        "... and 4 more. You can also write the name.",
+    ]
+    ten = choose(ready(*(f"{n}.pdf" for n in range(10))), [])
+    assert isinstance(ten, str) and ten.endswith("\n10. `9.pdf`")
+
+
+@pytest.mark.parametrize(
+    ("part", "filename"),
+    [
+        ("later", "collateral.pdf"),
+        ("fine", "refinement notes.md"),
+        ("right", "copyright.pdf"),
+        ("book", "handbook.md"),
+        ("report 1", "report 10.pdf"),
+        ("202", "costs 2021.pdf"),
+        ("to me", "customer.pdf"),
+        ("for the", "fort hero.md"),
+    ],
+)
+def test_a_part_of_a_name_begins_a_word_and_a_number_is_a_whole_one(part: str, filename: str):
+    documents = ready("other.pdf", filename)
+    assert choose(documents, [part]) == which_one(documents)
+
+
+@pytest.mark.parametrize(
+    ("part", "filename"),
+    [
+        ("handbook", "LibraryHandbook.pdf"),
+        ("Report", "PDFReport.docx"),
+        ("news", "The newspaper archive.pdf"),
+        ("2021", "birds2021_final.pdf"),
+        ("birds 2021", "MyBirds2021final.pdf"),
+        ("论文", "我的论文2024.pdf"),  # it has no spaces between its words
+        (
+            "\u0438\u0441\u0442\u043e\u0440",
+            "\u041c\u043e\u044f\u0418\u0441\u0442\u043e\u0440\u0438\u044f.docx",
+        ),
+    ],
+)
+def test_words_of_a_name_are_found_without_spaces_between_them(part: str, filename: str):
+    documents = ready("other.pdf", filename)
+    assert choose(documents, [part]) == documents[1:]
 
 
 def test_more_than_three_are_too_many():
@@ -126,7 +172,7 @@ def test_the_only_ready_document_is_not_taken_for_one_that_is_still_processed(na
     """Whoever has just added a document most likely means that one."""
     documents = [processed("new.pdf"), *ready("old.pdf")]
     assert choose(documents, names) == (
-        f"{WHICH_ONE}\n\n- `new.pdf` (still being processed)\n- `old.pdf`"
+        f"{WHICH_ONE}\n\n1. `new.pdf` (still being processed)\n2. `old.pdf`"
     )
     assert choose(documents, ["old"]) == documents[1:]
     assert choose(documents, ["new"]) == STILL_PROCESSING
@@ -136,7 +182,7 @@ def test_the_only_ready_document_is_not_taken_for_one_that_is_still_processed(na
 def test_a_name_that_fits_a_ready_document_and_one_still_processed_is_not_clear():
     documents = [processed("Report 2024.pdf"), *ready("Report 2023.pdf", "notes.md")]
     assert choose(documents, ["report"]) == (
-        f"{WHICH_ONE}\n\n- `Report 2024.pdf` (still being processed)\n- `Report 2023.pdf`"
+        f"{WHICH_ONE}\n\n1. `Report 2024.pdf` (still being processed)\n2. `Report 2023.pdf`"
     )
     assert choose(documents, ["report 2023"]) == documents[1:2]
 

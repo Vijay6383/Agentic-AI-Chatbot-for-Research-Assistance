@@ -47,6 +47,10 @@ def names(
         ("2.", "buoy-report.md"),
         ("#2", "buoy-report.md"),
         ("number two", "buoy-report.md"),
+        ("number one", "garden.md"),
+        ("OK, the garden", "garden.md"),
+        ("the garden then", "garden.md"),
+        ("Okay, maybe the garden then.", "garden.md"),
         ("the 2nd document, please", "buoy-report.md"),
         ("first", "garden.md"),
         ("The first one.", "garden.md"),
@@ -57,6 +61,81 @@ def names(
 )
 def test_a_name_a_part_of_it_or_its_place_means_a_document(answer: str, expected: str):
     assert names(answer, THREE) == [expected]
+
+
+PAPERS = ("Paper 3 - Lee.pdf", "Paper 2 - Smith.pdf", "Paper 1 - Jones.pdf")
+REPORTS = ("report 3.pdf", "report 2.pdf", "report 1.pdf")
+
+
+@pytest.mark.parametrize("in_order", [False, True], ids=["newest first", "the other way round"])
+@pytest.mark.parametrize(
+    ("shown", "answer", "expected"),
+    [
+        (PAPERS, "paper 1", "Paper 1 - Jones.pdf"),
+        (PAPERS, "Paper 3", "Paper 3 - Lee.pdf"),
+        (PAPERS, "I mean paper number three, please", "Paper 3 - Lee.pdf"),
+        (PAPERS, "the paper 2 document", "Paper 2 - Smith.pdf"),
+        (("Report 2 final.docx", "Report 1 final.docx"), "report 1", "Report 1 final.docx"),
+        (("Annual report 2.pdf", "Annual report 1.pdf"), "report 1", "Annual report 1.pdf"),
+        (
+            ("second report 2024.pdf", "first report 2024.pdf"),
+            "the first report",
+            "first report 2024.pdf",
+        ),
+        (REPORTS, "report number 1", "report 1.pdf"),
+        (REPORTS, "Report no. 1", "report 1.pdf"),
+        (REPORTS, "report #1", "report 1.pdf"),
+        (REPORTS, "report one", None),  # "the garden one" is no number
+        (("Paper 10 - Lee.pdf", "Paper 1 - Jones.pdf"), "paper 1", "Paper 1 - Jones.pdf"),
+    ],
+)
+def test_a_number_in_a_name_is_no_place(
+    shown: tuple[str, ...], answer: str, expected: str | None, in_order: bool
+):
+    documents = ready(*(reversed(shown) if in_order else shown))
+    found = names(answer, documents)
+    assert found == ([expected] if expected else [document.filename for document in documents])
+
+
+def test_a_number_in_a_name_is_no_place_either_when_the_name_is_not_shown():
+    """Ten are shown, the newest first, so with fourteen the first ones are not."""
+    documents = ready(*(f"Paper {number} - Lee.pdf" for number in range(14, 0, -1)))
+    assert names("paper 1", documents) == ["Paper 1 - Lee.pdf"]
+    assert names("paper 14", documents) == names("1", documents) == ["Paper 14 - Lee.pdf"]
+
+
+def test_a_part_of_one_name_does_not_win_over_another_whole_name():
+    documents = ready("Notes on the thesis.pdf", "Thesis.pdf", "budget.md")
+    assert names("the thesis", documents) == ["Notes on the thesis.pdf", "Thesis.pdf"]
+    assert names("thesis", documents) == ["Thesis.pdf"]
+
+
+def test_a_number_alone_is_the_one_in_front_of_the_name():
+    chapters = ready("chapter 3.pdf", "chapter 2.pdf", "chapter 1.pdf")
+    for answer in (
+        "1",
+        "1.",
+        "number one",
+        "No. 1",
+        "the first",
+        "1. chapter 3.pdf",
+        "1. `chapter 3.pdf`",
+    ):
+        assert names(answer, chapters) == ["chapter 3.pdf"]
+
+
+def test_the_line_that_says_how_many_more_is_no_place():
+    documents = ready(*(f"{word}.pdf" for word in "a b c d e f g h i j k l m n".split()))
+    assert names("the last one", documents) == ["j.pdf"]
+    assert names("11", documents) is None and names("4 more", documents) is None
+    assert names("k", documents) == ["k.pdf"]
+
+
+@pytest.mark.parametrize("answer", ["later", "fine", "right", "book"])
+def test_the_middle_of_a_word_is_no_part_of_a_name(answer: str):
+    documents = ready("collateral.pdf", "refinement notes.md", "copyright.pdf", "handbook.md")
+    assert names(answer, documents) is None
+    assert names("handbook", ready("LibraryHandbook.pdf", "b.pdf")) == ["LibraryHandbook.pdf"]
 
 
 @pytest.mark.parametrize(
@@ -99,6 +178,8 @@ def test_the_same_with_two_documents(answer: str, expected: str | None):
         "this one",
         "the one",
         "the new one",
+        "ok then",
+        "Summarize the garden",
         "the other one",
         "Which ones are there?",
         "Thank you!",
@@ -195,7 +276,7 @@ def test_the_list_can_hold_names_of_every_kind():
     "last_answer",
     [
         "The garden is described in garden.md [1].",
-        "Which documents do you mean?\n\n- `garden.md`\n- `buoy-report.md`",  # for a comparison
+        "Which documents do you mean?\n\n1. `garden.md`\n2. `buoy-report.md`",  # for a comparison
         "",
     ],
 )

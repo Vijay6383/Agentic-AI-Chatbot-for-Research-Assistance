@@ -3,8 +3,9 @@ told to the model and recognized, what is asked when it is not clear, and what t
 
 import re
 import unicodedata
-from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cached_property
+from itertools import accumulate
 from uuid import UUID
 
 from sqlalchemy import select
@@ -33,6 +34,14 @@ class Named:
     id: UUID
     filename: str
     is_ready: bool
+
+    @cached_property
+    def forms(self) -> tuple[str, ...]:
+        return _forms(self.filename)
+
+    @cached_property
+    def words(self) -> list[str]:
+        return _words(self.filename)
 
 
 def documents_to_choose(user_id: UUID, document_ids: list[UUID] | None) -> list[Named]:
@@ -84,9 +93,11 @@ def choose(documents: list[Named], names: list[str]) -> list[Named] | str:
 def which_one(documents: list[Named], asked: str = WHICH_ONE) -> str:
     """The question which of these documents is meant. ``meant_by`` reads the answer to it."""
     shown = [
-        f"- {shown_name(d.filename)}" + (" (still being processed)" if not d.is_ready else "")
-        for d in documents[:MAX_NAMES]
+        f"{place}. {shown_name(d.filename)}" + ("" if d.is_ready else " (still being processed)")
+        for place, d in enumerate(documents[:MAX_NAMES], start=1)
     ]
+    if more := len(documents) - len(shown):
+        shown += ["", f"... and {more} more. You can also write the name."]
     return "\n".join([asked, "", *shown])
 
 
@@ -96,41 +107,64 @@ def _fitting(name: str, documents: list[Named]) -> list[Named]:
 
 
 def _with_this_name(name: str, documents: list[Named]) -> list[Named]:
-    """The documents with this very name, as the model reads it; when there are none, with the
-    same name but for case and spaces, then the ending, and then everything but its letters."""
-    same: list[Callable[[str], str]] = [without_marks, _plain, _without_ending, _only_letters]
-    for form in same:
-        if form(name) and (found := [d for d in documents if form(d.filename) == form(name)]):
+    for number, form in enumerate(_forms(name)):
+        if form and (found := [d for d in documents if d.forms[number] == form]):
             return found
     return []
 
 
-def _containing(name: str, documents: list[Named]) -> list[Named]:
-    part, letters = _without_ending(name), _only_letters(name)
-    if not part:
-        return []
-    found = [d for d in documents if part in _plain(d.filename)]
-    if not found and letters:  # "library handbook" for "library-handbook.md"
-        found = [d for d in documents if letters in _only_letters(d.filename)]
-    return found
-
-
-def _plain(name: str) -> str:
-    """Without case and spaces, and with one form for each letter (a Mac writes "é" as two) and
-    for every dash."""
-    letters = unicodedata.normalize("NFKC", without_marks(name).casefold())
+def _forms(name: str) -> tuple[str, ...]:
+    """The name as the model reads it; then without regard to case and spaces, and with one form
+    for each letter (a Mac writes "é" as two) and for every dash; then without its ending; and then
+    only its letters and digits. Names are the same when one of these is, and the first counts."""
+    told = without_marks(name)
+    letters = unicodedata.normalize("NFKC", told.casefold())
     letters = "".join("-" if unicodedata.category(c) == "Pd" else c for c in letters)
-    return "".join(letters.split())
+    plain = "".join(letters.split())
+    without_ending = plain.removesuffix(_ending(plain))
+    return told, plain, without_ending, "".join(c for c in without_ending if c.isalnum())
 
 
-def _without_ending(name: str) -> str:
-    plain = _plain(name)
-    return next((plain.removesuffix(e) for e in KNOWN_ENDINGS if plain.endswith(e)), plain)
+def _ending(name: str) -> str:
+    return next((ending for ending in KNOWN_ENDINGS if name.casefold().endswith(ending)), "")
 
 
-def _only_letters(name: str) -> str:
-    """The letters and digits of a name without its ending."""
-    return "".join(c for c in _without_ending(name) if c.isalnum())
+def _containing(name: str, documents: list[Named], *, whole: bool = False) -> list[Named]:
+    """The documents with this part in their name. "Later" is not in "collateral.pdf": each word
+    has to begin where one begins in the name. A number is a whole one, and with ``whole`` the
+    last word is too."""
+    name = name.strip()
+    said = _words(name[: len(name) - len(_ending(name))])
+    if not said:
+        return []
+    part, offsets = "".join(said), list(accumulate(map(len, said[:-1]), initial=0))
+    whole = whole or part[-1].isdigit()
+
+    def holds(words: list[str]) -> bool:
+        text, begins = "".join(words), set(accumulate(map(len, words), initial=0))
+        return any(
+            text.startswith(part, at)
+            and begins.issuperset(at + offset for offset in offsets)
+            and (not whole or at + len(part) in begins)
+            for at in begins
+        )
+
+    return [document for document in documents if holds(document.words)]
+
+
+def _words(name: str) -> list[str]:
+    """The words and numbers in a name, in small letters: "LibraryHandbook2024" has three. Where a
+    script has no spaces between its words, each letter counts as one."""
+    text = unicodedata.normalize("NFKC", without_marks(name).replace("(ref. ", "("))
+    spaced = []
+    for before, letter, after in zip(f" {text}", text, f"{text[1:]} ", strict=False):
+        is_new = (
+            letter.isdigit() != before.isdigit()
+            or (letter.isupper() and (before.islower() or after.islower()))
+            or unicodedata.east_asian_width(letter) in "WF"
+        )
+        spaced.append(" " * is_new + (letter if letter.isalnum() else " "))
+    return "".join(spaced).casefold().split()
 
 
 def shown_name(filename: str) -> str:
@@ -142,31 +176,39 @@ def shown_name(filename: str) -> str:
 # ---- the answer to the question ------------------------------------------------------------------
 
 LONGEST_ANSWER = 300  # characters; a file name has at most 200
-_LISTED = re.compile(r"^- (`[^`]*`)", re.MULTILINE)
+_LISTED = re.compile(r"^\d+\. (`[^`]*`)", re.MULTILINE)
 _PUNCTUATION = " \t\n.,;:!?()[]#*-\"'`\u2018\u2019\u201c\u201d\u201e\u00ab\u00bb\u2013\u2014"
 
 # These stand around the name in an answer: "I mean the garden file, please".
 _AROUND = frozenset(
-    "the this that my our a i mean meant think just its it's is it no yes oh sorry please thanks "
-    "document doc file one called named number".split()
+    "the this that my our a i mean meant think just its it's is it no yes oh ok okay sorry maybe "
+    "then please thanks document doc file one called named number".split()
 )
 _KINDS = frozenset(KINDS)  # "the garden report", when it is called garden.md
-_MOST_AROUND = 8  # on each side; each one more is a beginning or an end more to look at
 # Words of other answers. A name can hold them, but such an answer does not mean it.
 _OTHER_ANSWERS = _AROUND | frozenset(
     "all any both each either every everything neither none nothing other another same new newest "
-    "latest old oldest recent big small long short ok okay yeah nope not never mind nevermind stop "
-    "cancel wait maybe sure hi hello hey you thank what which why who how when where do don't know "
+    "latest old oldest recent big small long short yeah nope not never mind nevermind stop "
+    "cancel wait sure hi hello hey you thank what which why who how when where do don't know "
     "idea and or of them".split()
 )
+_NUMBERS = {
+    word: number
+    for number, word in enumerate("one two three four five six seven eight nine ten".split(), 1)
+}
 _PLACES = {
     word: place
-    for place, words in enumerate(
-        ("first", "second two", "third three", "fourth four", "fifth five", "sixth six",
-         "seventh seven", "eighth eight", "ninth nine", "tenth ten"), start=1,
+    for place, word in enumerate(
+        "first second third fourth fifth sixth seventh eighth ninth tenth".split(), 1
     )
-    for word in words.split()
-}  # fmt: skip
+}
+# "Number one", "no. 1" and "#1". Without that word "one" is no number: "the garden one".
+_NUMBERED = re.compile(
+    rf"(?:\bnumber\s|#)\s*({'|'.join(_NUMBERS)})\b|\b({'|'.join(list(_NUMBERS)[1:])})\b"
+    r"|(?:\bnumber\b|\bn[or]\b\.?|#)\s*(\d+)",
+    re.IGNORECASE,
+)
+_IN_THE_LIST = re.compile(r"\d{1,2}[.)]")  # "2. garden.md", copied
 
 
 def meant_by(answer: str, asked: str, documents: list[Named]) -> list[Named] | None:
@@ -183,17 +225,19 @@ def meant_by(answer: str, asked: str, documents: list[Named]) -> list[Named] | N
 
 
 def _said(phrases: list[str], shown: list[Named], others: list[Named]) -> list[Named]:
-    """A whole name comes first, then a place in the list, and then a part of a name."""
-    for phrase in phrases:
-        if found := _with_this_name(phrase, [*shown, *others]):
+    """The longest phrase that means something decides: in "paper 1" the number belongs to the
+    name. It can be a whole name, a place in the list, or a part of a name. When there is a part
+    of one name and in it another whole name, it can be both: "the thesis"."""
+    every = [*shown, *others]
+    for number, phrase in enumerate(phrases):
+        if found := _with_this_name(phrase, every):
             return found
-    for phrase in phrases:
         if place := _place(phrase, len(shown)):
             return [shown[place - 1]]
-    for documents in (shown, others):
-        for phrase in phrases:
-            if found := _with_this_part(phrase, documents):
-                return found
+        if found := _with_this_part(phrase, shown) or _with_this_part(phrase, others):
+            shorter = (_with_this_name(phrase, every) for phrase in phrases[number:])
+            whole = next(filter(None, shorter), [])
+            return [*found, *(document for document in whole if document not in found)]
     return []
 
 
@@ -202,18 +246,26 @@ def _phrases(answer: str) -> list[str]:
     around it, because these can belong to the name."""
     words = answer.split()
     first = _count_around(words)
+    if not first and words and _IN_THE_LIST.fullmatch(words[0]):
+        first = 1
     last = len(words) - _count_around(words[::-1])
     parts = [words[i:j] for i in range(first + 1) for j in range(last, len(words) + 1) if i < j]
     parts.sort(key=len, reverse=True)
-    texts = [
-        text for part in parts for text in (" ".join(part), " ".join(part).strip(_PUNCTUATION))
-    ]
-    return list(dict.fromkeys(text for text in texts if text))
+    phrases = []
+    for part in parts:
+        text = " ".join(part)
+        phrases += [text, text.strip(_PUNCTUATION), _NUMBERED.sub(_as_digits, text)]
+    return list(dict.fromkeys(phrase for phrase in phrases if phrase))
+
+
+def _as_digits(number: re.Match[str]) -> str:
+    said = number[number.lastindex or 0]
+    return str(_NUMBERS.get(said.casefold(), said))
 
 
 def _count_around(words: list[str]) -> int:
     """How many of these words, from the first on, can be left out."""
-    can_go = [not word or word in _AROUND | _KINDS for word in map(_bare, words[:_MOST_AROUND])]
+    can_go = [not word or word in _AROUND | _KINDS for word in map(_bare, words)]
     return [*can_go, False].index(False)
 
 
@@ -230,30 +282,10 @@ def _place(phrase: str, count: int) -> int | None:
 
 
 def _with_this_part(phrase: str, documents: list[Named]) -> list[Named]:
-    """The documents whose name contains the phrase, unless that is an accident: "the article" is
-    not in "particles.pdf", nor "to me" in "customer.pdf"."""
-    if all(_bare(word) in _OTHER_ANSWERS for word in phrase.split()):
+    """The documents whose name contains the phrase. Alone, a short word has to be a whole one, and
+    "text" does not mean the textbook."""
+    words = [_bare(word) for word in phrase.split()]
+    if all(word in _OTHER_ANSWERS for word in words):
         return []
-    said = _words(phrase)
-    return [
-        document
-        for document in _containing(phrase, documents)
-        if _is_no_accident(said, _words(document.filename))
-    ]
-
-
-def _is_no_accident(said: list[str], of_name: list[str]) -> bool:
-    if len(said) == 1 and len(said[0]) > 3 and said[0] not in _KINDS:
-        return True  # "book" for the handbook
-    if len(said) == 1:
-        return said[0] in of_name
-    # "birds 2021" for "birds-2021.pdf", and for "birds2021.pdf"
-    return all(_begins(word, of_name) for word in said) or _begins("".join(said), of_name)
-
-
-def _begins(part: str, of_name: list[str]) -> bool:
-    return any(word.startswith(part) for word in of_name)
-
-
-def _words(text: str) -> list[str]:
-    return re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", text).casefold())
+    whole = len(words) == 1 and (len(words[0]) <= 3 or words[0] in _KINDS)
+    return _containing(phrase, documents, whole=whole)
