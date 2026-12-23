@@ -296,18 +296,29 @@ def test_without_a_source_words_wait_until_the_reply_is_long_enough():
     assert "".join(sent) == text and len(sent[0]) >= 299 and len(sent) > 10
     first, *others = streamed("The rate was 0.1 [1], after a short search.", after=300)
     assert first.startswith("The rate was 0.1 [1]") and len(others) > 5
-    assert streamed("As `x [1]` and [7] say.", after=300) == []
+    for size in range(1, 40):  # also when the words so far end with the last backtick
+        assert streamed("As `x [1]` and `[2]` and [7] say.", after=300, size=size) == []
 
 
-def test_a_long_text_that_begins_with_the_sentence_waits_for_a_source():
-    assert streamed(f"{NOT_FOUND} But in general " + "word " * 100, after=300) == []
+SORRY = "I'm sorry, but the provided documents do not cover this question."
+
+
+@pytest.mark.parametrize("sentence", [NOT_FOUND, SORRY, f"It is a method. {SORRY}"])
+@pytest.mark.parametrize("size", [1, 3, 1000])
+def test_a_long_text_that_says_not_found_waits_for_a_source(sentence: str, size: int):
+    text = f"{sentence} But in general " + "word " * 100
+    assert finish(text, BOTH, {PAGE}, only_weak=False).label == "not_found"
+    assert streamed(text, after=300, size=size) == []
+    assert "".join(streamed(f"{text}[1].", after=300, size=size)) == f"{text}[1]."
 
 
 @pytest.mark.parametrize("words", ["word ", "x[2] ", "[7] ", "  ", "`[2]` "])
-def test_held_words_are_not_read_again_for_each_piece(words: str):
+@pytest.mark.parametrize("start", ["", SORRY])
+def test_held_words_are_not_read_again_for_each_piece(start: str, words: str):
     def seconds(length: int) -> float:
+        text = (start + words * length)[:length]
         started = time.perf_counter()
-        assert streamed((words * length)[:length], only_weak=True, size=4) == []
+        assert streamed(text, only_weak=not start, after=300, size=4) == []
         return time.perf_counter() - started
 
     small, large = min(seconds(6_000) for _ in range(3)), min(seconds(48_000) for _ in range(2))

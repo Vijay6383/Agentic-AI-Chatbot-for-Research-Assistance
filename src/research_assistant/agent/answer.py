@@ -112,8 +112,8 @@ class AnswerStream:
         after: int | None,
     ) -> None:
         """The words are passed on once they cite one of ``numbers``, or when ``after`` characters
-        have come and they do not begin like the fixed sentence. With None only a source counts.
-        ``only_weak``: as in ``finish``."""
+        have come that neither begin like the fixed sentence nor hold it. With None only a source
+        counts. ``only_weak``: as in ``finish``."""
         self._send = send
         self._numbers = numbers
         self._only_weak = only_weak
@@ -133,7 +133,7 @@ class AnswerStream:
         self._length += len(text)
         if len(self._start) < _MOST_LETTERS:
             self._start += _only_letters(text)
-        if not self._is_long_enough() and not self._cites(self._held, text):
+        if not self._is_long_enough(self._held) and not self._cites(self._held, text):
             return
         words, self._held = "".join(self._held), None
         if self._only_weak:
@@ -147,11 +147,16 @@ class AnswerStream:
         if self._held is None:
             self._pass_on(self._sanitizer.close())
 
-    def _is_long_enough(self) -> bool:
+    def _is_long_enough(self, held: list[str]) -> bool:
         if self._after is None or self._length < self._after:
             return False
         start = self._start.replace("dont", "donot")
-        return not any(s.startswith(start) or start.startswith(s) for s in _LETTERS)
+        if any(s.startswith(start) or start.startswith(s) for s in _LETTERS):
+            return False
+        # All held words are read here, but only once: they are passed on now, or never for this.
+        if says_not_found("".join(held)):
+            self._after = None
+        return self._after is not None
 
     def _cites(self, held: list[str], new: str) -> bool:
         """Whether a source is cited. All held words are read for that, since what is code can
@@ -161,8 +166,9 @@ class AnswerStream:
             return False
         self._is_new_bracket = False
         self._read_at = self._length * 5 // 4
-        # With one backtick more, a piece of code that is still open is read as code.
-        return bool(check_citations("".join(held) + "`", self._numbers).used)
+        # With one backtick more, a piece of code that is still open is read as code. The space
+        # keeps it apart from one that has just ended a piece.
+        return bool(check_citations("".join(held) + " `", self._numbers).used)
 
     def _pass_on(self, words: str) -> None:
         if words:
