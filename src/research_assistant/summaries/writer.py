@@ -4,6 +4,9 @@ about each, and then makes one text of these.
 The window of a local model holds a prompt and its answer in 8,192 tokens, and Ollama cuts a
 longer prompt without a word. So a part has a fixed size, and the more parts there are, the
 shorter the text about each has to be.
+
+A summary covers the whole document, whatever the model does: the beginning, the middle and the
+end are summed up one by one, and a reply that is a copy of what the model read is not taken.
 """
 
 import secrets
@@ -11,6 +14,7 @@ from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, replace
 from functools import partial
+from itertools import pairwise
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import (
@@ -22,53 +26,60 @@ from langchain_core.messages import (
 )
 
 from research_assistant.agent.answer import (
-    CUT_OFF_NOTE,
     EMPTY_ANSWER_MESSAGE,
     clean,
     was_cut_off,
 )
-from research_assistant.agent.citations import MAX_SOURCE_NUMBER, check_citations
+from research_assistant.agent.citations import (
+    MAX_SOURCE_NUMBER,
+    CheckedAnswer,
+    check_citations,
+)
 from research_assistant.agent.evidence import Counter, document_place
 from research_assistant.agent.model_call import Patience
 from research_assistant.agent.prompts import (
     CITE_AGAIN,
     combine_summaries,
     cut_to_tokens,
+    say_what_it_is_about,
     source_block,
     summarize_sources,
     summarizing_prompt,
 )
 from research_assistant.errors import UserFacingError
+from research_assistant.summaries.statements import (
+    Passage,
+    Written,
+    first_statements,
+    numbered_anew,
+    whole_statements,
+    with_numbers_from,
+    without_bullets,
+)
 
 SUMMARY_WORDS = 300
+SUMMARY_LINES = 15  # after the first sentence
+LONGEST_SUMMARY = 20  # lines; what is longer is a copy
+_TOKENS_OF_A_LINE = 50
 COMBINED_TOKENS = 4500  # of the texts about all parts together, when they are combined
-PART_TEXT_TOKENS = 450  # of the text about one part, when there are few
+PART_TEXT_TOKENS = 450  # of the text about one part, when there are few,
+_LEAST_PART_TEXT_TOKENS = 60  # and when there are many: one statement
 _WORDS_FOR_A_TOKEN = 0.6  # source numbers count too
 _PART_HEADING_TOKENS = 10
 
 
 @dataclass(frozen=True)
-class Passage:
-    """A piece of the document that a summary can cite."""
+class _Reply:
+    """What the model said, cleaned. The numbers in it are those that the model read."""
 
-    chunk_id: str
-    kind: str
-    text: str
-    page_start: int | None
-    page_end: int | None
-    section: str | None
-    label: str | None
-
-
-@dataclass(frozen=True)
-class Written:
-    text: str
-    cited: list[Passage]  # the first one is [1] in the text
+    checked: CheckedAnswer
+    was_cut_off: bool
 
 
 def tokens_for_part(parts: int) -> int:
     """The longest text about one of so many parts."""
-    return min(PART_TEXT_TOKENS, COMBINED_TOKENS // parts - _PART_HEADING_TOKENS)
+    room = COMBINED_TOKENS // parts - _PART_HEADING_TOKENS
+    return max(_LEAST_PART_TEXT_TOKENS, min(PART_TEXT_TOKENS, room))
 
 
 class Writer:
@@ -98,34 +109,89 @@ class Writer:
         text = cut_to_tokens(passage.text, self._count(passage.text) - too_many, self._count)
         return replace(passage, text=text)
 
+    def whole(self, passages: list[Passage]) -> Written:
+        """The summary of a document of one part. When that ends in a copy, the document is read
+        in three parts."""
+        reply, numbered = self._read_sources(passages, 1, 1)
+        if not self._is_too_long(reply, LONGEST_SUMMARY):
+            return numbered_anew(reply.checked, numbered)
+        thirds = _in_thirds(passages)
+        return self.combined(
+            [
+                self.about_part(third, part, len(thirds))
+                for part, third in enumerate(thirds, start=1)
+            ]
+        )
+
     def about_part(self, passages: list[Passage], part: int, parts: int) -> Written:
-        """A text about one part of the document; when it is the only one, the whole summary."""
-        words = SUMMARY_WORDS if parts == 1 else int(tokens_for_part(parts) * _WORDS_FOR_A_TOKEN)
-        numbered = dict(enumerate(passages, start=1))
-        sources = "\n\n".join(self._source(number, p) for number, p in numbered.items())
-        task = summarize_sources(sources, words, part, parts)
-        return self._write(task, numbered, is_whole=parts == 1)
+        """A text about one part of the document."""
+        reply, numbered = self._read_sources(passages, part, parts)
+        return numbered_anew(reply.checked, numbered)
 
     def combined(self, parts: list[Written]) -> Written:
-        """One summary of the texts about all parts."""
-        room, most = tokens_for_part(len(parts)), max(1, MAX_SOURCE_NUMBER // len(parts))
+        """One summary of the texts about all parts. From all of them at once qwen3:8b often wrote
+        about the first few only, or copied them line by line until it was cut off."""
+        thirds = _in_thirds(list(enumerate(parts, start=1)))
+        texts, cited = [], list[Passage]()
+        for third in thirds:
+            written = self._about_third(dict(third), len(parts), len(thirds))
+            texts.append(with_numbers_from(len(cited) + 1, written))
+            cited += written.cited
+        statements = "\n".join(texts)
+        about = self._what_it_is_about(statements)
+        return Written(f"{about}\n\n{statements}" if about else statements, cited)
+
+    def _about_third(self, texts: dict[int, Written], parts: int, thirds: int) -> Written:
+        """What matters most in the texts about these parts. A copy of them is not taken: the
+        model is asked once more, with so few statements that a copy is short enough too. When
+        that fails as well, the first statements about each part have to do."""
+        lines, most = SUMMARY_LINES // thirds, LONGEST_SUMMARY // thirds
+        for to_read in (texts, self._first(texts, most)):
+            read, numbered = self._numbered(to_read, parts)
+            reply = self._ask(combine_summaries(read, parts, lines, self._key), numbered)
+            if reply.checked.used and not self._is_too_long(reply, most):
+                break
+        else:
+            read, numbered = self._numbered(self._first(texts, lines), parts)
+            reply = _Reply(clean("\n".join(read.values()), set(numbered), set()), False)
+        # Together the thirds have no number that is too high for a source.
+        return numbered_anew(reply.checked, numbered, MAX_SOURCE_NUMBER // thirds)
+
+    def _first(self, texts: dict[int, Written], most: int) -> dict[int, Written]:
+        return first_statements(texts, most, 2 * _TOKENS_OF_A_LINE, self._count)
+
+    def _numbered(
+        self, texts: dict[int, Written], parts: int
+    ) -> tuple[dict[int, str], dict[int, Passage]]:
+        """The texts about some of the ``parts`` as the model reads them, and the sources by their
+        numbers, which are different ones in each text."""
+        room = min(tokens_for_part(parts), COMBINED_TOKENS // len(texts) - _PART_HEADING_TOKENS)
+        most = max(1, MAX_SOURCE_NUMBER // len(texts))
         numbered: dict[int, Passage] = {}
-        texts = []
-        for part in parts:
-            text = self._whole_lines(part.text, room)  # it may be longer than asked
-            used = check_citations(text, set(range(1, len(part.cited) + 1))).used
+        read = {}
+        for part, written in texts.items():
+            text = whole_statements(written.text, room, self._count)  # it may be longer than asked
+            used = check_citations(text, set(range(1, len(written.cited) + 1))).used
             kept = used[: min(most, MAX_SOURCE_NUMBER - len(numbered))]
             new = {old: number for number, old in enumerate(kept, start=len(numbered) + 1)}
-            texts.append(check_citations(text, set(kept), new).text)
-            numbered |= {new[old]: part.cited[old - 1] for old in kept}
-        task = combine_summaries(texts, SUMMARY_WORDS, self._key)
-        return self._write(task, numbered, is_whole=True)
+            read[part] = check_citations(text, set(kept), new).text
+            numbered |= {new[old]: written.cited[old - 1] for old in kept}
+        return read, numbered
 
-    def _whole_lines(self, text: str, room: int) -> str:
-        """The statements that fit, each on its line. A torn one can be wrong: "15 …" is not the
-        "153,000 crowns" that it was."""
-        cut = cut_to_tokens(text, room, self._count)
-        return cut if cut == text else cut.rpartition("\n")[0] or cut
+    def _what_it_is_about(self, statements: str) -> str:
+        """The first sentence of the summary, without a source. Empty when the model gives none."""
+        without_numbers = check_citations(statements, set()).text
+        reply = self._ask(say_what_it_is_about(without_numbers, self._key), {})
+        first_line = without_bullets(reply.checked.text).partition("\n")[0].strip()
+        is_copied = first_line in without_bullets(without_numbers)
+        return "" if is_copied or self._count(first_line) > 2 * _TOKENS_OF_A_LINE else first_line
+
+    def _is_too_long(self, reply: _Reply, most: int) -> bool:
+        """Whether it has more than ``most`` lines, or as many tokens, or never came to its end."""
+        text = reply.checked.text
+        lines = sum(bool(line.strip()) for line in text.splitlines())
+        too_long = lines > most or self._count(text) > most * _TOKENS_OF_A_LINE
+        return reply.was_cut_off or too_long
 
     def _source(self, number: int, passage: Passage) -> str:
         place = document_place(
@@ -133,31 +199,30 @@ class Writer:
         )
         return source_block(number, place, passage.text, self._key)
 
-    def _write(self, task: str, numbered: dict[int, Passage], *, is_whole: bool) -> Written:
-        """The model's text, cleaned, with its source numbers from 1 in the order in which they
-        appear. One that cites nothing is asked for once more; the last that is not empty is then
-        taken as it is."""
-        messages: list[BaseMessage] = [
-            SystemMessage(summarizing_prompt(self._key)),
-            HumanMessage(task),
-        ]
-        usable = None
-        for _ in range(2):
-            reply = self._patience.ask(partial(self._read, messages))
-            checked = clean(reply.text, set(numbered), set())
-            if checked.text:
-                usable = checked, was_cut_off(reply)
-                messages = [*messages, AIMessage(checked.text), HumanMessage(CITE_AGAIN)]
-            if checked.used or (checked.text and not numbered):
-                break
-        if usable is None:
+    def _read_sources(
+        self, passages: list[Passage], part: int, parts: int
+    ) -> tuple[_Reply, dict[int, Passage]]:
+        """What the model writes about these passages, and the passages by their numbers. A text
+        that cites nothing is asked for once more; the last that is not empty is then taken as it
+        is."""
+        words = SUMMARY_WORDS if parts == 1 else int(tokens_for_part(parts) * _WORDS_FOR_A_TOKEN)
+        numbered = dict(enumerate(passages, start=1))
+        sources = "\n\n".join(self._source(number, p) for number, p in numbered.items())
+        task = summarize_sources(sources, words, part, parts)
+        reply = self._ask(task, numbered)
+        if not reply.checked.used:
+            said = reply.checked.text
+            again = [AIMessage(said), HumanMessage(CITE_AGAIN)] if said else []
+            second = self._ask(task, numbered, *again)
+            reply = second if second.checked.text else reply
+        if not reply.checked.text:
             raise UserFacingError(EMPTY_ANSWER_MESSAGE, status=502)
-        checked, cut_off = usable
-        new = {old: number for number, old in enumerate(checked.used, start=1)}
-        text = check_citations(checked.text, set(numbered), new).text
-        if is_whole and cut_off:
-            text += CUT_OFF_NOTE
-        return Written(text, [numbered[old] for old in checked.used])
+        return reply, numbered
+
+    def _ask(self, task: str, numbered: dict[int, Passage], *more: BaseMessage) -> _Reply:
+        messages = [SystemMessage(summarizing_prompt(self._key)), HumanMessage(task), *more]
+        reply = self._patience.ask(partial(self._read, messages))
+        return _Reply(clean(reply.text, set(numbered), set()), was_cut_off(reply))
 
     def _read(self, messages: list[BaseMessage]) -> AIMessageChunk:
         self._check()
@@ -170,3 +235,10 @@ class Writer:
                 whole = piece if whole is None else whole + piece
         assert whole is not None  # a model that says nothing at all raises an error
         return whole
+
+
+def _in_thirds[T](items: list[T]) -> list[list[T]]:
+    """The beginning, the middle and the end. Of two or one, each on its own."""
+    count = min(3, len(items))
+    at = [round(number * len(items) / count) for number in range(count + 1)]
+    return [items[start:end] for start, end in pairwise(at)]

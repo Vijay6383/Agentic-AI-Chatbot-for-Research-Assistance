@@ -38,12 +38,8 @@ from research_assistant.errors import UserFacingError
 from research_assistant.jobs import queue
 from research_assistant.search.index import ChunkIndex, chunk_id
 from research_assistant.summaries.replies import end_replies, lock_summary
-from research_assistant.summaries.writer import (
-    Passage,
-    Writer,
-    Written,
-    tokens_for_part,
-)
+from research_assistant.summaries.statements import Passage, Written
+from research_assistant.summaries.writer import Writer, tokens_for_part
 
 PART_TOKENS = 3000
 TOKENS_FOR_A_PAGE = 400  # of a document that has no pages
@@ -262,7 +258,7 @@ class SummaryService:
             [replace(c, token_count=writer.tokens(passages[c.ordinal])) for c in work.chunks]
         )
         if len(parts) == 1:
-            return writer.about_part([passages[c.ordinal] for c in parts[0]], 1, 1)
+            return writer.whole([passages[c.ordinal] for c in parts[0]])
         finished = _still_good(work, parts)
         before, began = len(finished), time.monotonic()
         for number, part in enumerate(parts[before:], start=before + 1):

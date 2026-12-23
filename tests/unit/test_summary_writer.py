@@ -1,10 +1,14 @@
-"""What the model reads to make one summary of all parts, up to the longest document."""
+"""One summary of the texts about all parts of a document, up to the longest one, also with a
+model that does not do what it is asked."""
 
 import re
 import threading
+from collections.abc import Callable, Iterator
 from dataclasses import replace
+from typing import Any
 
 import pytest
+from langchain_core.messages import AIMessageChunk, BaseMessage
 
 from research_assistant.agent.evidence import make_counter
 from research_assistant.agent.llm import ScriptedLLM
@@ -13,7 +17,8 @@ from research_assistant.chunking.structural import chunk_structural
 from research_assistant.config import Settings
 from research_assistant.parsing.model import Block, ParsedDocument
 from research_assistant.summaries.service import PART_TOKENS, split_for_summary
-from research_assistant.summaries.writer import Passage, Writer, Written
+from research_assistant.summaries.statements import Passage, Written
+from research_assistant.summaries.writer import Writer
 
 LONGEST = Settings.model_json_schema()["properties"]["max_summary_tokens"]["maximum"]
 FIRST = (
@@ -31,13 +36,21 @@ def writer(llm: ScriptedLLM) -> Writer:
     return Writer(llm, "history.pdf", count, patience, lambda: None)
 
 
-def texts_of_parts(llm: ScriptedLLM) -> list[str]:
-    """The text about each part, as the model reads it at the end."""
-    prompt = str(llm.calls[-1][-1].content)
-    return re.findall(r"^Part \d+:\n(.*?)(?=\n\n|\n</source)", prompt, re.MULTILINE | re.DOTALL)
+TEXT_OF_PART = re.compile(r"^Part (\d+):\n(.*?)(?=\n\n|\n</source)", re.MULTILINE | re.DOTALL)
 
 
-@pytest.mark.parametrize("words", [40, 20], ids=["short sections", "slides"])
+def prompts(llm: ScriptedLLM) -> list[str]:
+    return [str(messages[-1].content) for messages in llm.calls]
+
+
+def texts_of_parts(llm: ScriptedLLM) -> dict[int, str]:
+    """The text about each part, as the model reads it to sum them up."""
+    return {int(n): text for prompt in prompts(llm) for n, text in TEXT_OF_PART.findall(prompt)}
+
+
+@pytest.mark.parametrize(
+    "words", [40, 20, 8], ids=["short sections", "slides", "a heading for each sentence"]
+)
 def test_every_part_of_the_longest_document_keeps_a_statement_with_its_source(words: int):
     """Many short sections make the most parts, because each source has its marks around it."""
     blocks: list[Block] = []
@@ -69,9 +82,9 @@ def test_every_part_of_the_longest_document_keeps_a_statement_with_its_source(wo
     ]
     writes.combined(written)
     texts = texts_of_parts(llm)
-    assert len(texts) == len(parts) > 50
-    for number, text in enumerate(texts, start=1):
-        assert text.startswith(f"- {FIRST} [{number}].")
+    assert list(texts) == list(range(1, len(parts) + 1)) and len(parts) > 50
+    for text in texts.values():
+        assert re.match(rf"- {FIRST} \[\d+\]\.", text)
 
 
 def test_what_is_too_long_about_a_part_is_cut_between_its_statements():
@@ -81,6 +94,220 @@ def test_what_is_too_long_about_a_part_is_cut_between_its_statements():
     lines = [f"- {FIRST} [1].", f"- {SECOND} [2]."]
     for parts in (2, 60, 70, 80):
         writer(llm).combined([Written("\n".join(lines), passages)] * parts)
-        for text in texts_of_parts(llm):
+        for text in texts_of_parts(llm).values():
             whole = [re.sub(r" \[\d+\]", "", line) for line in text.split("\n")]
             assert whole in ([f"- {FIRST}."], [f"- {FIRST}.", f"- {SECOND}."])
+
+
+# ---- a summary covers the whole document, and is a summary ---------------------------------------
+
+
+class Model(ScriptedLLM):
+    """A model whose answer depends on what it reads."""
+
+    reply: Callable[[str], str | AIMessageChunk] | None = None
+
+    def _pieces(self, messages: list[BaseMessage], tools: Any) -> Iterator[AIMessageChunk]:
+        self.calls.append(list(messages))
+        assert self.reply is not None
+        said = self.reply(str(messages[-1].content))
+        yield said if isinstance(said, AIMessageChunk) else AIMessageChunk(said)
+
+
+def model(reply: Callable[[str], str | AIMessageChunk]) -> Model:
+    llm = Model()
+    llm.reply = reply
+    return llm
+
+
+def cut_off(text: str) -> AIMessageChunk:
+    return AIMessageChunk(text, response_metadata={"done_reason": "length"})
+
+
+def document(parts: int, statements: int = 9) -> list[Written]:
+    """What was written about the parts. The passage 3-2 is the source of the second statement
+    about the third part."""
+    numbers = range(1, statements + 1)
+    return [
+        Written(
+            "\n".join(f"- In {part} the statement {n} was made [{n}]." for n in numbers),
+            [Passage(f"{part}-{n}", "text", "Rain.", part, part, None, None) for n in numbers],
+        )
+        for part in range(1, parts + 1)
+    ]
+
+
+def copied(prompt: str) -> str:
+    """Everything between the marks of the sources, without the headings of the parts."""
+    text = prompt.split(">\n", 1)[1].split("\n</source", 1)[0]
+    return re.sub(r"^Part \d+:\n|\n(?=\n)", "", text, flags=re.MULTILINE)
+
+
+def check(summary: Written, parts: int) -> list[str]:
+    """It has the form of a summary, from the beginning, the middle and the end in this order."""
+    lines = [line for line in summary.text.splitlines() if line.strip()]
+    statements = [line for line in lines if line.startswith("- ")]
+    assert 3 <= len(lines) <= 21 and "cut off" not in summary.text
+    assert all(re.search(r"\[\d+\]\.$", line) for line in statements)
+    numbers = [int(n) for n in re.findall(r"\[(\d+)\]", summary.text)]
+    assert sorted(set(numbers)) == list(range(1, len(summary.cited) + 1))
+    pages = [summary.cited[number - 1].page_start or 0 for number in numbers]
+    assert pages == sorted(pages)
+    assert {3 * (page - 1) // parts for page in pages} == ({0, 1} if parts == 2 else {0, 1, 2})
+    return statements
+
+
+def test_the_beginning_the_middle_and_the_end_are_summed_up_one_by_one():
+    def reply(prompt: str) -> str:
+        if "in one sentence" in prompt:
+            return "- The document is about statements [1]."
+        numbers = re.findall(r"\[(\d+)\]", prompt.split("</source")[0])
+        return f"- Much was said [{numbers[0]}].\n- And more [{numbers[-1]}]."
+
+    llm = model(reply)
+    summary = writer(llm).combined(document(11))
+    read = [[int(n) for n, _ in TEXT_OF_PART.findall(prompt)] for prompt in prompts(llm)]
+    assert read == [[1, 2, 3, 4], [5, 6, 7], [8, 9, 10, 11], []]
+    assert summary.text == (
+        "The document is about statements.\n\n"
+        "- Much was said [1].\n- And more [2].\n"
+        "- Much was said [3].\n- And more [4].\n"
+        "- Much was said [5].\n- And more [6]."
+    )
+    assert [passage.chunk_id for passage in summary.cited] == "1-1 4-9 5-1 7-9 8-1 11-9".split()
+    check(summary, 11)
+
+
+@pytest.mark.parametrize("parts", [2, 3, 4, 11, 26, 81])
+def test_a_model_that_copies_everything(parts: int):
+    """It is asked once more, with less to copy."""
+    llm = model(copied)
+    summary = writer(llm).combined(document(parts))
+    check(summary, parts)
+    read = [len(re.findall(r"^- In", prompt, re.MULTILINE)) for prompt in prompts(llm)[:-1]]
+    thirds = min(parts, 3)
+    assert len(read) <= 2 * thirds and all(more <= 20 // thirds for more in read[1::2])
+
+
+@pytest.mark.parametrize("parts", [2, 3, 4, 11, 26, 81])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        lambda prompt: cut_off(copied(prompt)),
+        lambda prompt: "\n".join([copied(prompt)] * 5),
+        lambda prompt: copied(prompt).replace("\n", " ") * 5,
+        lambda prompt: re.sub(r" \[\d+\]", "", copied(prompt)),
+        lambda prompt: " ",
+    ],
+    ids=["cut off", "many lines", "one long line", "no sources", "empty"],
+)
+def test_a_model_that_does_it_again_the_second_time(
+    parts: int, reply: Callable[[str], str | AIMessageChunk]
+):
+    """Then the program puts the summary together: the first statements about the parts."""
+    llm = model(reply)
+    statements = check(writer(llm).combined(document(parts)), parts)
+    assert len(statements) == len(set(statements)) == (14 if parts == 2 else 15)
+    assert all(re.fullmatch(r"- In \d+ the statement \d was made \[\d+\]\.", s) for s in statements)
+    of = [int(re.findall(r"\d+", statement)[0]) for statement in statements]
+    assert (of[0], of[-1]) == (1, parts) and len(set(of)) == min(parts, 15)
+    assert len(llm.calls) <= 7
+
+
+def test_a_statement_is_found_in_running_text_too():
+    text = "It rained [1]. The harbour, built in 1912, was closed [2]. Nobody came [3]."
+    passages = document(1, 3)[0].cited
+    summary = writer(model(lambda prompt: " ")).combined([Written(text, passages)] * 6)
+    assert summary.text.splitlines()[:4] == [
+        "- It rained [1].",
+        "- The harbour, built in 1912, was closed [2].",
+        "- Nobody came [3].",
+        "- It rained [4].",
+    ]
+
+
+@pytest.mark.parametrize("passages", [1, 2, 9])
+@pytest.mark.parametrize("cut", [False, True])
+def test_a_document_of_one_part_that_is_copied(passages: int, cut: bool):
+    """It is read once more, the beginning, the middle and the end each on its own."""
+
+    def reply(prompt: str) -> str | AIMessageChunk:
+        numbers = re.findall(r"^\[(\d+)\] <source", prompt, re.MULTILINE)
+        if not numbers:
+            return copied(prompt)
+        text = "\n".join(
+            f"- The rain of {number} was heavy [{number}]." for number in numbers for _ in range(30)
+        )
+        return cut_off(text) if cut else text
+
+    sources = [Passage(f"{n}", "text", "Rain.", n, n, None, None) for n in range(1, passages + 1)]
+    summary = writer(model(reply)).whole(sources)
+    if passages == 9:
+        check(summary, 9)
+    lines = summary.text.splitlines()
+    assert len(lines) <= 21 and "cut off" not in summary.text and summary.cited
+
+
+def test_a_document_of_one_part_that_is_summed_up_at_once():
+    text = "It is about rain [1].\n\n- It was heavy [2]."
+    llm = model(lambda prompt: text)
+    summary = writer(llm).whole(document(1, 3)[0].cited)
+    assert summary.text == text and len(llm.calls) == 1
+
+
+@pytest.mark.parametrize("parts", [1, 2, 11, 81])
+def test_a_model_that_never_writes_a_number(parts: int):
+    """A text without a source is better than none, also when it is put together."""
+    texts = [
+        Written("\n".join(f"- In {part} it rained {n} times." for n in range(1, 30)), [])
+        for part in range(1, parts + 1)
+    ]
+    llm = model(lambda prompt: re.sub(r" \[\d+\]", "", copied(prompt)))
+    lines = writer(llm).combined(texts).text.splitlines()
+    assert 4 <= len(lines) <= 21
+    assert "In 1 " in lines[0] and f"In {parts} " in lines[-1]
+
+
+@pytest.mark.parametrize("parts", [1, 2, 11, 81])
+@pytest.mark.parametrize("reply", [copied, lambda prompt: " "], ids=["copied", "empty"])
+def test_a_model_that_writes_endless_lines(parts: int, reply: Callable[[str], str]):
+    """They are shortened between two words, and keep the numbers of their sources."""
+    endless = "- " + "It rained on 153,000 boats and " * 60 + "nobody came [1]."
+    passages = document(1)[0].cited
+    texts = [Written("\n".join([endless] * 5), passages) for _ in range(parts)]
+    llm = model(reply)
+    summary = writer(llm).combined(texts)
+    lines = summary.text.splitlines()
+    assert min(parts, 3) <= len(lines) <= 15 and count(summary.text) <= 1600
+    whole = (
+        r"- (It rained on 153,000 boats and )*(It( rained( on( 153,000( boats)?)?)?)?)? ?… \[\d+\]"
+    )
+    assert all(re.fullmatch(whole, line) for line in lines)
+    for text in texts_of_parts(llm).values():
+        assert all(re.fullmatch(whole, line) for line in text.splitlines())
+
+
+def test_a_statement_without_a_source_is_left_out_when_others_have_one():
+    [part] = document(1, 3)
+    text = f"Here is what matters:\n{part.text}\nThis is all."
+    summary = writer(model(lambda prompt: " ")).combined([replace(part, text=text)] * 6)
+    lines = summary.text.splitlines()
+    assert len(lines) == 15 and all(line.startswith("- In 1 the statement") for line in lines)
+
+
+def test_no_source_gets_a_number_that_is_too_high():
+    """Each third has numbers of its own, and a person reads them as one text."""
+
+    def reply(prompt: str) -> str:
+        numbers = re.findall(r"\[\d+\]", prompt.split("</source")[0])
+        return "- It rained " + "".join(numbers[:40]) + "."
+
+    summary = writer(model(reply)).combined(document(18, 16))
+    numbers = [int(n) for n in re.findall(r"\[(\d+)\]", summary.text)]
+    assert numbers == list(range(1, 100)) and len(summary.cited) == 99
+
+
+def test_more_parts_than_there_should_be_still_fit_in_the_window():
+    llm = model(copied)
+    check(writer(llm).combined(document(400)), 400)
+    assert max(map(count, prompts(llm))) < 5000

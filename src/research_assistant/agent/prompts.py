@@ -179,8 +179,12 @@ CITE_AGAIN = (
 def _as_lines(words: int) -> str:
     """The form of a summary. Measured with qwen3:8b on two documents, each three times: 92 of 93
     sentences had the number of a source. In running text it was 32 of 86."""
+    return _in_lines(max(3, words // _WORDS_IN_A_LINE))
+
+
+def _in_lines(lines: int) -> str:
     return (
-        f"at most {max(3, words // _WORDS_IN_A_LINE)} lines, each a single statement of at most "
+        f"at most {lines} lines, each a single statement of at most "
         f'{_WORDS_IN_A_LINE} words. Begin each with "- " and end it with the number of its '
         "source, like this:\n- The bridge was built in 1912 [3].\n- It carries two tracks [4][5]."
     )
@@ -205,18 +209,31 @@ def summarize_sources(sources: str, words: int, part: int, parts: int) -> str:
     return f"{sources}\n\n{task}"
 
 
-def combine_summaries(texts: list[str], words: int, key: str) -> str:
-    """What was written about each part, and the task to make one summary of it. The texts have
-    been through ``clean``, and hold the numbers of sources that must stay readable."""
-    parts = "\n\n".join(
-        f"Part {number}:\n{without_roles(text)}" for number, text in enumerate(texts, 1)
-    )
+def combine_summaries(texts: dict[int, str], parts: int, lines: int, key: str) -> str:
+    """What was written about some of the ``parts`` of a document, by the number of the part, and
+    the task to say in a few lines what matters most in it. The texts have been through ``clean``,
+    and hold the numbers of sources that must stay readable.
+
+    The form of the answer is the last thing to read: with the sentence about the numbers behind
+    it, qwen3:8b copied the texts line by line."""
+    written = "\n\n".join(f"Part {n}:\n{without_roles(text)}" for n, text in texts.items())
+    first, last = min(texts), max(texts)
+    which = f"part {first}" if first == last else f"parts {first} to {last}"
     return (
-        f"<source {key}>\n{parts}\n</source {key}>\n\n"
-        f"These are summaries of the {len(texts)} parts of one document, in order. Write one "
-        "summary of the whole document from them. Say first in one sentence what the document is "
-        f"about. Then give {_WHAT_TO_SAY}, those that matter most, in {_as_lines(words)}\n\n"
-        "The numbers stand in the text already: keep each one, unchanged, with its statement."
+        f"<source {key}>\n{written}\n</source {key}>\n\n"
+        f"This was written about {which} of the {parts} parts of one document. Say what matters "
+        f"most in it: {_WHAT_TO_SAY}. The numbers stand in the text already: keep each one, "
+        f"unchanged, with its statement.\n\nWrite {_in_lines(lines)}"
+    )
+
+
+def say_what_it_is_about(summary: str, key: str) -> str:
+    """The statements of a summary, and the task to write the sentence in front of them."""
+    return (
+        f"<source {key}>\n{without_roles(summary)}\n</source {key}>\n\n"
+        "This is a summary of a document. Say in one sentence of at most "
+        f"{_WORDS_IN_A_LINE} words what the document is about. Write only this sentence, without "
+        "the number of a source."
     )
 
 

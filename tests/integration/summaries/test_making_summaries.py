@@ -39,7 +39,8 @@ from research_assistant.summaries.service import (
     TOO_LONG_FOR_THE_MODEL,
     SummaryService,
 )
-from research_assistant.summaries.writer import Passage, Writer, Written
+from research_assistant.summaries.statements import Passage, Written
+from research_assistant.summaries.writer import Writer
 
 # ---- making a summary ----------------------------------------------------------------------------
 
@@ -57,26 +58,38 @@ def test_summary_cites_real_pages(
         "Sparrows were counted [1] and seen elsewhere [7].",
         "The dropout rate was 0.1 [1].",
         "The accuracy was 91 percent [1].",
-        "It reached 91 percent [3] with dropout 0.1 [2][44], says Smith (ref. 5).",
+        "- Sparrows were counted [1].",
+        "- The rate was 0.1 [1][44], says Smith (ref. 5).",
+        "- It reached 91 percent [1].",
+        "The paper is about sparrows [1].",
     ]
     asked = service.request(alice, document)
     assert (asked.status, asked.progress, asked.text) == ("queued", 0, None)
     assert work_until_idle(worker) == 1
     summary = reload(db, asked.id)
     assert (summary.status, summary.progress, summary.error) == ("ready", 100, None)
-    assert summary.text == "It reached 91 percent [1] with dropout 0.1 [2], says Smith."
+    assert summary.text == (
+        "The paper is about sparrows.\n\n- Sparrows were counted [1].\n"
+        "- The rate was 0.1 [2], says Smith.\n- It reached 91 percent [3]."
+    )
     assert summary.parts is None and summary.seconds_left is None
     assert summary.citations is not None
     found = [(c["marker"], c["page_start"], c["section"], c["label"]) for c in summary.citations]
-    assert found == [(1, 9, "Results", "Table 2"), (2, 4, "Training", None)]
+    assert found == [
+        (1, 1, "Counting", None),
+        (2, 4, "Training", None),
+        (3, 9, "Results", "Table 2"),
+    ]
     assert summary.citations[1]["text"].startswith("The dropout rate was 0.1.")
-    *parts, combined = map(prompt, scripted_llm.calls)
-    assert len(parts) == 3 and scripted_llm.offered == [[]] * 4  # it has no tools
+    prompts = [prompt(messages) for messages in scripted_llm.calls]
+    parts, thirds, [about] = prompts[:3], prompts[3:6], prompts[6:]
+    assert scripted_llm.offered == [[]] * 7  # it has no tools
     assert all(
         f"document: paper.pdf, page {page}, " in p for page, p in zip((1, 4, 9), parts, strict=True)
     )
-    # The combining step reads the numbers of the whole document.
-    assert "The dropout rate was 0.1 [2]." in combined and "word word" not in combined
+    assert "Part 2:\nThe dropout rate was 0.1 [1].\n" in thirds[1]
+    assert "- The rate was 0.1, says Smith.\n" in about
+    assert not any("word word" in text for text in [*thirds, about])
 
 
 def test_second_request_makes_no_model_calls(
@@ -115,9 +128,10 @@ def test_progress_is_reported_per_section(
         now = reload(db, asked.id)
         seen.append((now.status, now.progress, len(now.parts or [])))
 
-    noted(scripted_llm, note, "One [1].", "Two [1].", "Three [1].", "All [1][2][3].")
+    noted(scripted_llm, note, *["One [1]."] * 7)
     work_until_idle(worker)
-    assert seen == [("running", 0, 0), ("running", 25, 1), ("running", 50, 2), ("running", 75, 3)]
+    parts = [("running", 0, 0), ("running", 25, 1), ("running", 50, 2)]
+    assert seen == parts + [("running", 75, 3)] * 4  # while they are combined
     assert reload(db, asked.id).progress == 100
 
 
@@ -139,14 +153,16 @@ def test_worker_restart_resumes_without_repeating_sections(
     assert len(reload(db, asked.id).parts or []) == 2
     before = len(scripted_llm.calls)
 
-    scripted_llm.responses[:] = ["C [1].", "A [1], B [2] and C [3]."]
+    scripted_llm.responses[:] = ["C [1].", "a [1].", "b [1].", "c [1].", "Letters."]
     scripted_llm._position = 0
     work_until_idle(worker)
-    third, combined = map(prompt, scripted_llm.calls[before:])
-    assert "The accuracy was 91 percent." in third
-    assert all(text in combined for text in ("A [1].", "B [2].", "C [3]."))
+    third, *combined = map(prompt, scripted_llm.calls[before:])
+    assert "The accuracy was 91 percent." in third and len(combined) == 4
+    assert all(
+        text in read for text, read in zip(("A [1].", "B [1].", "C [1]."), combined, strict=False)
+    )
     summary = reload(db, asked.id)
-    assert (summary.status, summary.text) == ("ready", "A [1], B [2] and C [3].")
+    assert (summary.status, summary.text) == ("ready", "Letters.\n\na [1].\nb [2].\nc [3].")
     assert [c["page_start"] for c in summary.citations or []] == [1, 4, 9]
 
 
@@ -194,11 +210,11 @@ def test_a_part_that_is_finished_survives_every_ending(
         assert (job.status, job.error, left.status) == ("queued", SUMMARY_FAILURE, "running")
         frozen_time.advance(30)
     before = len(scripted_llm.calls)
-    scripted_llm.responses[:] = ["B [1].", "C [1].", "All [1][2][3]."]
+    scripted_llm.responses[:] = ["B [1].", "C [1].", "a [1].", "b [1].", "c [1].", "Letters."]
     scripted_llm._position = 0
     work_until_idle(worker)
-    assert len(scripted_llm.calls) - before == 3
-    assert reload(db, asked.id).text == "All [1][2][3]."
+    assert len(scripted_llm.calls) - before == 6
+    assert reload(db, asked.id).text == "Letters.\n\na [1].\nb [2].\nc [3]."
 
 
 def test_a_summary_that_fails_three_times_says_so_in_words_of_its_own(
@@ -271,15 +287,11 @@ def test_a_document_with_more_chunks_than_source_numbers(
     scripted_llm.responses[:] = [Citing()]
     work_until_idle(worker)
     summary = reload(db, asked.id)
-    parts = len(answered) - 1
-    assert (
-        parts >= 2
-        and summary.text
-        == "Together " + "".join(f"[{n}]" for n in range(1, min(parts, 4) + 1)) + "."
-    )
+    parts = sum(text.startswith("The last fact") for text in answered)
+    numbers = re.findall(r"\[(\d+)\]", summary.text or "")
+    assert numbers == [str(number) for number in range(1, parts + 1)] and 2 <= parts <= 12
     cited = [c["text"] for c in summary.citations or []]
-    assert cited[-1] == "Fact number 149 of many." or parts > 4
-    assert len(set(cited)) == len(cited) == min(parts, 4)
+    assert cited[-1] == "Fact number 149 of many." and len(set(cited)) == len(cited) == parts
 
 
 def test_what_the_model_reads_always_fits_its_window(
@@ -297,12 +309,13 @@ def test_what_the_model_reads_always_fits_its_window(
     asked = service.request(alice, add(alice, *pieces))
     scripted_llm.responses[:] = ["Too much text [1]. " + "and more [1] " * 900]
     work_until_idle(worker)
-    assert reload(db, asked.id).status == "ready" and len(scripted_llm.calls) == 27
+    # Each third is tried twice, and then there is the first sentence.
+    assert reload(db, asked.id).status == "ready" and len(scripted_llm.calls) == 26 + 6 + 1
     count = make_counter(index.count_tokens)
     longest = max(count(prompt(messages)) for messages in scripted_llm.calls)
     assert longest < OLLAMA_CONTEXT_TOKENS - OLLAMA_ANSWER_TOKENS - 1000  # and some to spare
-    combined = prompt(scripted_llm.calls[-1])
-    assert all(f"Part {n}:\nToo much text [{n}]." in combined for n in range(1, 27))
+    combined = "\n".join(prompt(messages) for messages in scripted_llm.calls[26:])
+    assert all(re.search(rf"Part {n}:\nToo much text \[\d+\]\.", combined) for n in range(1, 27))
 
 
 def test_a_summary_without_a_source_is_tried_once_more_and_then_saved(
@@ -564,16 +577,16 @@ def test_an_estimate_with_groq_and_with_a_local_model(
             seen.append(reload(db, asked.id).seconds_left)
             clock[0] += 40
 
-        noted(scripted_llm, note, "One [1].", "Two [1].", "Three [1].", "All [1].")
+        noted(scripted_llm, note, *["One [1]."] * 7)
         scripted_llm._position = 0
         work_until_idle(services)
         assert reload(db, asked.id).seconds_left is None
         if provider == "ollama":  # nobody knows before the first part is done
-            assert seen == [None, None, 120, 80, 40]
+            assert seen == [None, None, 120, 80, 40, 40, 40, 40]
         else:
             assert seen[:2] == [180, 180]
             about_part, combining = 1630 / 8000 * 60, 3 * 450 / 8000 * 60
-            for left, estimate in zip((2, 1, 0), seen[2:], strict=True):
+            for left, estimate in zip((2, 1, 0, 0, 0, 0), seen[2:], strict=True):
                 assert estimate == pytest.approx(left * about_part + combining, abs=2)
 
 
@@ -672,5 +685,6 @@ def test_parts_about_other_chunks_are_not_used_again(
     db.commit()
     scripted_llm.responses[:] = ["A [1]."]
     work_until_idle(worker)
-    assert len(scripted_llm.calls) == 4 and "OLD" not in prompt(scripted_llm.calls[-1])
-    assert reload(db, asked.id).text == "A [1]."
+    assert len(scripted_llm.calls) == 7
+    assert not any("OLD" in prompt(messages) for messages in scripted_llm.calls)
+    assert reload(db, asked.id).text == "A [1].\nA [2].\nA [3]."

@@ -622,7 +622,8 @@ def test_a_comparison_fits_the_window_of_a_local_model(
         add(
             alice, *(Piece(f"{name}{n} " + "word " * 300) for n in range(8)), filename=f"{name}.pdf"
         )
-    long_summary = "".join(f"Fact {n} [{n % 8 + 1}] and more. " for n in range(150))
+    # Nearly the longest that is taken from the model as a summary.
+    long_summary = "".join(f"Fact {n} [{n % 8 + 1}] and more. " for n in range(108))
     # The second try reads everything that the first one read, and the beginning of its answer.
     says(
         scripted_llm, summarize_call("a", "b", "c"), *[long_summary] * 3, "same " * 900, "Same [1]."
@@ -637,7 +638,8 @@ def test_a_comparison_fits_the_window_of_a_local_model(
     parts = re.findall(r"summary of the document: (\w)\.pdf\n(.*?)\n</source", text, re.DOTALL)
     lengths = [count(part) for _, part in parts]
     assert [name for name, _ in parts] == ["a", "b", "c"]
-    assert min(lengths) > 500 and max(lengths) - min(lengths) < 20  # cut evenly
+    assert 500 < min(lengths) and max(lengths) < count(long_summary)
+    assert max(lengths) - min(lengths) < 20  # cut evenly
 
 
 def test_a_document_that_is_still_processed_can_not_be_summarized_yet(

@@ -22,7 +22,7 @@ from research_assistant.db.session import get_engine, session_scope
 from research_assistant.jobs.handlers import Run, Services, delete_document
 from research_assistant.summaries.replies import link
 from research_assistant.summaries.service import SummaryService, end_in_failure
-from research_assistant.summaries.writer import Written
+from research_assistant.summaries.statements import Written
 
 CITED = {
     "marker": 1, "chunk_id": "0" * 32, "kind": "text", "text": "Sparrows.", "page_start": 1,
