@@ -2,8 +2,15 @@ from uuid import uuid4
 
 import pytest
 
-from research_assistant.agent.prompts import STILL_PROCESSING
-from research_assistant.agent.summaries import TOO_MANY, WHICH_ONE, Named, choose, shown_name
+from research_assistant.agent.prompts import STILL_PROCESSING, system_prompt
+from research_assistant.agent.summaries import (
+    TOO_MANY,
+    WHICH_ONE,
+    Named,
+    choose,
+    names_to_tell,
+    shown_name,
+)
 from research_assistant.summaries.replies import DOCUMENT_DELETED
 
 
@@ -57,6 +64,31 @@ def test_the_very_name_wins_over_names_that_contain_it():
 def test_letters_of_every_kind_are_recognized(said: str, filename: str):
     documents = ready("other.pdf", filename)
     assert choose(documents, [said]) == documents[1:]
+
+
+BEGINNING = "Report about the salinity of the northern harbour and its buoys"
+assert len(BEGINNING) > 60
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        [f"{BEGINNING} 2021.pdf", f"{BEGINNING} 2022.pdf"],
+        [f"{BEGINNING} 2021.pdf", f"My copy of {BEGINNING.lower()} 2021.pdf", "notes.txt"],
+        ["paper [1].pdf", "paper [2].pdf", "PAPER [2].pdf"],  # it reads "(ref. 1)"
+        [f"{BEGINNING[:57]} [12] a.pdf", "a < b.pdf", "<|x|> [1](y).pdf"],
+    ],
+)
+def test_each_name_that_the_model_is_told_means_one_document(names: list[str]):
+    documents = ready(*names)
+    prompt = system_prompt("ready", web=False, key="k" * 12, names=names_to_tell(documents))
+    listed = prompt.split(f"<source {'k' * 12}>\n")[1].split("\n</source")[0].splitlines()
+    assert [choose(documents, [name]) for name in listed] == [[d] for d in documents]
+
+
+def test_a_long_name_is_told_in_short_when_that_is_enough():
+    documents = ready(f"{BEGINNING}.pdf", "notes.txt")
+    assert names_to_tell(documents) == [BEGINNING[:60], "notes.txt"]
 
 
 def test_a_name_that_fits_nothing_means_the_only_document():

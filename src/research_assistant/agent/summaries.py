@@ -27,6 +27,7 @@ from research_assistant.agent.prompts import (
     fit_history,
     question_text,
     summary_block,
+    without_marks,
 )
 from research_assistant.agent.sanitize import sanitize
 from research_assistant.db.models import Document, DocumentStatus, Summary, SummaryStatus
@@ -75,10 +76,13 @@ def documents_to_choose(user_id: UUID, document_ids: list[UUID] | None) -> list[
 
 def names_to_tell(documents: list[Named]) -> list[str]:
     """What the model is told of them, so that it can name the one that the person describes.
-    A name that is cut still fits its document."""
-    return [document.filename[:TOLD_CHARS] for document in documents if document.is_ready][
-        :MAX_NAMES
-    ]
+    A long name is cut when what is left still means this document and no other."""
+    ready = [document for document in documents if document.is_ready]
+    told = []
+    for document in ready[:MAX_NAMES]:
+        cut = document.filename[:TOLD_CHARS]
+        told.append(cut if _fitting(cut, ready) == [document] else document.filename)
+    return told
 
 
 def choose(documents: list[Named], names: list[str]) -> list[Named] | str:
@@ -104,11 +108,11 @@ def choose(documents: list[Named], names: list[str]) -> list[Named] | str:
 
 
 def _fitting(name: str, documents: list[Named]) -> list[Named]:
-    """The documents with this very name; when there are none, with the same name but for case,
-    spaces and then the ending; and then those whose name contains it."""
+    """The documents with this very name, as the model reads it; when there are none, with the
+    same name but for case, spaces and then the ending; and then those whose name contains it."""
     if not name.strip():
         return []
-    same: list[Callable[[str], str]] = [str, _plain, _without_ending]
+    same: list[Callable[[str], str]] = [without_marks, _plain, _without_ending]
     for form in same:
         if found := [d for d in documents if form(d.filename) == form(name)]:
             return found
@@ -118,7 +122,7 @@ def _fitting(name: str, documents: list[Named]) -> list[Named]:
 def _plain(name: str) -> str:
     """Without case and spaces, and with one form for each letter (a Mac writes "é" as two) and
     for every dash."""
-    letters = unicodedata.normalize("NFKC", name.casefold())
+    letters = unicodedata.normalize("NFKC", without_marks(name).casefold())
     letters = "".join("-" if unicodedata.category(c) == "Pd" else c for c in letters)
     return "".join(letters.split())
 

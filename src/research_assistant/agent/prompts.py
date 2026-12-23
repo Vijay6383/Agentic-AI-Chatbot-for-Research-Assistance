@@ -269,9 +269,12 @@ def as_data(text: str, key: str) -> str:
     """``text`` for the model, so that it cannot pass for anything else: not for a source number
     or the delimiters of a source, and not for the marks that models use between messages and
     around the results of tools (``<|im_start|>``, ``</tool_response>``)."""
-    text = _NUMBERED_LINK.sub(r"(ref. \1)", protect_references(text))
-    text = _TAG.sub("< ", text)
-    return text.replace(key, f"{key[:4]} {key[4:]}")
+    return without_marks(text).replace(key, f"{key[:4]} {key[4:]}")
+
+
+def without_marks(text: str) -> str:
+    """The part of ``as_data`` that does not depend on the key. Doing it twice changes nothing."""
+    return _TAG.sub("< ", _NUMBERED_LINK.sub(r"(ref. \1)", protect_references(text)))
 
 
 def without_roles(text: str) -> str:
