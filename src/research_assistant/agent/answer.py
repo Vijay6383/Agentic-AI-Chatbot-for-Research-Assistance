@@ -9,12 +9,21 @@ from research_assistant.agent.events import Label, Source
 from research_assistant.agent.prompts import NOT_FOUND
 from research_assistant.agent.sanitize import StreamSanitizer, sanitize
 
-# ``NOT_FOUND`` as a model writes it: with other quotes, spaces, letters or marks around it.
+# ``NOT_FOUND`` as a model writes it: with other quotes, spaces, letters or marks around it, and
+# with another word for "your".
+_WHOSE = ("your", "the", "these", "the provided")
 _MARKS = r"[\s\"'“”„«»*_.!:-]"
 _SENTENCE = re.compile(
-    r"your\s+documents\s+(?:don\W?t|do\s+not)\s+cover\s+this\s+question", re.IGNORECASE
+    rf"(?:{'|'.join(_WHOSE)}) documents (?:don\W?t|do not) cover this question".replace(
+        " ", r"\s+"
+    ),
+    re.IGNORECASE,
 )
-_AT_THE_START = re.compile(rf"{_MARKS}*{_SENTENCE.pattern}{_MARKS}*", re.IGNORECASE)
+# Only where it ends there: "... this question of style in detail, but ..." is another sentence.
+_AT_THE_START = re.compile(
+    rf"{_MARKS}*{_SENTENCE.pattern}(?=(?:[^\S\n]|[\"'“”„«»*_])*+(?:[.!:\n-]|\Z)){_MARKS}*",
+    re.IGNORECASE,
+)
 _MARKER = re.compile(r"\[\d+\]")
 
 
@@ -26,7 +35,8 @@ def _letters(text: str) -> str:
     return _only_letters(text).replace("dont", "donot")
 
 
-_LETTERS = _letters(NOT_FOUND)
+_LETTERS = tuple(_letters(NOT_FOUND.replace("Your", whose)) for whose in _WHOSE)
+_MOST_LETTERS = max(map(len, _LETTERS))
 
 
 def says_not_found(text: str) -> bool:
@@ -76,7 +86,7 @@ def finish(
         checked = clean(shown[start.end() :] if start else shown, set(sources), addresses)
         shown = f"{NOT_FOUND}\n\n{checked.text}"
     cited = [sources[number] for number in sorted(checked.used)]
-    is_sentence = _letters(_MARKER.sub("", shown)) == _LETTERS
+    is_sentence = _letters(_MARKER.sub("", shown)) in _LETTERS
     if is_sentence or (not cited and (only_weak or says_not_found(shown))):
         return Answer(NOT_FOUND, "not_found", [])
     kinds = {source.kind for source in cited}
@@ -121,7 +131,7 @@ class AnswerStream:
             return
         self._held.append(text)
         self._length += len(text)
-        if len(self._start) < len(_LETTERS):
+        if len(self._start) < _MOST_LETTERS:
             self._start += _only_letters(text)
         if not self._is_long_enough() and not self._cites(self._held, text):
             return
@@ -141,7 +151,7 @@ class AnswerStream:
         if self._after is None or self._length < self._after:
             return False
         start = self._start.replace("dont", "donot")
-        return not _LETTERS.startswith(start) and not start.startswith(_LETTERS)
+        return not any(s.startswith(start) or start.startswith(s) for s in _LETTERS)
 
     def _cites(self, held: list[str], new: str) -> bool:
         """Whether a source is cited. All held words are read for that, since what is code can

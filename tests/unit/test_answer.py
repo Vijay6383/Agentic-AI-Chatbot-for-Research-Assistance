@@ -49,11 +49,24 @@ def test_the_label_comes_from_the_sources_that_are_cited(text: str, label: str, 
         "Your documents don't cover this question [1].",
         "Your documents don't cover this question. In general, dropout is 0.5.",
         "I'm sorry. Your documents don't cover this question.",
+        "The documents do not cover this question.",  # twice in 16 tries of qwen3:8b
+        "These documents don't cover this question [1].",
+        "**The provided documents** don't cover this question. [1]",
+        "I'm sorry, but the provided documents do not cover this question. It was Jonathan Ross.",
     ],
 )
 def test_the_sentence_for_not_found_is_recognized(text: str):
     answer = finish(text, BOTH, set(), only_weak=False)
     assert (answer.text, answer.label, answer.sources) == (NOT_FOUND, "not_found", [])
+
+
+@pytest.mark.parametrize("whose", ["Your", "The", "These", "The provided"])
+@pytest.mark.parametrize(("number", "label"), [(1, "documents"), (2, "web")])
+def test_a_sentence_that_only_begins_like_it_keeps_its_text(whose: str, number: int, label: str):
+    text = f"{whose} documents don't cover this question of style in detail, but one [{number}]."
+    answer = finish(text, BOTH, {PAGE}, only_weak=False)
+    assert (answer.text, answer.label) == (text, label)
+    assert "".join(streamed(text, after=300)) == text
 
 
 def test_a_real_answer_is_not_taken_for_the_sentence():
@@ -70,9 +83,24 @@ def test_after_weak_searches_only_a_web_source_counts():
         assert web.label == "web" and web.sources == [WEB]
 
 
-def test_the_sentence_is_kept_before_an_answer_from_the_web():
-    answer = finish(f"{NOT_FOUND}\nIt is a method [2].", BOTH, {PAGE}, only_weak=False)
+def test_many_spaces_behind_the_sentence_cost_little_time():
+    started = time.perf_counter()
+    finish(f"{NOT_FOUND[:-1]}{' ' * 30_000}x [2]", BOTH, {PAGE}, only_weak=False)
+    assert time.perf_counter() - started < 2
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [f"{NOT_FOUND}\n", "**The documents do not cover this question.** ", "These documents don't "
+     "cover this question\n\n", "The provided documents don't cover this question: "],
+)  # fmt: skip
+@pytest.mark.parametrize("only_weak", [False, True])
+def test_the_sentence_is_kept_before_an_answer_from_the_web(sentence: str, only_weak: bool):
+    sources = {2: WEB} if only_weak else BOTH
+    answer = finish(f"{sentence}It is a method [2].", sources, {PAGE}, only_weak=only_weak)
     assert answer.text == f"{NOT_FOUND}\n\nIt is a method [2]." and answer.label == "web"
+    if only_weak:
+        assert "".join(streamed(f"{sentence}It is a method [2].", only_weak=True)) == answer.text
 
 
 # ---- the final text -----------------------------------------------------------------------------
@@ -215,13 +243,30 @@ def test_an_image_is_never_sent(size: int):
     assert after_weak == f"{NOT_FOUND}\n\nIt is so [2] Yes  no"
 
 
-@pytest.mark.parametrize("text", [NOT_FOUND, "Your documents don\u2019t cover this question. Bye."])
+@pytest.mark.parametrize(
+    "text",
+    [
+        NOT_FOUND,
+        "Your documents don\u2019t cover this question. Bye.",
+        "The documents do not cover this question.",
+        "These documents don't cover this question. " + "But in general it is so. " * 20,
+        "The provided documents do not cover this question.",
+    ],
+)
 def test_a_text_that_becomes_the_fixed_sentence_is_not_sent(text: str):
-    assert streamed(text) == []
+    assert streamed(text) == [] == streamed(text, after=300)
 
 
-def test_an_answer_that_begins_like_the_sentence_is_sent():
-    text = "Your documents say 0.1 [1]."
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Your documents say 0.1.",
+        "The documents do not say it.",
+        "These are three.",
+        "The rate is 1.",
+    ],
+)
+def test_an_answer_that_begins_like_the_sentence_is_sent(text: str):
     assert "".join(streamed(text)) == text
 
 
