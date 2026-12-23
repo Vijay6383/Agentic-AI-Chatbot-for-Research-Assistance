@@ -216,6 +216,13 @@ def test_a_whole_name_wins_over_a_part_of_another_also_without_its_dashes():
         assert choose(documents, [name]) == documents[1:]
 
 
+@pytest.mark.parametrize("pair", [("The notes.csv", "notes.csv"), ("The garden", "garden.pdf")])
+def test_a_name_that_is_the_same_letter_for_letter_means_no_other(pair: tuple[str, str]):
+    """Else the answer "1" to "Which document do you mean?" would lead to the same question."""
+    documents = ready(*pair)
+    assert [choose(documents, [name]) for name in pair] == [[document] for document in documents]
+
+
 def test_capitals_in_the_ending_and_spaces_after_it_do_not_matter():
     documents = ready("new-library-handbook.md", "Library-Handbook.MD")
     for name in ("Library Handbook", "library handbook.md  "):

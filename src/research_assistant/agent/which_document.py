@@ -139,7 +139,10 @@ def _fitting(name: str, documents: list[Named]) -> list[Named]:
 
 def _with_this_name(name: str, documents: list[Named]) -> list[Named]:
     """When one is called "The garden.pdf", "the garden" can mean "garden.pdf" too: an article
-    does not decide. With its ending it is the name of a file, and means no other."""
+    does not decide. With its ending it is the name of a file, and means no other. The same when
+    it is a name letter for letter."""
+    if same := [document for document in documents if document.forms[0] == without_marks(name)]:
+        return same
     found = _called(name, documents)
     if found and not _ending(name):
         found += _called(_without_first(_ARTICLES, name), documents)
@@ -259,6 +262,7 @@ _AROUND = frozenset(_LIKE_ARTICLES) | frozenset(
     "document doc file one called named number".split()
 )
 _KINDS = frozenset(KINDS)  # "the garden report", when it is called garden.md
+_ANY_KIND = frozenset(("document", "doc", "file"))  # as the question itself calls all of them
 # Words of other answers. A name can hold them, but such an answer does not mean it.
 _OTHER_ANSWERS = _AROUND | frozenset(
     "all any both each either every everything neither none nothing other another same new newest "
@@ -289,26 +293,62 @@ def meant_by(answer: str, asked: str, documents: list[Named]) -> list[Named] | N
     said = _words(phrases[-1]) if phrases else []
     number = _number(said[0], _PLACES) if len(said) == 1 else 0
     if 1 <= number <= len(shown):
-        found = _numbered(number, phrases, listed, others)
+        found = _numbered(number, phrases, shown, listed, others)
+    elif said == ["last"]:
+        found = _last(phrases, shown, listed, others)
     else:
-        found = _named(phrases, listed, others) or (shown[-1:] if said == ["last"] else [])
+        found = _named(phrases, listed, others)
     return [] if any(document.id == gone for document in found) else found or None
 
 
 def _numbered(
-    number: int, phrases: list[str], listed: list[Named], others: list[Named]
+    number: int, phrases: list[str], shown: list[Named], listed: list[Named], others: list[Named]
 ) -> list[Named]:
     """What a number means that is a place in the list: "1", "the first one", "paper 1". With a
-    word for a document it can belong to a name, and is a place only when no name has it."""
-    with_a_kind = [phrase for phrase in phrases if _says_a_kind(phrase)]
-    # "The 2nd pdf" would be in "Chapter 2.pdf".
-    in_a_name = [phrase for phrase in with_a_kind if _bare(phrase.split()[-1]) != "pdf"]
+    word for a document it can belong to a name, and a name with both comes first."""
     nothing_else = [document for document in listed if document.numbers == [number]]
-    if found := _named(in_a_name, listed, others):
+    if found := _named(_with_a_kind(phrases), listed, others):
         return _each_once(found + nothing_else)
     has_it = [document for document in listed if number in document.numbers]
+    if re.search(r"(?<!\d)0\d", phrases[-1]):  # nobody writes "001" for the line "1."
+        in_digits = [d for d in has_it if number in map(int, re.findall(r"\d+", d.filename))]
+        if in_digits:
+            return in_digits
+    kinds = _kinds_in(phrases[0])
+    if not kinds:
+        has_it = nothing_else
+    elif kinds <= _ANY_KIND:  # "document 1" is a place, also when there are dates with a 1
+        has_it = nothing_else + [d for d in has_it if _ANY_KIND.intersection(d.words)]
     # The place comes last, so that "paper 1" is the first of these when it is said again.
-    return _each_once((has_it if with_a_kind else nothing_else) + [listed[number - 1]])
+    return _each_once(has_it + _at_place(number - 1, kinds, shown, listed))
+
+
+def _last(
+    phrases: list[str], shown: list[Named], listed: list[Named], others: list[Named]
+) -> list[Named]:
+    """What "the last one" means, or "the last report". A name can hold these words too."""
+    kinds = _kinds_in(phrases[0])
+    if not kinds:
+        return _named(phrases, listed, others) or shown[-1:]
+    called_last = _with_this_name("last", [*listed, *others])
+    return _named(_with_a_kind(phrases), listed, others) or _each_once(
+        called_last + _at_place(-1, kinds, shown, listed)
+    )
+
+
+def _at_place(
+    place: int, kinds: frozenset[str], shown: list[Named], listed: list[Named]
+) -> list[Named]:
+    """What "the first report" means when it only counts, with 0 for the first and -1 for the
+    last: the first of all, and the first of those that are called a report. When there are too
+    few of these, and the one at the place is none, it can be any of them."""
+    kinds -= _ANY_KIND
+    here = shown[place]
+    called_so = [document for document in shown if kinds.issubset(document.words)]
+    found = called_so[place:][:1]
+    if not found and here not in called_so:
+        found = [document for kind in sorted(kinds) for document in _containing(kind, listed)]
+    return [*found, here]
 
 
 def _named(phrases: list[str], listed: list[Named], others: list[Named]) -> list[Named]:
@@ -327,7 +367,7 @@ def _phrases(answer: str) -> list[str]:
     around it, because these can belong to the name. The last one has none of them."""
     words = _NUMBER_ONE.sub(r"\g<1>1", answer).split()
     first = _count_around(words)
-    if first == len(words) and _bare(answer).startswith("one") and not _says_a_kind(answer):
+    if first == len(words) and _bare(answer).startswith("one") and not _kinds_in(answer):
         words[0], first = "1", 0  # "One, please"
     if not first and words and _IN_THE_LIST.fullmatch(words[0]):
         first = 1
@@ -347,8 +387,13 @@ def _count_around(words: list[str]) -> int:
     return [*can_go, False].index(False)
 
 
-def _says_a_kind(phrase: str) -> bool:
-    return any(_bare(word) in _KINDS for word in phrase.split())
+def _with_a_kind(phrases: list[str]) -> list[str]:
+    """Those with a word for a document, but "the 2nd pdf" is not in "Chapter 2.pdf"."""
+    return [p for p in phrases if _kinds_in(p) and _bare(p.split()[-1]) != "pdf"]
+
+
+def _kinds_in(phrase: str) -> frozenset[str]:
+    return _KINDS.intersection(map(_bare, phrase.split()))
 
 
 def _bare(word: str) -> str:

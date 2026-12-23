@@ -1,6 +1,9 @@
 """What a person says after "Which document do you mean?"."""
 
+import random
+import re
 import time
+from collections.abc import Iterator
 from itertools import combinations, product
 from uuid import uuid4
 
@@ -133,13 +136,17 @@ def test_a_number_can_be_written_in_another_way_than_in_the_name(
     ("shown", "answer"),
     [
         ("03_paper_lee.pdf|02_paper_smith.pdf|01_paper_jones.pdf", "paper 1"),
-        ("03_paper_lee.pdf|02_paper_smith.pdf|01_paper_jones.pdf", "paper 01"),
+        ("Paper v3.pdf|Paper v2.pdf|Paper v1.pdf", "the first paper"),
         ("Paper v3.pdf|Paper v2.pdf|Paper v1.pdf", "paper 1"),
         ("Paper Three.pdf|Paper Two.pdf|Paper One.pdf", "paper 1"),
         ("Paper III.pdf|Paper II.pdf|Paper I.pdf", "paper 1"),
         ("Paper 3.pdf|Paper 2.pdf|Paper 1.pdf", "the first paper"),
         ("3.pdf|2.pdf|1.pdf", "1"),  # a whole name, and a place in the list
         ("03.pdf|02.pdf|01.pdf", "document 1"),
+        ("Document v3.pdf|Document v2.pdf|Document v1.pdf", "document 1"),
+        ("Document 3.pdf|Document 2.pdf|Document 1.pdf", "the first document"),
+        ("Document 3.pdf|Document 2.pdf|Document 1.pdf", "file 1"),
+        ("file_3.txt|file_2.txt|file_1.txt", "doc 1"),
     ],
 )
 def test_a_number_that_can_be_a_place_or_belong_to_a_name_is_asked_about(shown: str, answer: str):
@@ -148,6 +155,70 @@ def test_a_number_that_can_be_a_place_or_belong_to_a_name_is_asked_about(shown: 
     assert names(answer, ready(third, second, first)) == [first, third]
     assert names(answer, ready(first, third)) == [first]
     assert names(answer, ready(first, second, third)) == [first]
+
+
+INVOICES = "Invoice 003.pdf|Invoice 002.pdf|Invoice 001.pdf"
+TWO_REPORTS = "Annual report 2022.pdf|Garden.md|Annual report 2023.pdf"
+GARDEN_LAST = "Annual report 2023.pdf|Annual report 2022.pdf|garden.md"
+MINUTES = "Minutes 2024-03-01.pdf|Minutes 2024-02-01.pdf|Minutes 2024-01-01.pdf"
+NO_KIND = "Budget.pdf|Garden.pdf|Handbook.pdf"
+
+
+@pytest.mark.parametrize(
+    ("shown", "answers", "expected"),
+    [
+        # Nobody writes "001" for the line "1.": such a number is copied from a name.
+        (INVOICES, "001|the 001 one|number 001|no. 001|the 001 document", "Invoice 001.pdf"),
+        (INVOICES, "1|number 1|the first one", "Invoice 003.pdf"),
+        ("scan0003.pdf|scan0002.pdf|scan0001.pdf", "0001", "scan0001.pdf"),
+        ("Contract 002-2024.pdf|Contract 001-2024.pdf", "001", "Contract 001-2024.pdf"),
+        ("Lecture_03.pdf|Lecture_02.pdf|Lecture_01.pdf", "01", "Lecture_01.pdf"),
+        (
+            "03_paper_lee.pdf|02_paper_smith.pdf|01_paper_jones.pdf",
+            "paper 01",
+            "01_paper_jones.pdf",
+        ),
+        ("Budget.pdf|Garden.pdf", "01", "Budget.pdf"),
+        ("Budget.pdf|First aid.pdf", "01|document 01", "Budget.pdf"),
+        # The second report can be the one in the second place, or the second one called so.
+        (TWO_REPORTS, "the second report|report 2", "Annual report 2023.pdf|Garden.md"),
+        (TWO_REPORTS, "the first report|report number one", "Annual report 2022.pdf"),
+        (TWO_REPORTS, "the third report|report 3", "Annual report 2023.pdf"),
+        ("Budget.docx|Paper A.pdf|Paper B.pdf", "the first paper", "Paper A.pdf|Budget.docx"),
+        ("Budget.docx|Paper A.pdf|Paper B.pdf", "the 2nd paper", "Paper B.pdf|Paper A.pdf"),
+        ("notes.md|Lee 2020.pdf|Smith 2021.pdf", "the first pdf", "Lee 2020.pdf|notes.md"),
+        ("Lee 2020.pdf|Smith 2021.pdf", "the second pdf", "Smith 2021.pdf"),
+        ("Papers.pdf|Paper A.md|Paper B.md", "the second paper", "Paper B.md|Paper A.md"),
+        ("Garden.md|Working papers.pdf", "the first paper", "Working papers.pdf|Garden.md"),
+        ("Budget.pdf|Report A.md|Report B.pdf", "the first pdf report", "Report B.pdf|Budget.pdf"),
+        # There is no second report, but the one in the second place is none.
+        ("Annual report.pdf|Garden.md", "the second report", "Annual report.pdf|Garden.md"),
+        (GARDEN_LAST, "the last report|last report", "Annual report 2022.pdf|garden.md"),
+        (GARDEN_LAST, "the last one|the last document|the last file", "garden.md"),
+        ("last.md|Report.pdf|Paper.pdf", "the last report", "last.md|Report.pdf|Paper.pdf"),
+        ("last.md|Report.pdf|Paper.pdf", "the last document", "last.md|Paper.pdf"),
+        ("The last report.pdf|Report.pdf", "the last report", "The last report.pdf"),
+        (NO_KIND, "document 1|file 1|paper 1|the first report", "Budget.pdf"),
+        (NO_KIND, "file 2", "Garden.pdf"),
+        (NO_KIND, "the last report", "Handbook.pdf"),
+        # The program itself calls them documents.
+        (MINUTES, "document 1|the first document|file 1|doc 1|1", "Minutes 2024-03-01.pdf"),
+        ("Garden.md|Budget.md|Document 1.pdf", "document 1", "Document 1.pdf"),
+        ("Garden.md|Budget.md|file_1.txt", "file 1", "file_1.txt"),
+        # A name that is the same letter for letter means no other.
+        ("The notes.csv|notes.csv", "1|The notes.csv", "The notes.csv"),
+        ("The notes.csv|notes.csv", "2|notes.csv", "notes.csv"),
+    ],
+)
+def test_a_place_counts_when_it_holds_what_the_person_says(shown: str, answers: str, expected: str):
+    documents, said = ready(*shown.split("|")), answers.split("|")
+    assert {a: names(a, documents) for a in said} == {a: expected.split("|") for a in said}
+
+
+def test_those_of_a_kind_that_a_long_list_does_not_show():
+    documents = ready(*(f"{letter}.md" for letter in "abcdefghijk"), "Annual report.pdf")
+    assert names("the last report", documents) == ["Annual report.pdf", "j.md"]
+    assert names("the last one", documents) == ["j.md"]
 
 
 def test_digits_of_other_scripts():
@@ -204,18 +275,97 @@ def test_the_program_never_takes_a_document_with_another_number(word: str, aroun
     the number, or it asks again."""
     ways = [around.replace("{}", way) for way in WAYS_TO_WRITE_A_NUMBER]
     with_a_word = [f"{word} {{}}", f"{word} number {{}}", f"{word} no. {{}}", f"{word} #{{}}"]
-    with_a_word += [f"the {word} 0{{}}", f"I mean {word} {{}}, please", "document {}", "file 0{}"]
+    with_a_word += [f"the {word} 0{{}}", f"I mean {word} {{}}, please", "0{}", "file 0{}"]
     ordinals = {1: "first", 2: "second", 3: "third"}
     for way, other_way in product(ways, ways):
         numbered = {(way if n % 2 else other_way).format(word=word, n=n): n for n in ordinals}
         for order in (list(numbered), list(numbered)[::-1]):
             documents = ready(*order)
             for n, name in enumerate(order, start=1):
-                for answer in ("{}", "number {}", "no. {}", "#{}", f"the {ordinals[n]} one"):
+                place = (
+                    "{}",
+                    "number {}",
+                    "no. {}",
+                    "#{}",
+                    "document {}",
+                    f"the {ordinals[n]} one",
+                )
+                for answer in place:
                     assert names(answer.format(n), documents) == [name], (answer, order)
                 for answer in (*with_a_word, f"the {ordinals[n]} {word}"):
                     found = names(answer.format(n), documents)
                     assert found and (len(found) > 1 or numbered[found[0]] == n), (answer, order)
+
+
+REAL_NAMES = """\
+Annual report 2022.pdf|Annual report 2023.pdf|annual-report-final.docx|Report No. 1.pdf
+2nd report.pdf|report_03.pdf|Report.pdf|Report A.pdf|Notes on the report.pdf|Reports Q1 2024.pdf
+Paper 1 - Jones.pdf|Paper 03 - Lee.pdf|04_paper_ito.pdf|paper_v2.pdf|Position paper.docx|Paper.pdf
+Invoice 001.pdf|Invoice 002.pdf|Invoice 003.pdf|scan0001.pdf|scan0002.pdf|Contract 001-2024.pdf
+Minutes 2024-01-01.pdf|Minutes 2024-02-01.pdf|Minutes 2024-03-01.md|Lecture_01.pdf|Lecture_02.pdf
+Chapter One.docx|Chapter 2.pdf|Part II.pdf|Document1.docx|Document (3).docx|file_7.txt|My file.pdf
+text 1.txt|A text on birds.md|My notes.md|The notes.md|notes.txt|Article 5.pdf|1984.pdf|3.pdf
+The garden party.pdf|garden plan.pdf|garden.md|LibraryHandbook.pdf|PostgreSQL manual.pdf|last.md
+The Second World War.pdf|First aid.pdf|The last supper.pdf|Lee 2020.pdf|Thesis (1).pdf|Budget.pdf\
+""".replace("\n", "|").split("|")
+KINDS = ("document", "file", "paper", "report", "article", "text", "pdf")
+ORDINALS = ("first", "second", "third", "fourth", "fifth", "sixth")
+
+
+def ways_to_say(shown: list[str], place: int) -> Iterator[str]:
+    """What a person can answer who means the one at this place, 0 for the first."""
+    name = shown[place]
+    words = re.sub(r"[\W_]+", " ", name.rpartition(".")[0]).split()
+    yield name
+    for start, end in combinations(range(len(words) + 1), 2):
+        part = " ".join(words[start:end])
+        yield from (
+            part,
+            f"the {part.lower()}",
+            f"I mean the {part} one, please",
+            f"the {part} file",
+        )
+        for number in re.findall(r"\b0*(\d)\b", part):
+            for other_way in (number, f"0{number}", f"no. {number}", f"number {number}"):
+                yield re.sub(r"\b0*\d\b", other_way, part, count=1)
+    yield from (f"{place + 1}", f"number {place + 1}", f"the {ORDINALS[place]}")
+    for kind in KINDS:
+        called_so = [n for n in shown if kind in re.findall(r"[a-z]+", n.lower())]
+        for among in [shown, called_so] if name in called_so else [shown]:
+            at = among.index(name)
+            yield from (f"{kind} {at + 1}", f"{kind} number {at + 1}", f"the {ORDINALS[at]} {kind}")
+            if name == among[-1]:
+                yield f"the last {kind}"
+
+
+def what_is_said(text: str) -> list[str]:
+    """The words that matter, with one form for "first", "1st", "01" and "1"."""
+    around = "i mean the one please number no document file".split()
+    words = re.findall(r"\d+|[a-z]+", re.sub(r"(?<=\d)(st|nd)\b", "", text.casefold()))
+    words = [str(ORDINALS.index(word) + 1) if word in ORDINALS else word for word in words]
+    return [word.lstrip("0") for word in words if word not in around]
+
+
+def is_its_name_or_place(answer: str, taken: str, shown: list[str]) -> bool:
+    """Whether the answer means this one: it says the name, or a word for a document with a number
+    that are both in the name, or the place in the list."""
+    said, name = what_is_said(answer), what_is_said(taken.rpartition(".")[0])
+    here = [[str(shown.index(taken) + 1)], ["last"] if taken == shown[-1] else []]
+    has_a_number = len(said) == 2 and any(word.isdecimal() for word in said)
+    both = has_a_number and any(word in KINDS for word in said)
+    return said in (name, *here) or (both and set(said) <= set(name))
+
+
+def test_another_document_is_only_taken_for_its_name_or_its_place():
+    chance = random.Random(15)
+    for _ in range(60):
+        documents = ready(*chance.sample(REAL_NAMES, chance.randint(2, 6)))
+        shown = [document.filename for document in documents]
+        for place, name in enumerate(shown):
+            for answer in set(ways_to_say(shown, place)):
+                found = names(answer, documents)
+                if found is not None and len(found) == 1 and found != [name]:
+                    assert is_its_name_or_place(answer, found[0], shown), (answer, name, shown)
 
 
 def test_a_number_in_a_name_is_no_place_either_when_the_name_is_not_shown():
