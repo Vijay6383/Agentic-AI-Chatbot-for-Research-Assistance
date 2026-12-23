@@ -48,14 +48,12 @@ def test_upload_then_ask_returns_cited_answer(
     doc = upload(client, "paper.pdf", two_page_pdf_bytes)
     assert doc["status"] == "ready" and doc["page_count"] == 2 and doc["progress"] == 100
     body = ask(client, "What dropout rate was used?")
-    assert body["content"] == "The dropout rate was 0.1 [1]."
+    assert body["text"] == "The dropout rate was 0.1 [1]."
     assert body["label"] == "documents"
-    assert (
-        body["citations"][0] | {"document_id": doc["id"], "page_start": 2} == body["citations"][0]
-    )
-    assert "dropout rate of 0.1" in body["citations"][0]["excerpt"]
-    assert body["citations"][0]["filename"] == "paper.pdf"
-    assert set(body["timings"]) >= {"embed", "search", "load", "rerank", "model", "total"}
+    assert body["sources"][0] | {"document_id": doc["id"], "page_start": 2} == body["sources"][0]
+    assert "dropout rate of 0.1" in body["sources"][0]["excerpt"]
+    assert body["sources"][0]["filename"] == "paper.pdf"
+    assert set(body["timings_ms"]) >= {"embed", "search", "load", "rerank", "model", "total"}
 
 
 def test_the_answer_and_its_citations_are_saved_with_the_chat(
@@ -67,7 +65,7 @@ def test_the_answer_and_its_citations_are_saved_with_the_chat(
     chat = client.get(f"/chats/{chat_id}").json()
     assert chat["title"] == "Birds"
     assert [m["role"] for m in chat["messages"]] == ["user", "assistant"]
-    assert chat["messages"][0]["content"] == "What dropout rate was used?"
+    assert chat["messages"][0]["text"] == "What dropout rate was used?"
     assert chat["messages"][1] == answer
 
 
@@ -77,8 +75,8 @@ def test_only_the_sources_the_answer_uses_are_cited(
     upload(client, "paper.pdf", two_page_pdf_bytes)
     scripted_llm.responses[:] = ["Dropout was 0.1 [1], as another source says [99]."]
     body = ask(client, "What dropout rate was used?")
-    assert body["content"] == "Dropout was 0.1 [1], as another source says."
-    assert [c["marker"] for c in body["citations"]] == [1]
+    assert body["text"] == "Dropout was 0.1 [1], as another source says."
+    assert [c["marker"] for c in body["sources"]] == [1]
 
 
 def test_stored_path_ignores_user_filename(
@@ -166,8 +164,8 @@ def test_without_documents_the_model_answers_and_searches_nothing(
 ):
     scripted_llm.responses[:] = ["Upload a document first."]
     body = ask(client, "Anything about birds?")
-    assert body["content"] == "Upload a document first."
-    assert body["citations"] == [] and body["label"] == "general"
+    assert body["text"] == "Upload a document first."
+    assert body["sources"] == [] and body["label"] == "general"
     assert scripted_llm.offered == [[]]
 
 
@@ -177,8 +175,8 @@ def test_the_sentence_for_not_found_is_labelled_so(
     upload(client, "paper.pdf", two_page_pdf_bytes)
     scripted_llm.responses[:] = ["Your documents don't cover this question"]
     body = ask(client, "What colour were the birds?")
-    assert body["content"] == NOT_FOUND == "Your documents don't cover this question."
-    assert body["label"] == "not_found" and body["citations"] == []
+    assert body["text"] == NOT_FOUND == "Your documents don't cover this question."
+    assert body["label"] == "not_found" and body["sources"] == []
 
 
 def test_documents_that_are_not_ready_are_not_searched(
@@ -192,7 +190,7 @@ def test_documents_that_are_not_ready_are_not_searched(
     assert document is not None
     document.status = "failed"
     db.commit()
-    assert ask(client, "What dropout rate was used?")["citations"] == []
+    assert ask(client, "What dropout rate was used?")["sources"] == []
     assert scripted_llm.offered == [[]]  # there is nothing to search
 
 
@@ -204,7 +202,7 @@ def test_the_model_reads_the_documents_own_numbers_changed_but_the_excerpt_keeps
     body = ask(client, "What dropout rate was used?")
     prompt = str(scripted_llm.calls[1][-1].content)
     assert "(Srivastava et al. (ref. 2))" in prompt and "[2]" not in prompt
-    assert body["citations"][0]["excerpt"] == text
+    assert body["sources"][0]["excerpt"] == text
 
 
 def test_a_text_file_that_mentions_the_pdf_header_is_stored_as_text(client: TestClient):

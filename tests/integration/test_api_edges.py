@@ -142,7 +142,7 @@ def test_another_users_document_and_chat_give_404(
     assert asked.status_code == 404
     # The other person's own questions never see the first person's documents.
     own_chat = client.post("/chats").json()["id"]
-    assert ask(client, "What dropout rate was used?", own_chat)["citations"] == []
+    assert ask(client, "What dropout rate was used?", own_chat)["sources"] == []
     # An identical file is a separate document for them, not the first person's.
     assert upload(client, "paper.pdf", two_page_pdf_bytes)["id"] != doc["id"]
 
@@ -363,7 +363,7 @@ def test_the_api_starts_while_qdrant_is_down_and_sets_up_the_index_when_it_is_ba
                 assert client.get("/health/ready").status_code == 200
                 doc = upload(client, "paper.pdf", two_page_pdf_bytes)
                 assert doc["status"] == "ready"
-                assert ask(client, "What dropout rate was used?")["citations"]
+                assert ask(client, "What dropout rate was used?")["sources"]
     finally:
         deps.reset()
     assert (real_get_qdrant, real_get_embedder) == (deps.get_qdrant, deps.get_embedder)

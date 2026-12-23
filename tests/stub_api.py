@@ -215,6 +215,7 @@ class StubApi:
                     "label": self.label,
                     "url": self.web_address,
                     "excerpt": self.passage,
+                    "ranks": None,
                 }
             ]
         return json_reply(
@@ -222,10 +223,12 @@ class StubApi:
             {
                 "id": str(uuid4()),
                 "role": "assistant",
-                "content": self.answer_text,
+                "status": "done",
+                "text": self.answer_text,
                 "label": "documents",
-                "timings": {"total": 5},
+                "sources": citations,
+                "images": [],
+                "timings_ms": {"total": 5},
                 "created_at": "2026-12-20T10:00:01Z",
-                "citations": citations,
             },
         )

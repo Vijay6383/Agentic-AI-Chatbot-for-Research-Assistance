@@ -1,7 +1,7 @@
 """The shapes of what the API sends and receives."""
 
 from datetime import datetime
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
@@ -92,7 +92,19 @@ class DeletingOut(BaseModel):
     status: Literal["deleting"] = "deleting"
 
 
-class CitationOut(BaseModel):
+class RanksOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    meaning: int | None
+    keyword: int | None
+    fused: int | None
+    reranked: int | None
+    final: int
+
+
+class SourceOut(BaseModel):
+    """A source that an answer cites."""
+
     model_config = ConfigDict(from_attributes=True)
 
     marker: int
@@ -105,16 +117,22 @@ class CitationOut(BaseModel):
     label: str | None
     excerpt: str | None
     url: str | None  # of a web page
+    ranks: RanksOut | None  # its places in the search; None for a web page
 
 
 class MessageOut(BaseModel):
+    """A question or a reply. ``status`` is "done", "pending" (still being answered),
+    "interrupted" (stopped before the end) or "failed", with the reason as ``text``."""
+
     id: UUID
     role: str
-    content: str
+    status: str
+    text: str
     label: str | None
-    timings: dict[str, Any] | None
+    sources: list[SourceOut]
+    images: list[str]  # PNG, in base64
+    timings_ms: dict[str, int] | None
     created_at: datetime
-    citations: list[CitationOut]
 
 
 class ChatIn(BaseModel):
@@ -123,10 +141,20 @@ class ChatIn(BaseModel):
     ] = "New chat"
 
 
-class ChatOut(BaseModel):
+class ChatChangeIn(BaseModel):
+    web_enabled: bool
+
+
+class ChatInfoOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: UUID
     title: str
+    web_enabled: bool
     created_at: datetime
+
+
+class ChatOut(ChatInfoOut):
     messages: list[MessageOut]
 
 
@@ -149,16 +177,6 @@ class SearchIn(BaseModel):
     document_ids: Selection | None = None
     mode: SearchMode = "hybrid_rerank"
     limit: Annotated[int, Field(ge=1, le=20)] = 6
-
-
-class RanksOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    meaning: int | None
-    keyword: int | None
-    fused: int | None
-    reranked: int | None
-    final: int
 
 
 class HitOut(BaseModel):

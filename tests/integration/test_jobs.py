@@ -441,7 +441,7 @@ def test_deleted_document_citation_loses_its_excerpt(
     doc = upload(client, "paper.pdf", two_page_pdf_bytes)
     chat_id = client.post("/chats").json()["id"]
     answer = ask(client, "What dropout rate was used?", chat_id)
-    assert "dropout rate of 0.1" in answer["citations"][0]["excerpt"]
+    assert "dropout rate of 0.1" in answer["sources"][0]["excerpt"]
 
     deleted = client.delete(f"/documents/{doc['id']}")
     assert deleted.status_code == 202
@@ -449,7 +449,7 @@ def test_deleted_document_citation_loses_its_excerpt(
     assert client.get("/documents").json() == []
     drain_jobs(client.app)  # type: ignore[arg-type]
 
-    [citation] = client.get(f"/chats/{chat_id}").json()["messages"][1]["citations"]
+    [citation] = client.get(f"/chats/{chat_id}").json()["messages"][1]["sources"]
     assert citation["excerpt"] is None  # the text of the deleted file is gone ...
     assert citation["filename"] == "paper.pdf" and citation["page_start"] == 2  # ... the rest stays
     assert citation["document_id"] is None

@@ -122,7 +122,7 @@ def test_a_success_the_screen_cannot_read_is_reported_not_raised_as_a_crash(api:
     api.route("GET", "/documents", lambda r: json_reply(200, {"unexpected": True}))
     with pytest.raises(ApiError, match="did not understand"):
         ApiClient(api.url).documents()
-    api.route("POST", r"/chats/[^/]+/messages", lambda r: json_reply(200, {"content": 5}))
+    api.route("POST", r"/chats/[^/]+/messages", lambda r: json_reply(200, {"text": 5}))
     with pytest.raises(ApiError, match="did not understand"):
         ApiClient(api.url).ask("Q?")
 

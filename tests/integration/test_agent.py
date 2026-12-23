@@ -1196,11 +1196,12 @@ def test_the_chat_gives_its_earlier_messages_and_its_web_setting(
 
         first = say("What is dropout?")
         assert first["label"] == "web"
-        [citation] = first["citations"]
+        [citation] = first["sources"]
         assert citation == {
             "marker": 1, "kind": "web", "document_id": None, "filename": "Dropout",
             "page_start": None, "page_end": None, "section": None, "label": None,
             "excerpt": "Dropout is a method.", "url": "https://web.example/dropout",
+            "ranks": None,
         }  # fmt: skip
         assert client.get(f"/chats/{chat}").json()["messages"][1] == first  # it is saved
 

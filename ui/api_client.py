@@ -166,9 +166,9 @@ class ApiClient:
             body,
             lambda message: Answer(
                 chat_id=asked_in,
-                text=str(message["content"]),
+                text=str(message["text"]),
                 label=message.get("label"),
-                citations=[_citation(item) for item in message["citations"]],
+                citations=[_citation(item) for item in message["sources"]],
             ),
         )
 

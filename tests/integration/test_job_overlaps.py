@@ -28,7 +28,7 @@ from test_thin_path import ask, upload
 
 from research_assistant.agent.events import Event
 from research_assistant.agent.graph import Agent, AgentRequest
-from research_assistant.api.routes import chats
+from research_assistant.api.messages import documents_still_there
 from research_assistant.db.models import (
     Chat,
     Citation,
@@ -244,7 +244,7 @@ def test_an_answer_citing_a_document_that_is_gone_is_saved_without_it(
     answer_then(monkeypatch, delete_it)
     chat_id = client.post("/chats").json()["id"]
     answer = ask(client, "What dropout rate was used?", chat_id)  # not a 500
-    [citation] = answer["citations"]
+    [citation] = answer["sources"]
     assert citation["filename"] == "paper.pdf" and citation["page_start"] == 2
     assert citation["document_id"] is None and citation["excerpt"] is None
     saved = client.get(f"/chats/{chat_id}").json()["messages"]
@@ -261,7 +261,7 @@ def test_an_answer_citing_a_document_that_is_being_deleted_keeps_no_text_of_it(
     owner = db.get_one(Document, UUID(doc["id"])).user_id
     answer_then(monkeypatch, lambda: make_service().delete(owner, UUID(doc["id"])))
     answer = ask(client, "What dropout rate was used?")
-    [citation] = answer["citations"]
+    [citation] = answer["sources"]
     assert citation["document_id"] is None and citation["excerpt"] is None
     assert citation["filename"] == "paper.pdf"
     drain_jobs(client.app)  # type: ignore[arg-type]  # the deletion still goes through
@@ -499,11 +499,12 @@ def test_answers_that_cite_the_same_document_do_not_wait_for_each_other_but_a_de
     try:
         for session in (first, second, other):
             session.execute(text("SET lock_timeout = '1s'"))
-        assert chats._documents_still_there(first, {document.id}) == {document.id}
+        assert documents_still_there(first, {document.id}) == {document.id}
         # a second answer is not held up, and neither is the worker writing the progress
-        assert chats._documents_still_there(second, {document.id}) == {document.id}
+        assert documents_still_there(second, {document.id}) == {document.id}
         other.execute(update(Document).where(Document.id == document.id).values(progress=7))
         other.commit()
+        other.execute(text("SET lock_timeout = '1s'"))  # this may be another connection now
         # a deletion (which needs the whole row) waits for both
         with pytest.raises(OperationalError, match="lock timeout"):
             other.scalars(

@@ -64,6 +64,7 @@ EVERY_ROUTE = all_routes(create_app())
 ANY_BODY = {
     "question": "What dropout rate was used?",
     "title": "Anything",
+    "web_enabled": False,
     "document_ids": None,
     "email": "anyone@example.com",
     "password": "any password at all",
@@ -290,7 +291,7 @@ def test_a_question_that_names_another_users_documents_never_searches_them(
         json={"question": "What dropout rate was used?", "document_ids": [alices["document_id"]]},
         headers=alice_headers,
     )
-    assert hers.status_code == 200 and hers.json()["citations"]
+    assert hers.status_code == 200 and hers.json()["sources"]
 
 
 # ---- the index may be wrong; Postgres decides ------------------------------------------------

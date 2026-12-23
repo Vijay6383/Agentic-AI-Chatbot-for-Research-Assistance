@@ -503,7 +503,7 @@ def test_an_answer_uses_hybrid_search_with_reranking(client: TestClient, two_pag
     upload(client, "paper.pdf", two_page_pdf_bytes)
     chat = client.post("/chats").json()["id"]
     answer = client.post(f"/chats/{chat}/messages", json={"question": "Dropout rate?"}).json()
-    assert set(answer["timings"]) == {"embed", "search", "load", "rerank", "model", "total"}
+    assert set(answer["timings_ms"]) == {"embed", "search", "load", "rerank", "model", "total"}
 
 
 @pytest.mark.parametrize(
