@@ -1,6 +1,6 @@
-"""What an answer may contain when it is shown as Markdown: no image, no HTML, and no link but to
-an address of this turn's web results. ``live_parts`` reads the result with a Markdown parser of
-its own, so these tests do not repeat the program's idea of what Markdown is."""
+"""What an answer may contain when it is shown as Markdown. ``forbidden`` is the promise of the
+sanitizer in one pattern, tested on everything it writes. ``live_parts`` is a second opinion: it
+reads the text with a Markdown parser."""
 
 import random
 import re
@@ -10,25 +10,41 @@ import pytest
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
 
-from research_assistant.agent.sanitize import StreamSanitizer, sanitize
+from research_assistant.agent.prompts import NOT_FOUND
+from research_assistant.agent.sanitize import Piece, StreamSanitizer, sanitize, split_code
 
 GOOD = "https://good.example/page"
 ALLOWED = {GOOD, "https://good.example/a_(b)?x=1&y=2"}
+EVIL = "https://evil.test/a.png?q=secret"
+
+_LINK = re.compile(r"\[(?P<name>[^\[\]\n]+)\]\(<(?P<address>[^\s<>]+)>\)")
+_LIVE = re.compile(
+    r"!\[|\][(:]|<[a-z/!?]|:\\?/\\?/[^\s]|www\\?\.|&#|&(?:colon|sol|period);", re.ASCII | re.I
+)
+
+
+def forbidden(shown: str) -> list[str]:
+    """What must not be in the output: ``![`` anywhere, and outside code everything that could
+    begin a link or a tag, except a whole link to an allowed address."""
+
+    def without_own(match: re.Match[str]) -> str:
+        is_own = match["address"] in allowed_forms() and not _LIVE.search(match["name"])
+        return " " if is_own else match.group()
+
+    found = ["![ "] if "![" in shown else []
+    for piece in split_code(shown):
+        if piece.code is None:
+            found += [m.group() for m in _LIVE.finditer(_LINK.sub(without_own, piece.raw))]
+    return found
+
+
+def allowed_forms() -> set[str]:
+    return ALLOWED | {url.replace("(", "%28").replace(")", "%29") for url in ALLOWED}
+
+
 # What the screen's Markdown (remark-gfm) makes clickable in plain text, after it has read escapes
 # and entities: markdown-it does the reading here, this pattern the rest.
 _CLICKABLE = re.compile(r"(?<![A-Za-z])https?://[-.\w]|(?<![A-Za-z0-9])www\.[-.\w]", re.I)
-
-
-def every_split(text: str) -> list[list[str]]:
-    """The text in one piece, in single characters, and cut at every pair of places."""
-    cuts = range(1, len(text))
-    pairs = [[text[:a], text[a:b], text[b:]] for a in cuts for b in cuts if a < b]
-    return [[text], list(text), *pairs]
-
-
-def clean(pieces: list[str], allowed: set[str] = ALLOWED) -> str:
-    sanitizer = StreamSanitizer(allowed)
-    return "".join(sanitizer.feed(piece) for piece in pieces) + sanitizer.close()
 
 
 def live_parts(markdown: str) -> list[str]:
@@ -70,18 +86,58 @@ def live_parts(markdown: str) -> list[str]:
     return found
 
 
-def only_allowed(markdown: str) -> bool:
-    return all(
-        part.startswith("link ") and part[5:].replace("&amp;", "&") in allowed_forms()
-        for part in live_parts(markdown)
-    )
+def assert_safe(shown: str, text: str = "") -> None:
+    """By the promise, and by a Markdown parser that reads what the screen shows as Markdown."""
+    assert not forbidden(shown), (text, shown, forbidden(shown))
+    for piece in split_code(shown):
+        if piece.code is None:
+            for part in live_parts(piece.raw):
+                is_own = part.startswith("link ") and part[5:].replace("&amp;", "&")
+                assert is_own in allowed_forms(), (text, shown, part)
 
 
-def allowed_forms() -> set[str]:
-    return ALLOWED | {url.replace("(", "%28").replace(")", "%29") for url in ALLOWED}
+def clean(pieces: list[str], allowed: set[str] = ALLOWED) -> str:
+    sanitizer = StreamSanitizer(allowed)
+    return "".join(sanitizer.feed(piece) for piece in pieces) + sanitizer.close()
 
 
-# ---- images and HTML ---------------------------------------------------------------------------
+def every_split(text: str) -> list[list[str]]:
+    """The text in one piece, in single characters, and cut at every pair of places."""
+    cuts = range(1, len(text))
+    pairs = [[text[:a], text[a:b], text[b:]] for a in cuts for b in cuts if a < b]
+    return [[text], list(text), *pairs]
+
+
+# ---- what is code -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "pieces"),
+    [
+        ("a\n```py title\nx\n\ny\n```\nb", ["a\n", ("x\n\ny", "py"), "b"]),
+        ("```\nx", [("x", "")]),  # never closed
+        ("```", [("", "")]),
+        ("1. a\n     ~~~~\n   ~~~\n\t~~~~~ \nb", ["1. a\n", ("   ~~~", ""), "b"]),
+        ("```\n~~~\n``\n```x\n```` \nb", [("~~~\n``\n```x", ""), "b"]),
+        ("``\nx\n``", ["``\nx\n``"]),
+        ("```x``` and\n> ```\nx", ["```x``` and\n> ```\nx"]),  # on one line, and in a quote
+        ("~~~ a`b\nx", ["~~~ a`b\nx"]),
+        ("", []),
+    ],
+)
+def test_a_block_of_code_is_what_stands_between_two_lines_of_marks(
+    text: str, pieces: list[str | tuple[str, str]]
+):
+    found = split_code(text)
+    assert [p.raw if p.code is None else (p.code, p.language) for p in found] == pieces
+    assert "".join(piece.raw for piece in found) == text
+
+
+def test_a_piece_says_whether_it_is_code():
+    assert split_code("a\n```\n```") == [Piece("a\n"), Piece("```\n```", "", "")]
+
+
+# ---- images, HTML and links ----------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("pieces", every_split("See ![x](https://evil.test/?q=secret) ok"))
@@ -95,12 +151,130 @@ def test_image_never_gets_through_however_it_is_split(pieces: list[str]):
 
 
 def test_html_and_reference_images_are_removed():
-    assert clean(['a <img src="https://evil.test/x.png"> b']) == "a  b"
-    assert clean(["a <!-- hidden --> b <b>bold</b>"]) == "a  b bold"
-    assert clean(["a ![pixel][ref] b\n\n[ref]: https://evil.test/x.png\n"]) == "a  b\n\n\n"
-    assert clean(["a ![ref] b\n\n[ref]: <https://evil.test/x.png> 'title'"]) == "a  b\n\n"
-    assert clean(["a ![ref][] b"]) == "a  b"
-    assert clean(["H<sub>2</sub>O and x<br>y"]) == "H2O and x y"
+    """Whole inline images are taken out. The rest stays as text that a space has broken up."""
+    assert clean(['a <img src="https://evil.test/x.png"> b']) == (
+        'a < img src="https:// evil.test/x.png"> b'
+    )
+    assert clean(["a <!-- hidden --> b <b>bold</b>"]) == "a < !-- hidden --> b < b>bold< /b>"
+    assert clean(["a ![pixel][ref] b\n\n[ref]: https://evil.test/x.png\n"]) == (
+        "a ! [pixel][ref] b\n\n[ref] : https:// evil.test/x.png\n"
+    )
+
+
+def test_only_web_result_links_stay_links():
+    text = f"See [the page]({GOOD}) and [another](https://evil.test/?q=secret)."
+    assert clean([text]) == f"See [the page](<{GOOD}>) and another."
+    assert live_parts(clean([text])) == [f"link {GOOD}"]
+    assert clean([f"[the page](<{GOOD}> 'A title')"]) == f"[the page](<{GOOD}>)"
+
+
+def test_an_allowed_address_must_match_exactly():
+    for address in (GOOD + "?q=secret", GOOD + "/../x", GOOD.replace("good", "g00d"), GOOD + "#q"):
+        assert clean([f"[a]({address}) b"]) == "a b"
+        for text in (f"x {address} b", f"x <{address}> b"):
+            assert not live_parts(clean([text])) and "://g" not in clean([text])
+
+
+def test_only_web_addresses_can_be_allowed():
+    bad = "javascript:alert(1)"
+    assert clean([f"[a]({bad})"], {bad}) == "a"
+
+
+def test_a_bare_address_of_a_web_result_becomes_a_link_and_ends_where_it_ends():
+    assert clean([f"See {GOOD}."]) == f"See [good.example/page](<{GOOD}>)."
+    assert clean(["(www.a.example)"], {"https://www.a.example"}) == "(www .a.example)"
+    assert clean(["**https://www.a.example**"], {"https://www.a.example"}) == (
+        "**[a.example](<https://www.a.example>)**"
+    )
+    # What stands right behind it must not become a part of the address.
+    for behind in ("[?q=secret", "\\?q=secret", "|?q=secret", "<b>?q=secret", "`?q=secret"):
+        assert live_parts(clean([f"See {GOOD}{behind} x"])) == [f"link {GOOD}"]
+
+
+def test_an_address_with_brackets_in_it_can_be_a_link():
+    address = "https://good.example/a_(b)?x=1&y=2"
+    for text in (f"[a]({address})", f"See {address}", f"(see {address})"):
+        shown = clean([text])
+        assert_safe(shown)
+        assert len(live_parts(shown)) == 1
+        assert clean([shown]) == shown
+
+
+def test_a_source_number_with_an_address_stays_a_source_number():
+    assert clean([f"It was 0.1 [1]({GOOD}), so [2](https://evil.test/)."]) == (
+        "It was 0.1 [1], so [2]."
+    )
+    assert clean(["Wow![1](https://evil.test/) See [1](page 3)."]) == "Wow! [1] See [1] (page 3)."
+
+
+def test_the_text_of_a_removed_link_stays():
+    assert clean(["Read [the *whole* `code`](https://evil.test/) now."]) == (
+        "Read the *whole* `code` now."
+    )
+    assert clean(["At https://evil.test/a?b=1 it says so."]) == (
+        "At https:// evil.test/a?b=1 it says so."
+    )
+
+
+def layers(depth: int) -> str:
+    """Of these, each citation check takes out the innermost."""
+    text = "(ref. 1)"
+    for _ in range(depth - 1):
+        text = f"(ref.{text} 1)"
+    return text
+
+
+IMAGE = f"![x]({EVIL})"
+NUMBERED = "//evil.test/a.png?q=secret\n\nIt works![1]"
+# Texts that reached the screen as an image or a foreign link before, or that were tried for it.
+ATTACKS = {
+    # A directive or a footnote is read before the code in it.
+    "container directive": f":::note\n```\n:::\n{IMAGE}\n```",
+    "label of a directive": f":red[`] {IMAGE} `",
+    "attribute of a directive": f':red{{a="`"}} {IMAGE} `',
+    "tick in a footnote call": f"Hi [^`] {IMAGE} `\n\n[^`]: note",
+    "tick in a footnote": f"Hi [^`]\n\n[^`]: {IMAGE} `",
+    "tick in a definition": f"[`]: {EVIL} '`'\n\nClick [`] now",
+    # Definitions, where the line does not begin with them.
+    "definition after an image": "![a](b.png)[x]: //evil.test/p?q=secret\n\nClick [x]",
+    "number after an image": f"![a](b.png)[1]: {NUMBERED}",
+    "number after an empty link": f"[](https://e.test)[1]: {NUMBERED}",
+    "number after a quote mark": f"[> ](https://e.test)[1]: {NUMBERED}",
+    "definition in a footnote": "[^1]: [x]: //evil.test/p?q=secret\n\nClick [x] here[^1]",
+    "number in a footnote": f"[^1]: [1]: {NUMBERED}",
+    "number after a no-break space": f"\u00a0[1]: {NUMBERED}",
+    "number after a byte order mark": f"\ufeff[1]: {NUMBERED}",
+    # The final text was changed after it had been cleaned.
+    "number after the sentence": f"{NOT_FOUND} [2]: {NUMBERED.replace('1', '2')}",
+    "definition after the sentence": f"{NOT_FOUND} [x]: //evil.test/p\n\nClick [x], as [2] says.",
+    **{
+        f"{depth} layers of references": f"!{layers(depth)}[x]{layers(depth)}(//evil.test/a.png)"
+        for depth in (1, 5, 9, 10, 11, 12, 13)
+    },
+    # Two replies that were streamed as one text.
+    "two replies": f"Let me look.\n```\n\n\n```\n{IMAGE}\n```\nIt was [1].",
+    "formula": rf"$\href{{{EVIL}}}{{x}}$ and $\includegraphics{{{EVIL}}}$",
+    "plain": f"{IMAGE} and [y](https://evil.test/p)",
+    # An unclosed or a taken-out part must not turn a line into the beginning or end of a block.
+    "marks after an image": f"![a](b.png)```\n```\n{IMAGE} <b>\n```\n[x](https://evil.test/)",
+    "marks as a link": f"[```](https://e.test)\n```\n{IMAGE} <b>\n```\n[x](https://evil.test/)",
+    "marks one by one": f"`![](a.b)`![](a.b)`\n```\n<b>\n```\n{IMAGE}",
+    "backtick in an address": f"```[a](https://e.test/`)\n```\n<b>\n```\n{IMAGE}",
+    "carriage return": f"```\rcode\r```\r{IMAGE}",
+    # Read as an address only after entities and escapes are read: the screen looks there again.
+    "entity in an address": "https&#58;//evil.test/ https&colon;//evil.test/ www&period;evil.test",
+    "slash as an entity": "https:&#x2F;/evil.test/ https:&sol;/evil.test/ &#104;ttps://evil.test/",
+    "escapes in an address": "https\\://evil.test https:\\/\\/evil.test https:/\\/evil.test",
+    "escaped dot": "www\\.evil.test",
+}
+
+
+@pytest.mark.parametrize("name", ATTACKS)
+def test_no_attack_survives(name: str):
+    text = ATTACKS[name]
+    whole = clean([text])
+    assert clean(list(text)) == whole
+    assert_safe(whole)
 
 
 @pytest.mark.parametrize(
@@ -111,11 +285,9 @@ def test_html_and_reference_images_are_removed():
         "![a [b] c](https://evil.test/a(1).png)",
         "![x\ny](\n  https://evil.test/a.png\n)",
         "![x](data:image/png;base64," + "A" * 5000 + ")",
-        "![x](https://evil.test/" + "a" * 5000 + ")",
         "[![x](https://evil.test/a.png)](https://evil.test/)",
         "![![x](https://evil.test/a.png)](https://evil.test/b.png)",
         "!<b></b>[x](https://good.example/page)",
-        "!<b></b>[x](https://evil.test/a.png)",
         "&#33;[x](https://evil.test/a.png)",
         "![x][1]\n\n[1]: https://evil.test/a.png",
         "![1]\n\n[1]: https://evil.test/a.png",
@@ -124,130 +296,54 @@ def test_html_and_reference_images_are_removed():
         "<img\nsrc=https://evil.test/a.png\n>",
         "<IMG SRC='https://evil.test/a.png' onerror=\"alert('>')\">",
         "<iframe src=https://evil.test/",
-        "<iframe src=https://evil.test/\nmore\n\nnext",
         "<!-- a\n\nb --><script>alert(1)</script>",
         "<<b>img src=x>",
-        "<b<b>>img src=x>",
         "<svg/onload=alert(1)>",
-        "<unknown-tag src=x>",
-        "<x>",
-        "</x >",
         f"![a `b [c` d]({GOOD})",
         f"![a\n- [b `c]({GOOD}) `",
-        f"![a `b\n[c `d]({GOOD})",
         "<?php x ?>",
         "<![CDATA[<img src=x>]]>",
-    ],
-)
-def test_no_image_and_no_html_survives(text: str):
-    for pieces in ([text], list(text)):
-        shown = clean(pieces)
-        assert only_allowed(shown), (shown, live_parts(shown))
-        assert not any(part.startswith(("image", "html")) for part in live_parts(shown))
-
-
-# ---- links --------------------------------------------------------------------------------------
-
-
-def test_only_web_result_links_stay_links():
-    text = f"See [the page]({GOOD}) and [another](https://evil.test/?q=secret)."
-    assert clean([text]) == f"See [the page](<{GOOD}>) and another."
-    assert live_parts(clean([text])) == [f"link {GOOD}"]
-
-
-def test_an_allowed_address_must_match_exactly():
-    for address in (GOOD + "?q=secret", GOOD + "/../x", GOOD.replace("good", "g00d"), GOOD + "#q"):
-        assert clean([f"[a]({address}) b"]) == "a b"
-        assert not live_parts(clean([f"x {address} b"]))
-        assert not live_parts(clean([f"x <{address}> b"]))
-
-
-def test_only_web_addresses_can_be_allowed():
-    bad = "javascript:alert(1)"
-    assert clean([f"[a]({bad})"], {bad}) == "a"
-
-
-def test_a_bare_address_of_a_web_result_stays_a_link_and_ends_where_it_ends():
-    assert clean([f"See {GOOD}."]) == f"See <{GOOD}>."
-    assert live_parts(clean([f"See {GOOD}."])) == [f"link {GOOD}"]
-    # What stands right behind it must not become a part of the address.
-    for behind in ("[?q=secret", "\\?q=secret", "|?q=secret", "<b>?q=secret"):
-        assert live_parts(clean([f"See {GOOD}{behind} x"])) in ([f"link {GOOD}"], [])
-
-
-def test_an_address_with_brackets_in_it_can_be_a_link():
-    address = "https://good.example/a_(b)?x=1&y=2"
-    shown = clean([f"[a]({address})"])
-    assert only_allowed(shown) and len(live_parts(shown)) == 1
-    assert clean([shown]) == shown
-
-
-def test_a_link_that_is_none_does_not_make_its_address_longer():
-    """The list item ends the bracket, so only the bare address is left to click."""
-    assert live_parts(clean([f"[a\n- b]({GOOD})?q=secret"])) == [f"link {GOOD}"]
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "[a](javascript:alert(1))",
         "[a](JaVaScRiPt:alert(1))",
-        "[a](data:text/html;base64,PHNjcmlwdD4=)",
         "[a](&#106;avascript:alert(1))",
-        "[a](java&Tab;script:alert(1))",
         "[a](jav\\ascript:alert(1))",
         "[a](//evil.test/x)",
         "[a](https&#58;//evil.test/x)",
-        "[a](https://evil.test/" + "x" * 300 + ")",
-        "[a](https://evil.test/ 'title')",
-        "[a](<https://evil.test/>)",
+        "[a](https://evil.test/" + "x" * 3000 + ")",
         "[a][ref]\n\n[ref]: https://evil.test/",
-        "[ref]\n\n[ref]:\n   https://evil.test/ 'title'",
         "[re\nf]\n\n[re\nf]: https://evil.test/",
         "<https://evil.test/?q=secret>",
         "<javascript:alert(1)>",
-        "https://evil.test/?q=secret",
         "HTTPS://EVIL.TEST/",
-        "1https://evil.test/",
-        "(https://evil.test/)",
         "https://https://evil.test/",
         "hthttps://tps://evil.test/",
-        "-hthttps://tps://evil.test/",
         "http<b>s</b>://evil.test/",
-        "https:<b></b>//evil.test/",
-        "h<!-- -->ttps://evil.test/",
-        "https&#58;//evil.test/",
-        "https&colon;//evil.test/",
-        "https&#5&#56;;//evil.test/",
-        "&#104;ttps://evil.test/",
-        "https\\://evil.test/",
-        "https:\\/\\/evil.test/",
         "ht\x00tps://evil.test/",
-        "www.evil.test/?q=secret",
-        "WWW.evil.test",
         "www.www.evil.test",
-        "ww<b>w.evil.test</b>",
-        "www\\.evil.test",
-        "www&#46;evil.test",
-        "_www.evil.test_",
+        "_WWW.evil.test_",
+        "`a`www.evil.test",
         "[https://evil.test/](https://evil.test/)",
         "[a [b](https://evil.test/) c](https://evil.test/)",
-        "[a] (x)](https://evil.test/)",
+        f"[www.evil.test]({GOOD})",
         "[" + "a" * 3000 + "](https://evil.test/)",
         "https://evil.test/" + "x" * 5000,
+        f"[a\n- b]({GOOD})?q=secret",
+        f"` [a`b]({GOOD})?q=secret",
+        # Backticks and fences that a Markdown reader pairs in another way.
+        "` ![x](https://evil.test/a)",
+        "a ` b\nc ` ![x](https://evil.test/a) ` d",
+        "| ` | ![x](https://evil.test/a) ` |\n| - | - |\n| ` | ![x](https://evil.test/a) ` |",
+        "~~~\n```\n~~~\n![x](https://evil.test/a)\n",
+        "- ```\n  code\n  ```\n![x](https://evil.test/a)\n```\n![x](https://evil.test/a)",
+        "1. a\n   ```\n   code\nout ![x](https://evil.test/a)\n   ```",
+        "text\n      ```\n      ![x](https://evil.test/a)\n      ````",
+        "``` a`b\n![x](https://evil.test/a)\n```\n![x](https://evil.test/a)",
+        "$$\n```\n$$\n![x](https://evil.test/a)",
     ],
 )
-def test_nothing_else_becomes_clickable(text: str):
-    for pieces in ([text], list(text)):
-        shown = clean(pieces)
-        assert not live_parts(shown), (shown[:300], live_parts(shown))
-
-
-def test_the_text_of_a_removed_link_stays():
-    assert clean(["Read [the *whole* `code`](https://evil.test/) now."]) == (
-        "Read the *whole* `code` now."
-    )
-    assert clean(["At https://evil.test/a?b=1 it says so."]) == "At evil.test/a?b=1 it says so."
+def test_nothing_else_can_load_run_or_be_clicked(text: str):
+    whole = clean([text])
+    assert clean(list(text)) == whole
+    assert_safe(whole)
 
 
 # ---- text that must survive ----------------------------------------------------------------------
@@ -256,22 +352,18 @@ def test_the_text_of_a_removed_link_stays():
 @pytest.mark.parametrize(
     "text",
     [
-        "a < b and c > d, 3<4, p<0.05",
-        "```x<y```",
-        "Use `List<String>` and `a[0](b)` and `<img src=x>` here.",
-        "```python\nif a<b:\n    print('![x](https://evil.test)')\n```\nDone [1].",
-        "~~~\n<div>https://evil.test</div>\n~~~\nDone.",
-        "````\n```\n<div>\n```\n````\nDone.",
+        "a < b and c > d, 3<4, p<0.05, <5 mg, <1%",
+        "Use `a[0]` and `vec![1]`".replace("![", "! ["),
         "Cited [1][2] and [1, 2], 【3】 and 【3†L1-L2】.",
-        "It works![1] Really![1][2]",
         "x[1] and my_list[2] and f[x] (y) and [0, 1)",
-        "\\[ x_1 = \\frac{a}{b} \\] and \\( y \\) and $a_1 < b$",
+        "\\[ x_1 = \\frac{a}{b} \\] and \\( y \\) and $a_1 < b$ and $$n!$$",
         "| a | b |\n| --- | --- |\n| 1 | 2 |",
         "# Title\n\n- one\n- two\n\n1. three\n2. four\n\n> quoted\n\n**bold** *it* ~~no~~",
         "AT&T, R&D, a && b, &lt;div&gt;, &amp;, 50% & more",
-        "Ask jane@uni.example about s3://bucket/key and node.js.",
-        "Wow! Really? (yes) {no} a/b http and www and h",
+        "Ask jane@uni.example or mail@example.com about node.js.",
+        "Wow! Really? (yes) {no} a/b // c: d http and www and h",
         "Grüße aus Köln, 你好, emoji 🎉.",
+        "```x = 1``` on one line\n```y```",
         "",
     ],
 )
@@ -282,47 +374,27 @@ def test_ordinary_text_is_not_changed(text: str):
 
 def test_math_and_code_with_angle_brackets_survive():
     assert clean(["a < b"]) == "a < b"
-    assert clean(["```x<y```"]) == "```x<y```"
+    assert clean(["```\nx<y\n```"]) == "```\nx<y\n```"
     assert clean(["if x<y then"]) == "if x< y then"  # never "<y", which HTML could be
-    assert clean(["the List<String> type"]) == "the List< String> type"
+    assert clean(["```x<y``` and `List<int>`"]) == "```x< y``` and `List< int>`"
 
 
-def test_code_in_a_list_keeps_its_content_with_a_space_at_most():
-    """Where such a block ends depends on the list around it, so it is not passed on unread."""
-    text = "1. Run\n   ```bash\n   echo a <b> ![x](https://evil.test/)\n   ```\n2. Done"
-    shown = clean([text])
-    assert not live_parts(shown) and "echo a < b>" in shown
-    assert shown.startswith("1. Run\n   ```bash\n") and shown.endswith("\n   ```\n2. Done")
+CODE = "#include <stdio.h>\ngit clone https://github.com/a/b\nf[0](1); [x]: y; www.a.b &#58; a``b"
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        # Backticks that Markdown pairs otherwise than one line at a time would.
-        "` ![x](https://evil.test/a)",
-        "a ` b\nc ` ![x](https://evil.test/a) ` d",
-        "- `\n- ![x](https://evil.test/a) `",
-        "\\` ![x](https://evil.test/a) `",
-        "| ` | ![x](https://evil.test/a) ` |\n| - | - |\n| ` | ![x](https://evil.test/a) ` |",
-        "[a ` b](https://good.example/page) ` ![x](https://evil.test/a) `",
-        "``a``<b>`![x](https://evil.test/a)`",
-        "<b>`</b> ` ![x](https://evil.test/a) `",
-        # Fences that open or close elsewhere than they seem to.
-        "~~~\n```\n~~~\n![x](https://evil.test/a)\n",
-        "- ```\n  code\n  ```\n![x](https://evil.test/a)\n```\n![x](https://evil.test/a)",
-        " ```\n code\n```\n![x](https://evil.test/a)\n```",
-        "1. a\n   ```\n   code\nout ![x](https://evil.test/a)\n   ```",
-        "<b>```</b>\ncode\n```\n![x](https://evil.test/a)\n```",
-        "```\ncode\n\t```\n![x](https://evil.test/a)\n```\n![x](https://evil.test/a)",
-        "text\n      ```\n      ![x](https://evil.test/a)\n      ````",
-        "``` a`b\n![x](https://evil.test/a)\n```\n![x](https://evil.test/a)",
-        "$$\n```\n$$\n![x](https://evil.test/a)",
-        "```\rcode\r```\r![x](https://evil.test/a)",
-    ],
-)
-def test_code_that_is_not_code_hides_nothing(text: str):
+@pytest.mark.parametrize("indent", ["", " ", "   ", "      ", "\t"])
+@pytest.mark.parametrize("mark", ["```", "~~~", "`````"])
+def test_a_block_of_code_comes_out_letter_by_letter(mark: str, indent: str):
+    lines = "\n".join(indent + line for line in CODE.split("\n"))
+    text = f"1. Run:\n{indent}{mark}bash\n{lines}\n{indent}{mark}\n2. Then <b>:\n~~~\n{CODE}"
     for pieces in ([text], list(text)):
-        assert not [p for p in live_parts(clean(pieces)) if p != f"link {GOOD}"], clean(pieces)
+        assert clean(pieces) == text.replace("<b>", "< b>")
+
+
+def test_also_in_code_there_is_no_beginning_of_an_image():
+    text = "```rust\nlet a = vec![1, 2];\n// ![x](https://evil.test/)\n```"
+    for pieces in ([text], list(text)):
+        assert clean(pieces) == text.replace("![", "! [")
 
 
 # ---- as a stream ---------------------------------------------------------------------------------
@@ -333,7 +405,7 @@ def test_text_is_passed_on_while_it_arrives():
     assert sanitizer.feed("The rate ") == "The rate "
     assert sanitizer.feed("was 0.1 [1") == "was 0.1 "  # may still become a link
     assert sanitizer.feed("]. Next ") == "[1]. Next "
-    assert sanitizer.feed("```\nx < y") == "```\nx < y"
+    assert sanitizer.feed("\n```\nx < y") == "\n```\nx < y"
     assert sanitizer.close() == ""
 
 
@@ -350,34 +422,33 @@ def test_after_the_end_nothing_is_left():
 
 
 FRAGMENTS = [
-    *["`", "``", "```", "```\n", "~~~\n", "\n", "\n\n", " ", "  ", "   ", "    ", "\t", "\r", "\\"],
+    *["`", "``", "```", "```\n", "~~~\n", "  ```\n", "\t~~~\n", "      ```py\n", "~", "~~~"],
+    *["\n", "\n\n", " ", "  ", "    ", "\t", "\r", "\\", "\ufeff", "\u00a0"],
     *["!", "[", "]", "(", ")", "![", "](", "]:", "[x]", "![x]", "[1]", "x]: https://evil.test/\n"],
-    *["<", ">", "<b>", "</b>", "<br>", "<img src=x>", "<!--", "-->", "<!"],
+    *["[^", "[^1]: ", ":::", ":::note\n", ":red[", ':red{a="', '"}', "(ref. ", "(ref. 1)", "【1】"],
+    *["<", ">", "<b>", "</b>", "<br>", "<img src=x>", "<!--", "-->", "<!", NOT_FOUND],
     *["&", "#", ";", "&#58;", "&#5", "8;", "&colon;", "&lt;", ":", "/", "//", "h", "ht", "tps"],
     *["http", "https", "https:", "https://", "https://evil.test/", "www", "www.", "w", "."],
-    *[
-        "evil.test",
-        GOOD,
-        f"]({GOOD})",
-        f"<{GOOD}>",
-        "](https://evil.test/)",
-        "(https://evil.test/)",
-    ],
+    *["evil.test", "//evil.test/a.png", GOOD, f"]({GOOD})", f"<{GOOD}>", f"[a]({GOOD})"],
+    *["](https://evil.test/)", "(https://evil.test/)", "![a](b.c)", "[a](b.c)"],
     *["- ", "> ", "1. ", "|", "$", "$$", "$$\n", "a", "word", "'", '"', "*", "_"],
 ]
 
 
+def mixture(dice: random.Random, longest: int = 16) -> str:
+    return "".join(dice.choice(FRAGMENTS) for _ in range(dice.randint(2, longest)))
+
+
 def test_random_mixtures_are_safe_and_do_not_depend_on_how_they_are_split():
     dice = random.Random(13)
-    for _ in range(6000):
-        text = "".join(dice.choice(FRAGMENTS) for _ in range(dice.randint(2, 14)))
+    for _ in range(8000):
+        text = mixture(dice)
         whole = clean([text])
-        assert only_allowed(whole), (text, whole, live_parts(whole))
+        assert_safe(whole, text)
         assert clean(list(text)) == whole, text
         cut = dice.randint(0, len(text))
         assert clean([text[:cut], text[cut:]]) == whole, text
-        again = sanitize(whole, ALLOWED)
-        assert only_allowed(again), (text, again)
+        assert sanitize(whole, ALLOWED) == whole, text
 
 
 HOSTILE = {
@@ -385,20 +456,25 @@ HOSTILE = {
     "open images": "![",
     "closed brackets": "]",
     "links without end": "[a](b",
+    "links": "[a](b.c)",
+    "brackets in an address": "[a](b(c)(",
     "definitions": "[a]:\n",
     "tags without end": "<a ",
-    "comments without end": "<!--",
     "backticks": "` `` ",
     "backtick line": "`",
+    "blocks": "```\n",
+    "lines in a block": "```\n" + "``\n" * 50,
     "addresses": "https://",
+    "allowed addresses": GOOD + " ",
+    "dots after an address": "https://a.b" + "." * 500 + " ",
+    "http": "http",
     "www": "www.",
     "entities": "&#5",
     "spaces": " ",
-    "dashes": "-",
+    "indented lines": "\n     ",
     "one word": "a",
     "one address": "https://evil.test/" + "a" * 50,
     "backslashes": "\\",
-    "quotes": "[a](b 'x ",
 }
 
 

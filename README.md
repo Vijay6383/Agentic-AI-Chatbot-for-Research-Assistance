@@ -21,9 +21,11 @@ search is back, with an agent that decides when to use it; the Python tool still
   searches your documents, up to two more times with other words when the first search finds nothing
   useful, and then answers with the file and page of each source it cites. Follow-up questions
   ("And in the South?") are understood from the chat. The server checks every answer: a number that
-  belongs to no source is removed, and so is every link that does not lead to a web page found for
-  this question. If the documents do not contain the answer, it says so. While a document is still
-  being processed, a question about it gets that as the answer, and other questions are answered.
+  belongs to no source is removed, and so are images and the address of every link that does not
+  lead to a web page found for this question. Any other web address is broken up by a space, so it
+  cannot be clicked, except in a block of code, which is only shown. Email addresses stay as they
+  are. If the documents do not contain the answer, it says so. While a document is still being
+  processed, a question about it gets that as the answer, and other questions are answered.
 - Each answer has a label in the API: from your documents, from the web, from both, from the
   model's own knowledge, or not found.
 - Web search, when you put a `TAVILY_API_KEY` in `.env`. It is used when your documents do not

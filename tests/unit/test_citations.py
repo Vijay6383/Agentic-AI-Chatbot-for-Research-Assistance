@@ -108,8 +108,14 @@ def test_adjacent_markers_all_count():
 
 
 def test_code_with_any_number_of_backticks_is_left_alone():
-    text = "Run ``x[7]`` and ```y[8]``` and ````\nz[9] [8]\n```` then [1]."
+    text = "Run ``x[7]`` and ```y[8]```:\n````\nz [9]\n```\n [8]\n````\nThen [1]."
     assert check_citations(text, {1}) == CheckedAnswer(text, [1])
+
+
+def test_a_block_of_code_is_what_the_sanitizer_calls_one():
+    text = "1. So:\n      ~~~py\n      a [7]\n      ~~~\nThen [1]."
+    assert check_citations(text, {1}) == CheckedAnswer(text, [1])
+    assert check_citations("So ```\na [7]\nb [1]", {1}) == CheckedAnswer("So ```\na\nb [1]", [1])
 
 
 # ---- what counts as "an index after a name" ----------------------------------------------------

@@ -9,6 +9,7 @@ from research_assistant.agent.brackets import (
     IndexChecker,
     parse_group,
 )
+from research_assistant.agent.sanitize import split_code
 
 # The largest source number that can be a citation; a bigger number is something else.
 MAX_SOURCE_NUMBER = 99
@@ -16,13 +17,8 @@ MAX_SOURCE_NUMBER = 99
 _SPACE = r"(?P<space>(?:(?<![ \t])[ \t]++)?+)"
 # The last form is ours: ``protect_references`` writes it for the model, which may copy it.
 _MARKER = re.compile(rf"{_SPACE}(?:{SQUARE_GROUP}|{WIDE_GROUP}|\(ref\. (?P<ours>[\d, \-]+)\))")
-# Fenced code (three or more backticks, also never closed) and inline code with any number of
-# backticks: the closing run must be as long as the opening one. Text inside is not touched.
-_CODE = re.compile(
-    r"(?P<fence>`{3,}).*?(?:(?P=fence)(?!`)|\Z)"
-    r"|(?P<tick>`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)(?P=tick)(?!`)",
-    re.DOTALL,
-)
+# Inline code with any number of backticks: the closing run must be as long as the opening one.
+_INLINE_CODE = re.compile(r"(?P<tick>`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)(?P=tick)(?!`)", re.DOTALL)
 
 
 @dataclass(frozen=True)
@@ -64,10 +60,14 @@ def check_citations(text: str, valid: set[int]) -> CheckedAnswer:
         return _MARKER.sub(lambda match: fix(match, checker), segment)
 
     parts: list[str] = []
-    position = 0
-    for code in _CODE.finditer(text):
-        parts.append(fix_segment(text[position : code.start()]))
-        parts.append(code.group())
-        position = code.end()
-    parts.append(fix_segment(text[position:]))
+    for piece in split_code(text):
+        if piece.code is not None:
+            parts.append(piece.raw)
+            continue
+        position = 0
+        for code in _INLINE_CODE.finditer(piece.raw):
+            parts.append(fix_segment(piece.raw[position : code.start()]))
+            parts.append(code.group())
+            position = code.end()
+        parts.append(fix_segment(piece.raw[position:]))
     return CheckedAnswer("".join(parts), used)

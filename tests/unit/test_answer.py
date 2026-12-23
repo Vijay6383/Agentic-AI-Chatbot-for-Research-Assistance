@@ -1,13 +1,17 @@
 """From the model's words to the answer: the label, the fixed sentence, and what is streamed."""
 
+import random
+
 import pytest
-from test_sanitize import only_allowed
+from test_sanitize import ALLOWED, ATTACKS, GOOD, assert_safe, mixture
 
 from research_assistant.agent.answer import AnswerStream, clean, finish
+from research_assistant.agent.citations import check_citations
 from research_assistant.agent.events import Source
 from research_assistant.agent.prompts import NOT_FOUND
+from research_assistant.agent.sanitize import sanitize
 
-PAGE = "https://good.example/page"
+PAGE = GOOD
 DOCUMENT = Source(1, "document", None, "paper.pdf", None, "The rate was 0.1.")
 WEB = Source(2, "web", None, "A page", PAGE, "Dropout is a method.")
 BOTH = {1: DOCUMENT, 2: WEB}
@@ -87,9 +91,91 @@ def test_the_sentence_is_kept_before_an_answer_from_the_web():
 )
 def test_what_a_removal_joins_is_checked_again(text: str):
     checked = clean(text, {1}, {PAGE})
-    assert only_allowed(checked.text), checked.text
+    assert_safe(checked.text, text)
     assert "[7]" not in checked.text
     assert set(checked.used) <= {1} and all(f"[{n}]" in checked.text for n in checked.used)
+
+
+def assert_final(text: str, *, only_weak: bool) -> None:
+    """The answer keeps the promise of the sanitizer, and nothing is left to do for either check."""
+    answer = finish(text, {2: WEB} if only_weak else BOTH, ALLOWED, only_weak=only_weak)
+    assert_safe(answer.text, text)
+    assert sanitize(answer.text, ALLOWED) == answer.text, text
+    again = check_citations(answer.text, {1, 2})
+    assert again.text == answer.text, text
+    assert sorted(again.used) == [source.marker for source in answer.sources], text
+
+
+@pytest.mark.parametrize("only_weak", [False, True])
+@pytest.mark.parametrize("name", ATTACKS)
+def test_no_attack_is_in_the_final_text(name: str, only_weak: bool):
+    for text in (ATTACKS[name], f"{ATTACKS[name]} [2]", f"{NOT_FOUND} {ATTACKS[name]}\n\n[2]"):
+        assert_final(text, only_weak=only_weak)
+
+
+def test_the_final_text_of_random_mixtures_is_safe_and_settled():
+    dice = random.Random(14)
+    for _ in range(6000):
+        text = mixture(dice)
+        assert_final(text, only_weak=dice.random() < 0.3)
+
+
+def test_a_text_that_does_not_settle_loses_its_brackets():
+    layers = "(ref. 1)"
+    for _ in range(12):
+        layers = f"(ref.{layers} 1)"
+    shown = finish(f"a [1] {layers} b", BOTH, {PAGE}, only_weak=False)
+    assert not set("[]()") & set(shown.text) and shown.sources == []
+
+
+def test_a_source_that_is_code_once_the_sentence_is_cut_off_does_not_count():
+    answer = finish(f"{NOT_FOUND} ```\nx [2]\n```", BOTH, {PAGE}, only_weak=False)
+    assert (answer.text, answer.label, answer.sources) == (NOT_FOUND, "not_found", [])
+
+
+ORDINARY = {
+    "It costs $5 [1] and $10 [2].": None,
+    "The fee is $5 to $10 per day [1].": None,
+    "Use $x_1 < y$ and $$\\frac{a}{b}$$ here [1].": None,
+    "R&D and AT&T grew 5% [1].": None,
+    "If a < b and c > d, then a<b holds [1].": "If a < b and c > d, then a< b holds [1].",
+    "Use `List<int>` or List<int> in C++ [1].": "Use `List< int>` or List< int> in C++ [1].",
+    "- one [1]\n- two [2]\n    - nested [3]": None,
+    "| a | b |\n|---|---|\n| 1 | 2 [1] |": None,
+    "```python\nx = a[1]\nif x < 3 and y > 2: print('<b>')\n```\nDone [1].": None,
+    "Mail me at jo@example.com [1].": None,
+    "See https://example.com/x for more [1].": "See https:// example.com/x for more [1].",
+    "x[1] is the first element of the array, see [1].": None,
+    'He said "yes" - it\'s fine\u2026 [1][2]': None,
+    "Der \u00c4rger \u00fcber 5 \u00b0C \u2264 T < 10 \u00b0C [1].": None,
+    "**Bold**, *italic*, ~~old~~, H~2~O, 10^-3 [1].": None,
+    "1. First [1]\n2. Second [2]\n\n> quote [3]": None,
+    "p < 0.001, n<50, <1%, <5 mg [1]": None,
+    "a & b; &c. Q&A? AT&T; fish&chips [1]": None,
+    "Path C:\\Users\\x\\[1] and \\alpha [1]": None,
+    "Array arr[i][j] and f(x)[0] [1]": None,
+    "[Note] this is (important) [1]": None,
+    "[1] says so. [2]: this too.": "[1] says so. [2] : this too.",
+    "What! [1] Really! [2]": None,
+    "Wow![1] nice": "Wow! [1] nice",
+    "(see [1](page 3))": "(see [1] (page 3))",
+    "Text [1], [2], and [3].": None,
+    "Text [1, 2] and [1-3].": "Text [1][2] and [1][2][3].",
+    "Text\u30101\u2020source\u3011 ok": "Text[1] ok",
+    "Cost: \\$5 [1]": None,
+    "\\(x<y\\) and \\[a<b\\] [1]": "\\(x< y\\) and \\[a< b\\] [1]",
+    "Tom <tom@example.com> wrote [1]": "Tom < tom@example.com> wrote [1]",
+    "Press <Enter> to go on [1]": "Press < Enter> to go on [1]",
+    "if x<y then z>w [1]": "if x< y then z>w [1]",
+}
+
+
+@pytest.mark.parametrize("text", ORDINARY)
+def test_what_the_cleaning_does_to_ordinary_answers(text: str):
+    documents = {n: Source(n, "document", None, "a.pdf", None, "x") for n in (1, 2, 3)}
+    answer = finish(text, documents, set(), only_weak=False)
+    assert answer.text == (ORDINARY[text] or text)
+    assert answer.sources and answer.label == "documents"
 
 
 # ---- the stream ---------------------------------------------------------------------------------

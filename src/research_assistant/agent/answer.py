@@ -36,20 +36,25 @@ class Answer:
     sources: list[Source]
 
 
-def clean(text: str, numbers: set[int], addresses: set[str]) -> CheckedAnswer:
-    """Take out what must not be shown and every number that is not one of ``numbers``.
+# An ordinary answer settles in one or two rounds.
+_ROUNDS = 5
+_ANY_BRACKET = re.compile(r"[\[\]\u3010\u3011()]")
 
-    Each of the two can put together something that the other has to see, so they take turns
-    until nothing changes.
+
+def clean(text: str, numbers: set[int], addresses: set[str]) -> CheckedAnswer:
+    """The text as it may be shown, with no source number that is not one of ``numbers``.
+
+    What comes back is always the sanitizer's own text, with nothing changed after it: it is
+    given back once the citation check leaves it as it is. A text that does not get there in a
+    few rounds was built to be put together by the checks, and loses all its brackets.
     """
-    for _ in range(10):
-        before = text
-        text = check_citations(sanitize(text, addresses), numbers).text
-        if text == before:
-            break
-    else:
-        text = sanitize(text, addresses)
-    return check_citations(text, numbers)
+    text = sanitize(text, addresses)
+    for _ in range(_ROUNDS):
+        checked = check_citations(text.strip(), numbers)
+        if checked.text == text:
+            return checked
+        text = sanitize(checked.text, addresses)
+    return CheckedAnswer(sanitize(_ANY_BRACKET.sub("", text).strip(), set()), [])
 
 
 def finish(
@@ -59,19 +64,22 @@ def finish(
     ``addresses`` those of the web pages. ``only_weak``: the documents were searched and hold
     nothing that fits, so only a web page can be the source of an answer."""
     checked = clean(text, set(sources), addresses)
-    shown = checked.text.strip()
+    shown = checked.text
+    start = _AT_THE_START.match(shown)
+    from_the_web = {sources[number].kind for number in checked.used} == {"web"}
+    if from_the_web and (only_weak or start):
+        # Without the sentence in front it is another text, so it is cleaned again.
+        checked = clean(shown[start.end() :] if start else shown, set(sources), addresses)
+        shown = f"{NOT_FOUND}\n\n{checked.text}"
     cited = [sources[number] for number in sorted(checked.used)]
     is_sentence = _letters(_MARKER.sub("", shown)) == _LETTERS
     if is_sentence or (not cited and (only_weak or says_not_found(shown))):
         return Answer(NOT_FOUND, "not_found", [])
     kinds = {source.kind for source in cited}
-    if kinds == {"web"}:
-        start = _AT_THE_START.match(shown)
-        if only_weak or start:
-            shown = f"{NOT_FOUND}\n\n{shown[start.end() :] if start else shown}"
-        return Answer(shown, "web", cited)
     if kinds == {"document"}:
         return Answer(shown, "documents", cited)
+    if kinds == {"web"}:
+        return Answer(shown, "web", cited)
     return Answer(shown, "mixed" if kinds else "general", cited)
 
 
