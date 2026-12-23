@@ -343,3 +343,13 @@ def test_statements_without_a_space_between_them():
         "- 港口在1912年建成[2]。",
         "- 没有人来[3]。",
     ]
+
+
+@pytest.mark.parametrize(
+    "said", ["It is about rain, " * 60, "", "In 1 the statement 1 was made."], ids=repr
+)
+def test_a_first_sentence_that_is_none_is_left_out(said: str):
+    llm = model(lambda prompt: said if "in one sentence" in prompt else copied(prompt))
+    summary = writer(llm).combined(document(11))
+    assert summary.text.startswith("- In 1 the statement 1 was made [1].")
+    check(summary, 11)

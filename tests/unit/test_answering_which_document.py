@@ -102,6 +102,9 @@ def test_a_number_in_a_name_is_no_place_either_when_the_name_is_not_shown():
     documents = ready(*(f"Paper {number} - Lee.pdf" for number in range(14, 0, -1)))
     assert names("paper 1", documents) == ["Paper 1 - Lee.pdf"]
     assert names("paper 14", documents) == names("1", documents) == ["Paper 14 - Lee.pdf"]
+    shown = ready("Paper 1 - my notes.pdf", "budget.md")
+    now = [*shown, *ready("Paper 1.pdf")]
+    assert names("paper 1", shown, now) == ["Paper 1.pdf"]
 
 
 def test_a_part_of_one_name_does_not_win_over_another_whole_name():
@@ -129,6 +132,18 @@ def test_the_line_that_says_how_many_more_is_no_place():
     assert names("the last one", documents) == ["j.pdf"]
     assert names("11", documents) is None and names("4 more", documents) is None
     assert names("k", documents) == ["k.pdf"]
+
+
+@pytest.mark.parametrize("answer", ["a new one", "all of them", "neither", "the other", "why?"])
+def test_a_word_of_another_answer_does_not_mean_the_name_that_holds_it(answer: str):
+    documents = ready(
+        "New rules.pdf",
+        "All of them say it.pdf",
+        "Neither here.pdf",
+        "Other birds.pdf",
+        "Why me.pdf",
+    )
+    assert names(answer, documents) is None
 
 
 @pytest.mark.parametrize("answer", ["later", "fine", "right", "book"])
