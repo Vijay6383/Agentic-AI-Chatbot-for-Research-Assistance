@@ -37,7 +37,7 @@ from research_assistant.agent.model_call import Stopped
 from research_assistant.api import messages
 from research_assistant.api.database import is_connection_failure
 from research_assistant.api.errors import plain_error
-from research_assistant.api.schemas import AnswerOut, ResultOut
+from research_assistant.api.schemas import AnswerOut, MessageOut, ResultOut
 from research_assistant.db.models import MessageStatus
 from research_assistant.errors import UserFacingError
 
@@ -191,7 +191,7 @@ class Answering:
                 self._tell(_line(_NAMES[type(event)], asdict(event)))
             assert result is not None  # the agent gives one or raises
             # It is saved also when the person has just left.
-            message = _save(partial(messages.save_answer, self._reply_id, result))
+            saved = _save(partial(messages.save_answer, self._reply_id, result))
         except Stopped:
             # Only a whole answer has sources, so no number in these words has one.
             text = clean("".join(words), set(), set()).text
@@ -199,13 +199,16 @@ class Answering:
             return None
         except Exception as error:
             return self._fail(error)
-        whole = ResultOut(message_id=message.id, **message.model_dump(include=_OF_THE_ANSWER))
-        return _line("result", whole.model_dump(mode="json"))
+        return _last_line(saved)
 
     def _fail(self, error: Exception) -> str:
         plain = plain_error(error)
-        _save(partial(messages.save_ending, self._reply_id, MessageStatus.FAILED, plain.message))
-        return _error_line(plain)
+        saved = _save(
+            partial(messages.save_ending, self._reply_id, MessageStatus.FAILED, plain.message)
+        )
+        if saved.status == MessageStatus.PENDING or saved.text == plain.message:
+            return _error_line(plain)
+        return _last_line(saved)  # the worker had ended the reply in another way
 
     def _tell(self, line: str | None) -> None:
         try:
@@ -234,6 +237,14 @@ def _save[T](save: Callable[[], T]) -> T:
 def _line(name: str, data: dict[str, Any]) -> str:
     # ASCII only, because some readers, httpx among them, also end a line at U+2028 and U+0085.
     return f"event: {name}\ndata: {json.dumps(data, ensure_ascii=True)}\n\n"
+
+
+def _last_line(saved: MessageOut) -> str:
+    """How the reply has ended, from what is saved."""
+    if saved.status != MessageStatus.DONE:
+        return _error_line(UserFacingError(saved.text))
+    whole = ResultOut(message_id=saved.id, **saved.model_dump(include=_OF_THE_ANSWER))
+    return _line("result", whole.model_dump(mode="json"))
 
 
 def _error_line(plain: UserFacingError) -> str:

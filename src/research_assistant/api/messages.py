@@ -7,7 +7,7 @@ beside their own answers, and a chat that is opened meanwhile shows that one is 
 
 from base64 import b64encode
 from collections import defaultdict
-from collections.abc import Container
+from collections.abc import Container, Sequence
 from dataclasses import asdict
 from uuid import UUID
 
@@ -57,6 +57,10 @@ def messages_of(session: Session, chat_id: UUID) -> list[MessageOut]:
     messages = session.scalars(
         select(Message).where(Message.chat_id == chat_id).order_by(Message.created_at, Message.id)
     ).all()
+    return _with_sources(session, messages)
+
+
+def _with_sources(session: Session, messages: Sequence[Message]) -> list[MessageOut]:
     ids = [message.id for message in messages]
     citations: dict[UUID, list[Citation]] = defaultdict(list)
     for citation in session.scalars(
@@ -120,15 +124,16 @@ def chat_title(question: str) -> str:
 
 
 def save_answer(reply_id: UUID, answer: AgentResult) -> MessageOut:
-    """Make ``answer`` the content of the reply, with its sources and images."""
+    """Make ``answer`` the content of the reply, with its sources and images. A reply that has
+    ended stays as it is: it was saved before the connection to the database broke, or it waited
+    for a summary, and the worker has ended it. Returns what is saved."""
     with session_scope() as session:
         # Locked before the reply: the order of ``db/row_locks.py``.
         cited = {source.hit.document_id for source in answer.sources if source.hit is not None}
         alive = documents_still_there(session, cited)
         reply = _lock_reply(session, reply_id)
-        if reply.status == MessageStatus.DONE:
-            # The database had saved it, and the connection ended before it could say so.
-            return next(m for m in messages_of(session, reply.chat_id) if m.id == reply_id)
+        if reply.status != MessageStatus.PENDING:
+            return _with_sources(session, [reply])[0]
         reply.status = MessageStatus.DONE
         reply.content = answer.text
         reply.label = answer.label
@@ -141,15 +146,16 @@ def save_answer(reply_id: UUID, answer: AgentResult) -> MessageOut:
         return _message_out(reply, citations, answer.images)
 
 
-def save_ending(reply_id: UUID, status: MessageStatus, text: str) -> None:
+def save_ending(reply_id: UUID, status: MessageStatus, text: str) -> MessageOut:
     """End the reply without an answer: it was interrupted, or failed. One that waits for a summary
-    is left as it is: the worker ends it (``summaries/replies.py``)."""
+    is left as it is: the worker ends it (``summaries/replies.py``). Returns what is saved."""
     with session_scope() as session:
         reply = _lock_reply(session, reply_id)
         # It may be done already: see ``save_answer``.
         if reply.status == MessageStatus.PENDING and reply.summary_id is None:
             reply.status = status
             reply.content = text
+        return _with_sources(session, [reply])[0]
 
 
 def _lock_reply(session: Session, reply_id: UUID) -> Message:

@@ -227,7 +227,10 @@ def _summarize_documents(
         link(request.reply_id, wanted[0][1])  # from here on the worker finishes the reply
     with timed(turn.timings, "summary"):
         summaries = wait_for(
-            wanted, get_stream_writer(), lambda seconds: pause(seconds, turn.stopped)
+            wanted,
+            get_stream_writer(),
+            lambda seconds: pause(seconds, turn.stopped),
+            request.reply_id,
         )
     if len(summaries) == 1:
         [only] = summaries

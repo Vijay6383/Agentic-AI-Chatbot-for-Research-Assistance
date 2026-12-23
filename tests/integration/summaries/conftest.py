@@ -100,10 +100,10 @@ def _look_often(monkeypatch: pytest.MonkeyPatch) -> None:
     LOOKED.clear()
     look, deadline = waiting._look, time.monotonic() + 90
 
-    def look_until(summary_ids: list[UUID]) -> Any:
+    def look_until(*wanted: Any) -> Any:
         assert time.monotonic() < deadline, "the summary was never finished"
         try:
-            return look(summary_ids)
+            return look(*wanted)
         finally:
             LOOKED.set()
 

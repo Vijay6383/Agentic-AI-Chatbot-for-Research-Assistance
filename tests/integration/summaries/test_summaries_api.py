@@ -1,6 +1,7 @@
 """Summaries through the API: the stream, a page that is closed, a document that is deleted."""
 
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any
 
@@ -9,14 +10,15 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from service_support import drain_jobs, serving, stream, upload, wait_until
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
-from summary_support import at_work, says, summarize_call
+from summary_support import LOOKED, at_work, says, summarize_call
 
 from research_assistant.agent.llm import ScriptedLLM
-from research_assistant.db.models import Job, Summary
+from research_assistant.db.models import Chat, Document, Job, Message, Summary
 from research_assistant.errors import UserFacingError
 from research_assistant.summaries.replies import DOCUMENT_DELETED
+from research_assistant.summaries.service import end_in_failure
 
 
 @contextmanager
@@ -62,6 +64,63 @@ def test_a_summary_that_fails_ends_the_stream_with_the_reason(
     reply = client.get(f"/chats/{chat}").json()["messages"][-1]
     assert (reply["status"], reply["text"]) == ("failed", "No more today.")
     assert db.scalar(select(Summary.error)) == "No more today."  # it was the worker that failed
+
+
+@contextmanager
+def waited_for(client: TestClient, scripted_llm: ScriptedLLM) -> Iterator[list[Any]]:
+    """The question for a summary waits, and no worker runs. When the block ends, the test waits
+    for the last event of the stream, which is then in the list."""
+    upload(client, "notes.txt", b"Sparrows were counted.")
+    chat = client.post("/chats").json()["id"]
+    says(scripted_llm, summarize_call("notes"))
+    LOOKED.clear()
+    last: list[Any] = []
+    with ThreadPoolExecutor(1) as pool:
+        asked = pool.submit(stream, client, chat, "Summarize my notes.")
+        assert LOOKED.wait(60)
+        yield last
+        last.append(asked.result(60)[-1])
+
+
+def test_a_reply_that_has_failed_is_not_filled_in_later(
+    client: TestClient, scripted_llm: ScriptedLLM, db: Session
+):
+    """The worker has given up, and the summary is asked for again in the same moment."""
+    with waited_for(client, scripted_llm) as last:
+        summary = db.scalars(select(Summary)).one()
+        assert end_in_failure(db, summary.id, "No more today.")
+        summary.status = "queued"
+        db.commit()
+        summary.status, summary.text, summary.citations = "ready", "Late.", []
+        db.commit()
+    assert last == [("error", {"message": "No more today.", "retry_after": None})]
+    reply = db.scalars(select(Message).where(Message.role == "assistant")).one()
+    db.refresh(reply)
+    assert (reply.status, reply.content) == ("failed", "No more today.")
+
+
+def test_a_reply_that_is_finished_is_the_answer_whatever_comes_next(
+    client: TestClient, scripted_llm: ScriptedLLM, db: Session
+):
+    """The document is deleted right after its summary was made."""
+    with waited_for(client, scripted_llm) as last:
+        reply = db.scalars(select(Message).where(Message.role == "assistant")).one()
+        reply.status, reply.content, reply.label = "done", "Sparrows.", "documents"
+        db.execute(delete(Document))
+        db.commit()
+    [(name, result)] = last
+    assert name == "result" and (result["text"], result["label"]) == ("Sparrows.", "documents")
+
+
+def test_nobody_waits_for_a_reply_whose_chat_is_deleted(
+    client: TestClient, scripted_llm: ScriptedLLM, db: Session
+):
+    with waited_for(client, scripted_llm) as last:
+        assert client.delete(f"/chats/{db.scalar(select(Chat.id))}").status_code == 204
+    assert last == [("error", {"message": "This chat was deleted.", "retry_after": None})]
+    app: FastAPI = client.app  # type: ignore[assignment]
+    assert app.state.places.taken == 0
+    assert db.scalar(select(Summary.status)) == "queued"  # it is made all the same
 
 
 @pytest.fixture

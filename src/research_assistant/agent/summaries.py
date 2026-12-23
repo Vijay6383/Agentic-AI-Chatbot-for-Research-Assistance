@@ -30,11 +30,18 @@ from research_assistant.agent.prompts import (
     without_marks,
 )
 from research_assistant.agent.sanitize import sanitize
-from research_assistant.db.models import Document, DocumentStatus, Summary, SummaryStatus
+from research_assistant.db.models import (
+    Document,
+    DocumentStatus,
+    Message,
+    MessageStatus,
+    Summary,
+    SummaryStatus,
+)
 from research_assistant.db.session import session_scope
 from research_assistant.db.setup import is_connection_failure
 from research_assistant.documents.detect import KNOWN_ENDINGS
-from research_assistant.errors import UserFacingError
+from research_assistant.errors import ChatDeleted, UserFacingError
 from research_assistant.search.service import SearchHit
 from research_assistant.summaries.replies import DOCUMENT_DELETED
 
@@ -152,13 +159,15 @@ def wait_for(
     wanted: list[tuple[Named, UUID]],
     tell: Callable[[ProgressEvent], None],
     pause: Callable[[float], None],
+    reply_id: UUID | None = None,
 ) -> list[Summarized]:
     """Wait until the worker has finished these summaries (a document and the ID of its summary
-    each), and tell how far they are. No session stays open between two looks."""
+    each), and tell how far they are. No session stays open between two looks. The wait is over,
+    with an error, when nobody can fill in the reply any more."""
     told = None
     while True:
         try:
-            rows = _look([summary_id for _, summary_id in wanted])
+            rows = _look([summary_id for _, summary_id in wanted], reply_id)
         except OperationalError as error:
             if not is_connection_failure(error):
                 raise
@@ -173,19 +182,27 @@ def wait_for(
         pause(LOOK_EVERY_SECONDS)
 
 
-def _look(summary_ids: list[UUID]) -> list[Row[Any]]:
-    """How these summaries stand, in this order. Raises when one of them will never be there."""
+def _look(summary_ids: list[UUID], reply_id: UUID | None) -> list[Row[Any]]:
+    """How these summaries stand, in this order. Raises when one of them will never be there, or
+    when the reply is not waiting any more."""
     query = select(
         Summary.id, Summary.status, Summary.progress, Summary.seconds_left, Summary.error,
         Summary.text, Summary.citations,
     ).where(Summary.id.in_(summary_ids))  # fmt: skip
     with session_scope() as session:
         found = {row.id: row for row in session.execute(query)}
+        reply = select(Message.status).where(Message.id == reply_id)
+        status = None if reply_id is None else session.scalar(reply)
     for summary_id in summary_ids:
         if summary_id not in found:
             raise UserFacingError(DOCUMENT_DELETED, status=404)
         if found[summary_id].status == SummaryStatus.FAILED:
             raise UserFacingError(found[summary_id].error or "", status=502)
+    if reply_id is not None and any(row.status != SummaryStatus.READY for row in found.values()):
+        if status is None:
+            raise ChatDeleted
+        if status != MessageStatus.PENDING:  # the API tells what is saved (``api/asking.py``)
+            raise UserFacingError("The answer has ended already.", status=409)
     return [found[summary_id] for summary_id in summary_ids]
 
 
