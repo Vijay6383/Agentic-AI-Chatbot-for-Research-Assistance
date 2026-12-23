@@ -35,6 +35,7 @@ from research_assistant.agent.answer import (
     EMPTY_ANSWER_MESSAGE,
     Answer,
     AnswerStream,
+    clean,
     finish,
     says_not_found,
     was_cut_off,
@@ -66,7 +67,11 @@ from research_assistant.agent.prompts import (
     system_prompt,
     without_roles,
 )
-from research_assistant.agent.summaries import documents_to_choose, names_to_tell
+from research_assistant.agent.summaries import (
+    ask_for_sources,
+    documents_to_choose,
+    names_to_tell,
+)
 from research_assistant.agent.tools import (
     MAX_QUERY_CHARS,
     MAX_SEARCHES,
@@ -190,6 +195,7 @@ def _first_state(request: AgentRequest) -> State:
         reply=None,
         cut_off=False,
         prompt=None,
+        uncited=None,
         fixed=None,
     )
 
@@ -211,8 +217,13 @@ def _decide(state: State, runtime: Runtime[Turn]) -> dict[str, Any]:
     try:
         with timed(turn.timings, "model"):
             reply = turn.patience.ask(lambda: _stream(state, runtime, tools, messages, sources))
-    except BrokenToolCall:
-        return {"wanted": [unnamed]} if unnamed else _broken(state, {"wanted": []})
+    except (BrokenToolCall, UserFacingError) as error:
+        if state["uncited"] is not None and not turn.spoke.is_set():
+            reply = state["uncited"]  # it is there, and better than an error
+        elif isinstance(error, UserFacingError):
+            raise
+        else:
+            return {"wanted": [unnamed]} if unnamed else _broken(state, {"wanted": []})
     wanted = [WantedCall(call["name"], call["args"]) for call in reply.tool_calls]
     if unnamed:  # the model may know from the chat which document is meant, and nothing else
         return {"wanted": wanted if _names_one_document(wanted) else [unnamed]}
@@ -227,6 +238,13 @@ def _decide(state: State, runtime: Runtime[Turn]) -> dict[str, Any]:
             query = _question_with_the_last_one(turn.request)
             wanted = [WantedCall("search_documents", {"query": query})]
     update: dict[str, Any] = {"wanted": wanted}
+    if _is_first_comparison(state) and not turn.spoke.is_set():
+        checked = clean(reply.text, set(sources), set())
+        if not checked.used:
+            prompt = ask_for_sources(messages, checked.text, turn.count)
+            return {**update, "uncited": reply, "prompt": (prompt, sources)}
+    if state["uncited"] is not None and not reply.text.strip():
+        reply = state["uncited"]
     if not wanted:
         update |= {"reply": reply.text, "sources": sources, "cut_off": was_cut_off(reply)}
     return update
@@ -248,6 +266,10 @@ def _names_one_document(wanted: list[WantedCall]) -> bool:
     if arguments is None or not _BY_NAME["summarize_documents"].fits(arguments):
         return False
     return len([name for name in arguments["names"] if name.strip()]) == 1
+
+
+def _is_first_comparison(state: State) -> bool:
+    return state["prompt"] is not None and state["uncited"] is None
 
 
 def _offered(state: State, turn: Turn) -> list[Tool]:
@@ -347,7 +369,9 @@ def _words(
 ) -> AnswerStream | None:
     """Where the words of the next reply go while it is written. None: they only come with the
     result, because nobody has looked into the documents yet, or because words of another reply
-    were passed on. Two replies in one text could change what each other means as Markdown."""
+    were passed on. Two replies in one text could change what each other means as Markdown.
+
+    The words of a comparison wait for the first source: without one it is asked for again."""
     turn = runtime.context
     can_search = any(tool.name == "search_documents" for tool in tools)
     if turn.spoke.is_set() or (can_search and not state["searches"]):
@@ -358,7 +382,8 @@ def _words(
         _send(runtime, TokenEvent(text))
 
     only_weak = found_nothing(state)
-    after = None if only_weak else SHORT_REPLY_CHARS if tools else 0
+    needs_source = only_weak or _is_first_comparison(state)
+    after = None if needs_source else SHORT_REPLY_CHARS if tools else 0
     addresses = turn.evidence.web_addresses
     return AnswerStream(pass_on, set(sources), addresses, only_weak=only_weak, after=after)
 
@@ -436,11 +461,14 @@ def _finish(state: State, runtime: Runtime[Turn]) -> dict[str, Any]:
         if not answer.text:
             raise UserFacingError(EMPTY_ANSWER_MESSAGE, status=502)
     text = answer.text
+    label = answer.label
+    if state["prompt"] is not None and label == "general":
+        label = "documents"  # a comparison is made from them alone, also when it names no source
     if state["cut_off"] and answer.label != "not_found":
         text += CUT_OFF_NOTE
     if state["web_failed"] and text == NOT_FOUND:
         text += f"\n\n{WEB_FAILED}"
-    result = AgentResult(text, answer.label, answer.sources, [], turn.timings)
+    result = AgentResult(text, label, answer.sources, [], turn.timings)
     _send(runtime, ResultEvent(result))
     return {}
 

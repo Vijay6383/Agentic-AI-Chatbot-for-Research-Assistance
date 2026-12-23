@@ -13,7 +13,7 @@ from typing import Any, NamedTuple, TypedDict
 from uuid import UUID
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import BaseMessage, HumanMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langgraph.config import get_stream_writer
 
 from research_assistant.agent.answer import Answer
@@ -104,6 +104,7 @@ class State(TypedDict):
     cut_off: bool  # the answer reached the length limit
     # What the model reads for its answer, in place of the usual prompt, with the sources in it.
     prompt: tuple[list[BaseMessage], dict[int, Source]] | None
+    uncited: AIMessage | None  # its first answer to that, which named no source
     fixed: Answer | None  # an answer that is there without asking the model
 
 

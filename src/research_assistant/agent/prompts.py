@@ -231,6 +231,28 @@ def comparing_prompt(key: str) -> str:
     return "\n".join([_COMPARING, _ANSWERING.format(key=key)])
 
 
+# After the question. Measured with qwen3:8b on six questions, each three times, for two and for
+# three documents: 198 of 198 statements had the number of a source, without these words 39 of 119.
+# The example says nothing, because a real sentence was copied into answers.
+HOW_TO_COMPARE = """\
+(Speak of what the documents say, not of the form of these texts. Write at most 6 lines, the most \
+important first, each a single statement about one document or about what several of them share. \
+Begin each with "- " and end it with the number of its source, like this:
+- ... [3].
+- ... [2][5].)"""
+
+
+def numbers_block(documents: list[tuple[str, list[int]]], key: str) -> str:
+    """Which numbers are whose, by the name of the document. Without it qwen3:8b cited one of two
+    documents for what the other one says, in 17 of 78 statements."""
+    lines = [
+        f"{' '.join(as_data(name, key).split())}: {''.join(f'[{number}]' for number in numbers)}"
+        for name, numbers in documents
+    ]
+    listed = "\n".join(["the numbers of the sources, by document", *lines])
+    return f"<source {key}>\n{listed}\n</source {key}>"
+
+
 def summary_block(filename: str, text: str, key: str) -> str:
     """The summary of one of the documents to compare. Its text has been through ``clean``, and
     holds the numbers of sources that must stay readable."""

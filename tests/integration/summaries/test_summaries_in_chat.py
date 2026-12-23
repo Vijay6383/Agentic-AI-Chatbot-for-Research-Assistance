@@ -25,7 +25,7 @@ from research_assistant.agent.events import (
 from research_assistant.agent.evidence import Selection, make_counter
 from research_assistant.agent.graph import Agent, AgentRequest
 from research_assistant.agent.llm import OLLAMA_ANSWER_TOKENS, OLLAMA_CONTEXT_TOKENS, ScriptedLLM
-from research_assistant.agent.prompts import STILL_PROCESSING
+from research_assistant.agent.prompts import CITE_AGAIN, HOW_TO_COMPARE, STILL_PROCESSING
 from research_assistant.db.models import Job, Summary, User
 from research_assistant.errors import UserFacingError
 from research_assistant.search.index import ChunkIndex
@@ -263,7 +263,7 @@ def test_comparing_two_documents_cites_both(
     cited = {s.marker: s.hit.document_id for s in result.sources if s.hit is not None}
     assert set(cited) == {1, 2, 3} and set(cited.values()) == {birds, boats}
     system, asked = (str(message.content) for message in scripted_llm.calls[-1])
-    assert scripted_llm.offered[-1] == [] and asked.endswith(question)
+    assert scripted_llm.offered[-1] == [] and asked.endswith(f"{question}\n\n{HOW_TO_COMPARE}")
     # One list of sources: a passage that a summary cites and the search finds has one number.
     by_text = {s.excerpt: s.marker for s in result.sources}
     first, may, second = (
@@ -272,8 +272,102 @@ def test_comparing_two_documents_cites_both(
     assert f"document: birds.pdf\nSparrows [{first}] in May [{may}]." in asked
     assert f"document: boats.pdf\nBoats [{second}]." in asked
     assert asked.count("Sparrows were counted.") == 1
+    # Which number is whose is said once more: qwen3:8b cited one document for the other.
+    of_birds = "".join(f"[{number}]" for number in sorted((first, may)))
+    assert f"birds.pdf: {of_birds}\n" in asked and f"boats.pdf: [{second}]\n" in asked
     notes = [event.note for event in events if isinstance(event, ProgressEvent)]
     assert notes and all(n.startswith(("Waiting for", "Summarizing b")) for n in notes)
+
+
+@pytest.fixture
+def two_summaries(
+    agent: Agent,
+    working: None,
+    scripted_llm: ScriptedLLM,
+    add: Callable[..., UUID],
+    alice: UUID,
+) -> None:
+    """birds.pdf and boats.pdf are summarized already."""
+    for name in ("birds", "boats"):
+        add(alice, Piece(f"{name} were counted."), filename=f"{name}.pdf")
+        says(scripted_llm, summarize_call(name), f"{name} [1].")
+        ask(agent, alice)
+    scripted_llm.calls.clear()
+
+
+@pytest.mark.parametrize(
+    ("second", "text", "markers"),
+    [
+        ("Birds [1] and boats [2].", "Birds [1] and boats [2].", [1, 2]),
+        ("Both count things.", "Both count things.", []),
+        (" ", "They are two summaries.", []),
+    ],
+    ids=["with sources", "again without", "empty"],
+)
+def test_a_comparison_without_a_source_is_asked_for_once_more(
+    agent: Agent,
+    scripted_llm: ScriptedLLM,
+    alice: UUID,
+    two_summaries: None,
+    second: str,
+    text: str,
+    markers: list[int],
+):
+    says(scripted_llm, summarize_call("birds", "boats"), "They are two summaries [7].", second)
+    result, events = ask(agent, alice, "Compare birds and boats.")
+    assert (result.text, [source.marker for source in result.sources]) == (text, markers)
+    assert result.label == "documents"  # it is made from them alone
+    _, one_try, next_try = scripted_llm.calls
+    assert next_try[:2] == one_try
+    assert [str(m.content) for m in next_try[2:]] == ["They are two summaries.", CITE_AGAIN]
+    # Nobody has seen the first text: two in one would be a mixture.
+    shown = "".join(event.text for event in events if isinstance(event, TokenEvent))
+    assert text.startswith(shown) and "two summaries" not in shown
+
+
+def test_a_comparison_without_a_source_is_better_than_an_error(
+    agent: Agent, scripted_llm: ScriptedLLM, alice: UUID, two_summaries: None
+):
+    """The second try can reach the limit of Groq's free plan."""
+    says(scripted_llm, summarize_call("birds", "boats"), "Both count.", RuntimeError("down"))
+    result, _ = ask(agent, alice, "Compare birds and boats.")
+    assert (result.text, result.label) == ("Both count.", "documents")
+    assert len(scripted_llm.calls) == 3
+
+
+def test_an_error_after_words_of_the_second_try_stays_an_error(
+    agent: Agent, scripted_llm: ScriptedLLM, alice: UUID, two_summaries: None
+):
+    """The person has read them: they must not turn into the first text."""
+    second = ["Birds were counted [1]. ", "So were ", RuntimeError("down")]
+    says(scripted_llm, summarize_call("birds", "boats"), "Both count.", second)
+    with pytest.raises(UserFacingError, match="could not answer"):
+        ask(agent, alice, "Compare birds and boats.")
+
+
+def test_a_comparison_that_was_held_back_but_has_a_source_is_not_asked_for_again(
+    agent: Agent, scripted_llm: ScriptedLLM, alice: UUID, two_summaries: None
+):
+    """What follows a backtick waits for the second one, here to the end of the answer."""
+    says(scripted_llm, summarize_call("birds", "boats"), "`Both [1]")
+    result, events = ask(agent, alice, "Compare birds and boats.")
+    assert not [event for event in events if isinstance(event, TokenEvent)]
+    assert ([s.marker for s in result.sources], len(scripted_llm.calls)) == ([1], 2)
+
+
+def test_a_comparison_is_shown_while_it_is_written_once_it_names_a_source(
+    agent: Agent, scripted_llm: ScriptedLLM, alice: UUID, two_summaries: None
+):
+    says(
+        scripted_llm,
+        summarize_call("birds", "boats"),
+        ["Birds were ", "counted [1]. ", "So were ", "the boats."],
+    )
+    result, events = ask(agent, alice, "Compare birds and boats.")
+    shown = [event.text for event in events if isinstance(event, TokenEvent)]
+    assert len(shown) > 1 and "".join(shown).startswith("Birds were counted [1]")
+    assert result.text == "Birds were counted [1]. So were the boats."
+    assert len(scripted_llm.calls) == 2
 
 
 def cited_passages(count: int) -> dict[int, Source]:
@@ -314,6 +408,19 @@ def test_a_comparison_gives_no_number_above_99():
     assert max(int(number) for number in re.findall(r"\[(\d+)\]", text)) == 99
 
 
+def test_the_list_of_the_numbers_has_its_place_in_the_room():
+    """The longest one: with too little room a local model does not see the end of the prompt."""
+    document = waiting.Named(uuid4(), "a.pdf", True)
+    text = " ".join(f"Fact [{number}]." for number in range(1, 100))
+    summary = waiting.Summarized(document, text, cited_passages(99))
+    nothing, room = Selection("", {}), 2000
+    (_, asked), sources = waiting.comparison("", [], [summary], nothing, room, "key", len)
+    assert 0 < len(sources) < 99
+    listed = [int(number) for number in re.findall(r"a\.pdf: \[(\d+)\]", str(asked.content))]
+    assert listed == sorted(sources)  # none of a statement that was cut off
+    assert len(str(asked.content)) - len(HOW_TO_COMPARE) < room + 10  # and the lines between
+
+
 def test_more_than_three_documents_are_not_compared(
     agent: Agent, scripted_llm: ScriptedLLM, add: Callable[..., UUID], alice: UUID, db: Session
 ):
@@ -339,12 +446,16 @@ def test_a_comparison_fits_the_window_of_a_local_model(
             alice, *(Piece(f"{name}{n} " + "word " * 300) for n in range(8)), filename=f"{name}.pdf"
         )
     long_summary = "".join(f"Fact {n} [{n % 8 + 1}] and more. " for n in range(150))
-    says(scripted_llm, summarize_call("a", "b", "c"), *[long_summary] * 3, "Same [1].")
+    # The second try reads everything that the first one read, and the beginning of its answer.
+    says(
+        scripted_llm, summarize_call("a", "b", "c"), *[long_summary] * 3, "same " * 900, "Same [1]."
+    )
     history = [m for _ in range(9) for m in (HumanMessage("why " * 300), AIMessage("so " * 900))]
     request = AgentRequest(alice, "Was ist das? " * 307, history, None, False)
     assert isinstance(list(agent.run(request))[-1], ResultEvent)
     text = prompt(scripted_llm.calls[-1])
     count = make_counter(index.count_tokens)
+    assert "same same" in text and CITE_AGAIN in text
     assert 4000 < count(text) < OLLAMA_CONTEXT_TOKENS - OLLAMA_ANSWER_TOKENS - 300
     parts = re.findall(r"summary of the document: (\w)\.pdf\n(.*?)\n</source", text, re.DOTALL)
     lengths = [count(part) for _, part in parts]

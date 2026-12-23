@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from sqlalchemy import Row, select
 from sqlalchemy.exc import OperationalError
 
@@ -20,11 +20,14 @@ from research_assistant.agent.llm import (
     OLLAMA_CONTEXT_TOKENS,
 )
 from research_assistant.agent.prompts import (
+    CITE_AGAIN,
+    HOW_TO_COMPARE,
     QUESTION_NOW,
     STILL_PROCESSING,
     comparing_prompt,
     cut_to_tokens,
     fit_history,
+    numbers_block,
     question_text,
     summary_block,
     without_marks,
@@ -50,6 +53,7 @@ MAX_NAMES = 10  # that the model is told, and that a person is shown to choose f
 TOLD_CHARS = 60
 LOOK_EVERY_SECONDS = 1.0
 HISTORY_TOKENS = 500  # of the chat, for a comparison: only to understand the question
+FIRST_TRY_TOKENS = 300  # of a comparison without a source, when it is asked for again
 
 TOO_MANY = "I can compare at most three documents at once."
 WHICH_ONE = "Which document do you mean?"
@@ -241,6 +245,7 @@ def _summarized(document: Named, row: Row[Any]) -> Summarized:
 def room_to_compare(question: str, key: str, count: Counter) -> int:
     """The tokens for the summaries and the passages, so that all of it fits a local model."""
     room = OLLAMA_CONTEXT_TOKENS - OLLAMA_ANSWER_TOKENS - FORMAT_TOKENS - HISTORY_TOKENS
+    room -= FIRST_TRY_TOKENS + count(CITE_AGAIN) + count(HOW_TO_COMPARE)
     return room - count(comparing_prompt(key)) - count(question) - count(QUESTION_NOW)
 
 
@@ -258,26 +263,47 @@ def comparison(
     sources = dict(passages.sources)
     numbers = {s.hit.chunk_id: number for number, s in sources.items() if s.hit is not None}
     most = (MAX_SOURCE_NUMBER - max(sources, default=0)) // len(summaries)
-    room = (room - count(passages.text)) // len(summaries)
-    blocks = []
+    renumbered: list[tuple[str, str, dict[int, Source]]] = []
     for summary in summaries:
-        new = {}
+        new, cited = {}, {}
         for old in check_citations(summary.text, set(summary.sources)).used[:most]:
             hit = summary.sources[old].hit
             assert hit is not None
             following = max((*sources, *numbers.values()), default=0) + 1
-            new[old] = numbers.setdefault(hit.chunk_id, following)
-        # Cut only when it has its new numbers: these can be longer than the old ones.
+            number = new[old] = numbers.setdefault(hit.chunk_id, following)
+            cited[number] = Source(number, "document", hit, hit.filename, None, hit.text)
         text = check_citations(summary.text, set(new), new).text
-        around = count(summary_block(summary.document.filename, "", key))
-        text = cut_to_tokens(text, room - around, count)
-        still_there = check_citations(text, set(new.values())).used
-        for old, number in new.items():
-            hit = summary.sources[old].hit
-            if number in still_there and number not in sources and hit is not None:
-                sources[number] = Source(number, "document", hit, hit.filename, None, hit.text)
-        blocks.append(summary_block(summary.document.filename, text, key))
+        renumbered.append((summary.document.filename, text, cited))
+    # Cut only now: the new numbers can be longer than the old ones, and their list needs room.
+    all_cited = {number: source for _, _, cited in renumbered for number, source in cited.items()}
+    room -= count(passages.text) + count(_whose(all_cited | sources, key))
+    blocks = []
+    for name, text, cited in renumbered:
+        around = count(summary_block(name, "", key))
+        text = cut_to_tokens(text, room // len(renumbered) - around, count)
+        blocks.append(summary_block(name, text, key))
+        for number in check_citations(text, set(cited)).used:
+            sources.setdefault(number, cited[number])
     earlier = fit_history(history, HISTORY_TOKENS, count, key)
     asked = question_text(question, "none", earlier)
-    text = "\n\n".join(part for part in (*blocks, passages.text, asked) if part)
+    parts = (*blocks, passages.text, _whose(sources, key), asked, HOW_TO_COMPARE)
+    text = "\n\n".join(part for part in parts if part)
     return [SystemMessage(comparing_prompt(key)), HumanMessage(text)], sources
+
+
+def _whose(sources: dict[int, Source], key: str) -> str:
+    """The list of the documents with the numbers of their sources."""
+    documents: dict[UUID, tuple[str, list[int]]] = {}
+    for number, source in sorted(sources.items()):
+        if source.hit is not None:
+            name = source.hit.filename
+            documents.setdefault(source.hit.document_id, (name, []))[1].append(number)
+    return numbers_block(list(documents.values()), key) if documents else ""
+
+
+def ask_for_sources(messages: list[BaseMessage], answer: str, count: Counter) -> list[BaseMessage]:
+    """The prompt for the second try, after an answer that names no source."""
+    if not answer:
+        return messages
+    first = AIMessage(cut_to_tokens(answer, FIRST_TRY_TOKENS, count))
+    return [*messages, first, HumanMessage(CITE_AGAIN)]
