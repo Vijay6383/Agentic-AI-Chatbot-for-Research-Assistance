@@ -181,6 +181,7 @@ def test_no_real_secret_is_in_the_file():
     allowed = {
         "POSTGRES_PASSWORD": "${POSTGRES_PASSWORD:-assistant}",
         "GROQ_API_KEY": "${GROQ_API_KEY:-}",
+        "MAX_SUMMARY_TOKENS": "${MAX_SUMMARY_TOKENS:-}",  # a length
     }
     assert {name: value.strip() for name, value in secrets if name in allowed} == allowed
     assert [name for name, _ in secrets if name not in allowed] == []
