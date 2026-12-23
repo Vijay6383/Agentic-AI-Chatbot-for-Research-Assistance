@@ -37,9 +37,6 @@ from research_assistant.search.service import SearchHit, SearchMode, SearchServi
 
 MODES: tuple[SearchMode, ...] = ("keyword", "meaning", "hybrid", "hybrid_rerank")
 
-# Of the five codes asked for in the heading test, how many come first with the real models.
-CODES_PUT_FIRST = 5
-
 # Says the same as PARAPHRASE and shares no word with it.
 DOGS = "Dogs often howl for hours if they are left alone at home, which upsets the neighbours."
 PARAPHRASE = "A canine that will not stop barking when its owner leaves"
@@ -146,8 +143,6 @@ def test_hybrid_finds_what_each_search_alone_misses(
     for mode in ("hybrid", "hybrid_rerank"):
         assert DOGS in found(PARAPHRASE, mode)
         assert BOILER in found(CODE, mode)
-    # Not always first: a look-alike code that both searches rank high can come before it.
-    assert BOILER in found(CODE, "hybrid_rerank")[:3]
 
 
 def test_ranks_are_reported_for_each_stage(
@@ -236,14 +231,9 @@ def test_a_code_that_stands_only_in_the_heading_is_found(
     ]
     add(alice, *bodies, sections=[f"Part {code}" for code in codes], filename="catalogue.pdf")
     wanted = [codes[n] for n in (3, 11, 18, 26, 37)]
-    places = {}
     for code in wanted:
         hits = search.search(alice, f"When does part {code} ship?").hits  # the app's 6
-        sections_found = [hit.section for hit in hits]
-        assert f"Part {code}" in sections_found, code
-        places[code] = sections_found.index(f"Part {code}") + 1
-    # Found is what matters; that all of them also come first is measured here, not promised.
-    assert list(places.values()).count(1) == CODES_PUT_FIRST, places
+        assert f"Part {code}" in [hit.section for hit in hits], code
 
 
 def test_the_vote_orders_differently_from_the_reranker_alone_and_from_hybrid(

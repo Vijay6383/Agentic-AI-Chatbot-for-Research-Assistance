@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 from qdrant_client import QdrantClient
 
@@ -28,6 +29,7 @@ from research_assistant.search.embedder import Embedder
 from research_assistant.search.fusion import RERANKER_VOTES, VOTE_K, vote
 from research_assistant.search.qdrant import make_qdrant_client
 from research_assistant.search.reranker import Reranker
+from research_assistant.search.service import SearchService
 
 
 @dataclass(frozen=True)
@@ -85,6 +87,22 @@ def randomization_test(first: list[float], second: list[float]) -> float:
     return (reached + 1) / (_PERMUTATIONS + 1)
 
 
+def search_places(
+    service: SearchService, user_id: UUID, names: dict[UUID, str], question: str
+) -> list[Found]:
+    """The app's 20 results for ``question``, each with its places after every stage."""
+    hits = service.search(user_id, question, mode="hybrid_rerank", limit=LIMIT).hits
+    found = []
+    for hit in hits:
+        ranks = hit.ranks
+        assert ranks.fused is not None and ranks.reranked is not None
+        places = (ranks.meaning, ranks.keyword, ranks.fused, ranks.reranked)
+        found.append(Found(names[hit.document_id], *places))
+    # The variant the app uses must be the order the app gave, or the others mean nothing.
+    assert order(found, VARIANTS[CHOSEN]) == [f.document for f in found]
+    return found
+
+
 def tune(
     data: beir.Dataset,
     client: QdrantClient,
@@ -97,22 +115,7 @@ def tune(
     with indexed(data, client, embedder, reranker, say) as (service, user_id, names):
         say(f"searching {len(data.questions)} practice questions")
         for key, question in data.questions.items():
-            hits = service.search(user_id, question, mode="hybrid_rerank", limit=LIMIT).hits
-            found = []
-            for hit in hits:
-                ranks = hit.ranks
-                assert ranks.fused is not None and ranks.reranked is not None
-                found.append(
-                    Found(
-                        names[hit.document_id],
-                        ranks.meaning,
-                        ranks.keyword,
-                        ranks.fused,
-                        ranks.reranked,
-                    )
-                )
-            # The variant the app uses must be the order the app gave, or the others mean nothing.
-            assert order(found, VARIANTS[CHOSEN]) == [f.document for f in found]
+            found = search_places(service, user_id, names, question)
             for name, variant in VARIANTS.items():
                 scores[name].append(ndcg_at(order(found, variant), data.relevant[key], 10))
     return scores

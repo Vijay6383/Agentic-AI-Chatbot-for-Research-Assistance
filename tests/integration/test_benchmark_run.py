@@ -7,7 +7,7 @@ import pytest
 from qdrant_client import QdrantClient, models
 from sqlalchemy import create_engine, inspect, text
 
-from benchmarks import beir, run_search, tune_ranking
+from benchmarks import beir, exact_codes, run_search, tune_ranking
 from benchmarks.scratch import NotOurs, scratch
 from research_assistant.config import get_settings
 from research_assistant.db.session import get_engine
@@ -151,4 +151,17 @@ def test_the_tuning_asks_the_apps_search_and_scores_every_variant(
 
     assert set(scored) == set(tune_ranking.VARIANTS)
     assert all(values == [1.0, 1.0] for values in scored.values()), scored
+    assert (databases(), collections(qdrant), str(get_engine().url)) == before
+
+
+def test_a_short_run_of_the_exact_codes_counts_every_variant(
+    qdrant: QdrantClient, embedder, reranker, before
+):
+    counts = exact_codes.run(exact_codes.collection(sections=8), qdrant, embedder, reranker)
+
+    assert set(counts) == set(tune_ranking.VARIANTS)
+    # Of eight sections, two are asked for, twice each. Every one of them is in the 20, and
+    # among so few the right one is among the first 6.
+    for variant, found in counts.items():
+        assert 0 <= found["first"] <= found["among the first 6"] == 4, variant
     assert (databases(), collections(qdrant), str(get_engine().url)) == before

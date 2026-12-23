@@ -10,7 +10,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from benchmarks import beir, run_search, tune_ranking
+from benchmarks import beir, exact_codes, run_search, tune_ranking
 
 
 def made_up(questions: int = 300, documents: int = 3000) -> beir.Dataset:
@@ -354,3 +354,29 @@ def test_the_exit_code_of_the_check_says_whether_it_passed(
 
     arguments = ["--dataset", "small", "--baseline", str(baseline), "--output", str(tmp_path)]
     assert run_search.main(arguments) == code
+
+
+def test_the_exact_code_collection_names_each_code_in_its_title_only():
+    data = exact_codes.collection()
+
+    titles = [title for title, _ in data.corpus.values()]
+    assert len(set(titles)) == len(data.corpus) == 400
+    assert titles[0] == "Part XK-4400-A" and titles[27] == "Part XK-4427-B"
+    assert not any("XK-" in text for _, text in data.corpus.values())
+    # Every fourth section is asked for, once in a sentence and once by the code alone.
+    asked = [data.questions[q] for q in data.questions][:4]
+    assert asked == [
+        "When is XK-4400-A replaced?", "XK-4400-A", "When is XK-4404-E replaced?", "XK-4404-E",
+    ]  # fmt: skip
+    assert len(data.questions) == 200
+    for key, question in data.questions.items():
+        [section] = data.relevant[key]
+        assert data.corpus[section][0].removeprefix("Part ") in question
+    assert data == exact_codes.collection()
+
+
+def test_how_often_the_right_section_is_first_or_among_the_first_six():
+    # Places of the right section; None: it is not among the 20.
+    assert exact_codes.counted([1, 6, 7, None, 1, 2]) == {"first": 2, "among the first 6": 4}
+    assert exact_codes.place(["x", "y"], "y") == 2
+    assert exact_codes.place(["x", "y"], "z") is None

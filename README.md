@@ -18,9 +18,8 @@ features are not in this version and come back with the agent (see "What is comi
   ("paper.pdf, page 8, Table 3") and its passage is shown as a table.
 - Ask a question. The program searches your documents by meaning and by keywords, merges the two
   lists, lets a small reranking model on your computer read the best 20, and orders them by all
-  three, one vote each. The best 6 go to a
-  language model. It shows the answer with the file and page of each source it cites. If the documents
-  do not contain the answer, it says so.
+  three, one vote each. The best 6 go to a language model. It shows the answer with the file and
+  page of each source it cites. If the documents do not contain the answer, it says so.
 - `POST /search` on the API (signed in) searches without a language model:
   `{"query": "...", "mode": "hybrid_rerank", "limit": 6}`, optionally with `document_ids`. It returns
   the passages with their place after each stage and their score, and how long each stage took. The
