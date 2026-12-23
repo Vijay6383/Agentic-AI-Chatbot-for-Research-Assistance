@@ -58,9 +58,10 @@ class Settings(BaseSettings):
     max_file_mb: int = 50
     max_pages: int = 1000
     max_documents: int = 200
-    # The lowest score of the reranking model that counts as a find. It only drops clear misses:
-    # the right table for a short question scored -9.9, and texts about nothing of the kind score
-    # -10.9 to -11.3.
+    # The lowest score of the reranking model that counts as a find. It drops only the clearest
+    # misses: texts about nothing of the kind score -10.9 to -11.3, and the right table for a short
+    # question scored -9.9. A higher score proves nothing: passages without the answer scored up
+    # to +1.0.
     evidence_threshold: float = -10.5
 
     demo_accounts: bool = True

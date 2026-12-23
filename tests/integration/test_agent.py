@@ -279,12 +279,11 @@ def test_follow_up_question_searches_with_context(
     assert len(scripted_llm.calls[0]) == 2  # nothing of the chat is a message of its own
 
 
-@pytest.mark.parametrize("reply", ["The large one used 0.3 [1].", NOT_FOUND])
-def test_a_reply_about_documents_that_nobody_searched_is_searched(
+@pytest.mark.parametrize("reply", ["The documents do not cover this question.", NOT_FOUND])
+def test_a_not_found_before_any_search_is_searched(
     agent: Agent, scripted_llm: ScriptedLLM, add: Callable[..., UUID], alice: UUID, reply: str
 ):
-    """It is made up, or repeated from an earlier answer. The query has the last question too,
-    because "and the large one?" says nothing alone."""
+    """The query has the last question too: "and the large one?" says nothing alone."""
     add(alice, DROPOUT)
     history = [
         HumanMessage("Hello"), AIMessage("Hello!"),
@@ -310,21 +309,21 @@ def test_the_question_is_in_the_query_after_a_long_last_question(
     assert asked.tool_calls[0]["args"]["query"].endswith(" and the dropout rate?")
 
 
-def test_a_number_in_code_or_of_a_page_that_was_read_is_no_reason_to_search(
-    agent: Agent, scripted_llm: ScriptedLLM, add: Callable[..., UUID], alice: UUID
+@pytest.mark.parametrize("history", [[], [HumanMessage("Hi"), AIMessage("Hello!")]])
+def test_a_general_answer_with_a_source_number_is_not_searched(
+    agent: Agent,
+    scripted_llm: ScriptedLLM,
+    add: Callable[..., UUID],
+    alice: UUID,
+    history: list[BaseMessage],
 ):
+    """qwen3:8b often writes [1] behind what it knows. A search then gave a haiku the answer "not
+    found", and an explanation of recursion a source that says nothing about it."""
     add(alice, DROPOUT)
-    scripted_llm.responses[:] = ["Write `x [1]` or my_list[1]."]
-    assert ask(agent, alice, "How do I get an item?").tools == []
-    scripted_llm.responses[:], scripted_llm._position = (
-        [call("web_search"), "news", "It is new [1]."],
-        0,
-    )
-    told = ask(agent, alice, "What is new?", web=True)
-    assert told.result.label == "web" and told.tools == [
-        "web_search started",
-        "web_search finished",
-    ]
+    scripted_llm.responses[:] = ["A function that calls itself [1].", "Never asked."]
+    told = ask(agent, alice, "What is recursion?", history=history)
+    assert (told.result.text, told.result.label) == ("A function that calls itself.", "general")
+    assert told.result.sources == [] and told.tools == [] and len(scripted_llm.calls) == 1
 
 
 # ---- words while the answer is written -----------------------------------------------------------

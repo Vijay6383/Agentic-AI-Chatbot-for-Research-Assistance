@@ -30,7 +30,6 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 
 from research_assistant.agent.answer import Answer, AnswerStream, finish, says_not_found
-from research_assistant.agent.citations import MAX_SOURCE_NUMBER, check_citations
 from research_assistant.agent.events import (
     AgentResult,
     Event,
@@ -199,7 +198,7 @@ def _decide(state: State, runtime: Runtime[Turn]) -> dict[str, Any]:
         return _broken(state, {"wanted": wanted})
     names = [tool.name for tool in tools]
     if not wanted and not state["searches"] and "search_documents" in names:
-        if _tells_of_documents(reply.text, sources):  # it can't know: nobody has looked yet
+        if says_not_found(reply.text):  # it can't know: nobody has looked yet
             query = _question_with_the_last_one(turn.request)
             wanted = [WantedCall("search_documents", {"query": query})]
     update: dict[str, Any] = {"wanted": wanted}
@@ -218,13 +217,6 @@ def _broken(state: State, update: dict[str, Any]) -> dict[str, Any]:
         message = ONLY_SEARCHES_MESSAGE if no_tool_left else BROKEN_REPLY_MESSAGE
         raise UserFacingError(message, status=502)
     return {**update, "broken": True}
-
-
-def _tells_of_documents(text: str, sources: dict[int, Source]) -> bool:
-    """Whether a reply says that the documents don't cover the question, or cites a source that
-    does not exist."""
-    unknown = set(range(1, MAX_SOURCE_NUMBER + 1)) - set(sources)
-    return says_not_found(text) or bool(check_citations(text, unknown).used)
 
 
 def _question_with_the_last_one(request: AgentRequest) -> str:
