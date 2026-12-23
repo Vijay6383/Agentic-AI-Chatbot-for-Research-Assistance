@@ -1,0 +1,57 @@
+{
+  "date": "2026-12-23T00:28Z",
+  "commit": "acc799182eb480cbe5421e0a6382af101f344389",
+  "questions": "all practice questions: SciFact train, NFCorpus dev; never test questions",
+  "chosen": "vote, k = 10, reranker counts once",
+  "permutations": 100000,
+  "hardware": {
+    "processor": "Intel(R) Xeon(R) Gold 6254 CPU @ 3.10GHz",
+    "logical_cores": 8,
+    "memory_gb": 32.0,
+    "system": "Windows 2022Server"
+  },
+  "datasets": {
+    "scifact": {
+      "questions": 809,
+      "documents": 5183,
+      "data": {
+        "BeIR/scifact": "b3b5335604bf5ee3c4447671af975ea25143d4f5",
+        "BeIR/scifact-qrels": "2938d17dc3b09882fdb8c12bbbe2e2dc0e75a029"
+      },
+      "ndcg@10": {
+        "hybrid": 0.7545,
+        "reranker alone": 0.7208,
+        "vote, k = 60, reranker counts once": 0.7515,
+        "vote, k = 60, reranker counts 2 times": 0.7485,
+        "vote, k = 10, reranker counts once": 0.759,
+        "vote, k = 10, reranker counts 2 times": 0.7512
+      },
+      "p_of_chosen_against": {
+        "hybrid": 0.2666,
+        "reranker alone": 0.0,
+        "vote, k = 10, reranker counts 2 times": 0.0013
+      }
+    },
+    "nfcorpus": {
+      "questions": 324,
+      "documents": 3633,
+      "data": {
+        "BeIR/nfcorpus": "b5026a0e96e8a7ac4f95f482a596389289d46269",
+        "BeIR/nfcorpus-qrels": "a451b3b26d3ae1358f259c1a3a4dd61fcea35a65"
+      },
+      "ndcg@10": {
+        "hybrid": 0.3395,
+        "reranker alone": 0.3394,
+        "vote, k = 60, reranker counts once": 0.3406,
+        "vote, k = 60, reranker counts 2 times": 0.3433,
+        "vote, k = 10, reranker counts once": 0.3475,
+        "vote, k = 10, reranker counts 2 times": 0.3458
+      },
+      "p_of_chosen_against": {
+        "hybrid": 0.0149,
+        "reranker alone": 0.0248,
+        "vote, k = 10, reranker counts 2 times": 0.3505
+      }
+    }
+  }
+}

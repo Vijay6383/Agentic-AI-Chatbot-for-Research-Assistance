@@ -12,6 +12,7 @@ project folder:
 ```
 uv sync --all-extras
 uv run python -m benchmarks.run_search --dataset scifact    # or nfcorpus, or small
+uv run python -m benchmarks.tune_ranking                    # practice questions, about 25 minutes
 ```
 
 The run makes its own database (next to the configured one, so the database user must be allowed to
@@ -30,6 +31,8 @@ not part of this repository.
 - **SciFact:** 300 test questions (scientific claims), 5,183 abstracts.
 - **NFCorpus:** 323 test questions (nutrition and health), 3,633 abstracts, with relevance grades 1
   and 2.
+- **Practice questions:** all 809 of SciFact's training and 324 of NFCorpus's development questions.
+  Settings are chosen with them (`tune_ranking`), never with the test questions.
 - **small:** 100 of the SciFact test questions with 1,000 abstracts, all relevant ones among them,
   drawn with a fixed seed. The checks on GitHub run it and fail when an nDCG@10 is more than 0.02
   below `baseline_small.json`. It has fewer wrong answers to choose from than SciFact, so its scores
@@ -37,8 +40,13 @@ not part of this repository.
 
 Each abstract is one document with one chunk (the app's splitter is not used), its title is the file
 name, and each search asks for 20 results (the app asks for 6). So the searches, and the reranking
-model too, read the title in front of the text. A text longer than the embedding model's 512 tokens
-is cut there.
+model too, read the title in front of the text.
+
+Long abstracts are not read whole. The embedding model reads 512 tokens; when title and text are
+longer (455 of SciFact's abstracts and 330 of NFCorpus's, about 9 %), the app shortens or drops the
+title to keep the text, and cuts the end of a text that is too long by itself (345 and 250
+abstracts). The reranking model reads at most 512 tokens of question and text together, so it sees
+long abstracts cut too.
 
 - **nDCG@10:** how high the relevant abstracts stand in the first 10 (1 is the best possible order).
   The grade is the gain, as in trec_eval, which BEIR uses.
@@ -51,8 +59,8 @@ is cut there.
 
 ## Results
 
-Measured on 22 December 2026 (UTC) at commit `29f7aa8`, on an Intel Xeon Gold 6254 at 3.1 GHz with
-8 logical cores and 32 GB of memory, Windows Server 2022, on the CPU. Models:
+Test questions, measured on 23 December 2026 (UTC) at commit `4dbb152`, on an Intel Xeon Gold 6254
+at 3.1 GHz with 8 logical cores and 32 GB of memory, Windows Server 2022, on the CPU. Models:
 `BAAI/bge-small-en-v1.5` for meaning (FastEmbed's quantized ONNX file), Qdrant 1.20.4's BM25 for
 keywords, `Xenova/ms-marco-MiniLM-L-6-v2` for reranking. The full numbers are in `results/`.
 
@@ -61,37 +69,79 @@ keywords, `Xenova/ms-marco-MiniLM-L-6-v2` for reranking. The full numbers are in
 | Search | nDCG@10 | Recall@20 | MRR@10 | Median time | 95th percentile |
 |---|---|---|---|---|---|
 | keyword only | 0.689 | 0.870 | 0.650 | 11 ms | 13 ms |
-| meaning only | 0.707 | 0.873 | 0.675 | 25 ms | 33 ms |
-| hybrid | 0.727 | 0.897 | 0.692 | 27 ms | 33 ms |
-| hybrid + reranking | 0.702 | 0.897 | 0.668 | 668 ms | 929 ms |
+| meaning only | 0.707 | 0.873 | 0.675 | 25 ms | 39 ms |
+| hybrid | 0.727 | 0.897 | 0.692 | 28 ms | 37 ms |
+| hybrid + reranking | 0.734 | 0.897 | 0.695 | 677 ms | 972 ms |
 
 ### NFCorpus
 
 | Search | nDCG@10 | Recall@20 | MRR@10 | Median time | 95th percentile |
 |---|---|---|---|---|---|
-| keyword only | 0.327 | 0.180 | 0.530 | 10 ms | 13 ms |
-| meaning only | 0.343 | 0.202 | 0.526 | 25 ms | 36 ms |
-| hybrid | 0.363 | 0.214 | 0.566 | 27 ms | 36 ms |
-| hybrid + reranking | 0.364 | 0.214 | 0.587 | 662 ms | 831 ms |
+| keyword only | 0.327 | 0.180 | 0.530 | 10 ms | 12 ms |
+| meaning only | 0.343 | 0.202 | 0.526 | 20 ms | 22 ms |
+| hybrid | 0.363 | 0.214 | 0.566 | 23 ms | 29 ms |
+| hybrid + reranking | 0.367 | 0.214 | 0.572 | 639 ms | 812 ms |
 
-Reranking only reorders the 20 results of the hybrid search, so both have the same Recall@20.
-NFCorpus judges dozens of abstracts relevant for many questions, so 20 results can hold only a
-small part of them.
+"Hybrid + reranking" is what the app does by default: the two searches and the reranking model each
+have one vote on the order of the 20 (below). It only reorders the 20 results of the hybrid search,
+so both have the same Recall@20. NFCorpus has 38 relevant abstracts per question on average (half of
+the questions have 16 or fewer), so even a perfect search would reach only 0.77 here; ours finds
+about 0.2.
 
-### What helps, and what does not
+### What helps, and what it costs
 
 - **Merging keyword and meaning search helps on both:** nDCG@10 is 0.02 above the better of the two
   alone (0.727 against 0.707 on SciFact, 0.363 against 0.343 on NFCorpus).
-- **Reranking does not help on SciFact:** nDCG@10 falls from 0.727 to 0.702, below meaning search
-  alone, and MRR@10 falls too. **On NFCorpus it changes nDCG@10 hardly at all** (0.363 to 0.364),
-  though the first relevant abstract stands higher (MRR@10 from 0.566 to 0.587).
-- It is also by far the slowest step: about 0.66 s instead of 0.03 s at the median.
-- A likely reason, which we have not tested: the reranking model was trained on web search queries
-  and passages (MS MARCO), and SciFact's questions are scientific claims to be checked.
+- **The reranking model adds little on top:** 0.734 against 0.727 on SciFact and 0.367 against 0.363
+  on NFCorpus. Differences this small may well be chance; they were not tested on the test
+  questions.
+- It is also by far the slowest step: about 0.65 s instead of 0.03 s at the median.
 
-The app still reranks by default. These are two collections of abstracts, not the documents people
-upload, and no setting was tuned on either of them. The differences have not been tested for
-statistical significance.
+### How the reranking model is used, and how that was chosen
+
+At first the reranking model had the last word: it alone ordered the 20. On the test questions that
+made SciFact worse (0.727 to 0.702 at commit `29f7aa8`; NFCorpus 0.363 to 0.364). So the order was
+chosen again, on practice questions only. Tried: the model alone, and votes, in which a result
+scores `1/(k + place in meaning) + 1/(k + place in keyword) + n/(k + place given by the model)`,
+with k 10 or 60 and the model counting n = once or twice. nDCG@10 on the practice questions
+(`results/tuning.json`):
+
+| Order of the 20 | SciFact | NFCorpus |
+|---|---|---|
+| hybrid | 0.7545 | 0.3395 |
+| reranker alone | 0.7208 | 0.3394 |
+| vote, k = 60, reranker counts once | 0.7515 | 0.3406 |
+| vote, k = 60, reranker counts 2 times | 0.7485 | 0.3433 |
+| **vote, k = 10, reranker counts once** | **0.7590** | **0.3475** |
+| vote, k = 10, reranker counts 2 times | 0.7512 | 0.3458 |
+
+Chosen: **k = 10, the model counting once.** The rule was fixed before these numbers were known:
+k = 60 is out, because it lets exact codes drop out of the first 6 the language model reads; with
+k = 10 the model counts twice, unless once is better on either collection with p < 0.05 (paired
+randomization test). Once is better on SciFact (0.7590 against 0.7512, p = 0.001) and the two do not
+differ on NFCorpus (p = 0.35).
+
+On the practice questions the chosen order against the others:
+
+| Chosen order against | SciFact | NFCorpus |
+|---|---|---|
+| the model alone | +0.038 (p < 0.001) | +0.008 (p = 0.025) |
+| hybrid | +0.005 (p = 0.27) | +0.008 (p = 0.015) |
+
+So it is clearly better than letting the model decide alone. On SciFact it cannot be told from
+hybrid search without the model. The order was chosen on these questions, so they flatter it a
+little; the choice used no test question, though the first test result is what prompted it.
+
+**The price of the vote: exact codes.** In a separate check that is not part of this benchmark and
+not in this repository (codes that stand only in a heading, 102 questions over 400 near-equal
+sections), the model alone put the right section first in all 102 questions, the vote with the model
+counting twice in 94, and counting once in 84. An exact code can so come second or third behind a
+look-alike that both searches rank high.
+
+The model is kept although it adds little here, for what these two collections hardly test:
+telling near-equal passages apart, and its score, which the coming agent will use to recognize clear
+misses. Neither is measured here. All of this is about two collections of abstracts, not the
+documents people upload.
 
 ### Compared with published results
 
@@ -111,8 +161,9 @@ Table 3 ("flat" is one field, "multifield" two); bge-small from the MTEB results
 
 The largest gap is 0.024 (keyword search against two fields on SciFact); against one field, which
 is what the app does, it is 0.010. Small gaps are expected: Qdrant's BM25 has its own stemmer, stop
-words and settings, the app uses FastEmbed's quantized copy of the embedding model, and it puts the
-title in front of the text.
+words and settings, and the app uses FastEmbed's quantized copy of the embedding model. The published
+run of that model also embeds title and text together, but when they are too long it keeps the title
+and cuts the end of the text; the app cuts the title first.
 
 ## What this does not show
 

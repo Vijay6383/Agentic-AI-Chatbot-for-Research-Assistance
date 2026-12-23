@@ -1,7 +1,7 @@
 {
   "dataset": "scifact",
-  "date": "2026-12-22T22:27Z",
-  "commit": "29f7aa868542eed6c8be42a2e72ec48776dd8ab3",
+  "date": "2026-12-23T01:07Z",
+  "commit": "4dbb152f41bb11cba7ab3c0211d78cc7906d7cf2",
   "questions": 300,
   "documents": 5183,
   "results_per_search": 20,
@@ -30,28 +30,28 @@
       "recall@20": 0.8699,
       "mrr@10": 0.6503,
       "median_ms": 11.2,
-      "p95_ms": 13.4
+      "p95_ms": 13.3
     },
     "meaning": {
       "ndcg@10": 0.707,
       "recall@20": 0.873,
       "mrr@10": 0.6748,
-      "median_ms": 24.7,
-      "p95_ms": 32.9
+      "median_ms": 25.2,
+      "p95_ms": 39.3
     },
     "hybrid": {
       "ndcg@10": 0.7274,
       "recall@20": 0.8969,
       "mrr@10": 0.6922,
-      "median_ms": 27.2,
-      "p95_ms": 33.3
+      "median_ms": 27.8,
+      "p95_ms": 37.0
     },
     "hybrid_rerank": {
-      "ndcg@10": 0.702,
+      "ndcg@10": 0.7343,
       "recall@20": 0.8969,
-      "mrr@10": 0.6683,
-      "median_ms": 667.9,
-      "p95_ms": 928.6
+      "mrr@10": 0.6952,
+      "median_ms": 677.1,
+      "p95_ms": 972.3
     }
   },
   "published_ndcg@10": {

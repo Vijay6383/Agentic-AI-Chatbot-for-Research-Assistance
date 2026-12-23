@@ -1,7 +1,7 @@
 {
   "dataset": "nfcorpus",
-  "date": "2026-12-22T22:38Z",
-  "commit": "29f7aa868542eed6c8be42a2e72ec48776dd8ab3",
+  "date": "2026-12-23T01:16Z",
+  "commit": "4dbb152f41bb11cba7ab3c0211d78cc7906d7cf2",
   "questions": 323,
   "documents": 3633,
   "results_per_search": 20,
@@ -29,29 +29,29 @@
       "ndcg@10": 0.3272,
       "recall@20": 0.1805,
       "mrr@10": 0.5297,
-      "median_ms": 10.5,
-      "p95_ms": 12.9
+      "median_ms": 9.6,
+      "p95_ms": 12.2
     },
     "meaning": {
       "ndcg@10": 0.343,
       "recall@20": 0.2015,
       "mrr@10": 0.5256,
-      "median_ms": 24.6,
-      "p95_ms": 36.5
+      "median_ms": 20.2,
+      "p95_ms": 22.4
     },
     "hybrid": {
       "ndcg@10": 0.3632,
       "recall@20": 0.2138,
       "mrr@10": 0.5658,
-      "median_ms": 27.2,
-      "p95_ms": 35.9
+      "median_ms": 22.6,
+      "p95_ms": 28.7
     },
     "hybrid_rerank": {
-      "ndcg@10": 0.364,
+      "ndcg@10": 0.3667,
       "recall@20": 0.2138,
-      "mrr@10": 0.5867,
-      "median_ms": 661.6,
-      "p95_ms": 830.9
+      "mrr@10": 0.5724,
+      "median_ms": 639.3,
+      "p95_ms": 812.3
     }
   },
   "published_ndcg@10": {

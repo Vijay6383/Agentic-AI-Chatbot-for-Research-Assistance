@@ -53,8 +53,8 @@ Limits of this version:
   them is never made into a link or an image.
 
 How well the search finds the right passage, measured on two public collections, is in
-[benchmarks/README.md](benchmarks/README.md): merging the two searches helps, reranking does not
-always.
+[benchmarks/README.md](benchmarks/README.md): merging the two searches helps; the reranking model,
+one vote of three, adds little.
 
 ## Start it with Docker
 
