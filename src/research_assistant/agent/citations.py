@@ -17,8 +17,11 @@ MAX_SOURCE_NUMBER = 99
 _SPACE = r"(?P<space>(?:(?<![ \t])[ \t]++)?+)"
 # The last form is ours: ``protect_references`` writes it for the model, which may copy it.
 _MARKER = re.compile(rf"{_SPACE}(?:{SQUARE_GROUP}|{WIDE_GROUP}|\(ref\. (?P<ours>[\d, \-]+)\))")
-# Inline code with any number of backticks: the closing run must be as long as the opening one.
-_INLINE_CODE = re.compile(r"(?P<tick>`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)(?P=tick)(?!`)", re.DOTALL)
+# Inline code with any number of backticks: the closing run must be as long as the opening one. It
+# begins only with the first backtick of a run, so the text is not read once for each of them.
+_INLINE_CODE = re.compile(
+    r"(?<!`)(?P<tick>`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)(?P=tick)(?!`)", re.DOTALL
+)
 
 
 @dataclass(frozen=True)

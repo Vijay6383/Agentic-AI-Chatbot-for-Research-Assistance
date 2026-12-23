@@ -19,6 +19,12 @@ CASES = {
     "underscore name": "a_" * (SIZE // 2) + "[1]",
 }
 INDEXES = ("index chain", "underscore name")  # left alone: they are not citations
+# For ``finish`` and ``fit_history``. Each of these backticks could be the first of a piece of
+# inline code, whose end is looked for up to the end of the text.
+LONG_RUNS = {
+    "one run": "a " + "`" * 16_000 + "a" * 16_000,
+    "each run longer": "a".join("`" * length for length in range(1, 250)),
+}
 
 
 def timed(call: Callable[[], object]) -> float:

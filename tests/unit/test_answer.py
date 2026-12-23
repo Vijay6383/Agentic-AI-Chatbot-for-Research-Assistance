@@ -4,6 +4,7 @@ import random
 import time
 
 import pytest
+from test_brackets_scale import LONG_RUNS
 from test_sanitize import ALLOWED, ATTACKS, GOOD, assert_safe, mixture
 
 from research_assistant.agent.answer import AnswerStream, clean, finish
@@ -168,6 +169,15 @@ def test_what_follows_the_sentence_does_not_become_code_when_it_is_cut_off():
     assert (code.text, code.label, code.sources) == (NOT_FOUND, "not_found", [])
     words = finish(f"{NOT_FOUND} ```\nx [2]", BOTH, {PAGE}, only_weak=False)
     assert (words.text, words.label) == (f"{NOT_FOUND}\n\n`` `\nx [2]", "web")
+
+
+@pytest.mark.parametrize("name", LONG_RUNS)
+def test_long_runs_of_backticks_cost_little_time(name: str):
+    text = f"{LONG_RUNS[name]} [1]"
+    started = time.perf_counter()
+    finish(text, BOTH, {PAGE}, only_weak=False)
+    streamed(text, only_weak=True)
+    assert time.perf_counter() - started < 3  # it was 18 seconds and more
 
 
 ORDINARY = {
