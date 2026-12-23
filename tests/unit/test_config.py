@@ -88,11 +88,12 @@ def test_documents_are_split_by_structure_by_default():
 
 def test_the_longest_document_to_summarize_can_be_set(monkeypatch: pytest.MonkeyPatch):
     assert Settings().max_summary_tokens == 60_000
-    monkeypatch.setenv("MAX_SUMMARY_TOKENS", "200000")
-    assert Settings().max_summary_tokens == 200_000
-    monkeypatch.setenv("MAX_SUMMARY_TOKENS", "0")
-    with pytest.raises(ValidationError, match="max_summary_tokens"):
-        Settings()
+    monkeypatch.setenv("MAX_SUMMARY_TOKENS", "90000")
+    assert Settings().max_summary_tokens == 90_000
+    for wrong in ("0", "90001"):
+        monkeypatch.setenv("MAX_SUMMARY_TOKENS", wrong)
+        with pytest.raises(ValidationError, match="max_summary_tokens"):
+            Settings()
 
 
 def test_a_relative_files_folder_is_inside_the_project_whatever_the_current_folder(

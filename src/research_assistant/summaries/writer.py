@@ -112,7 +112,7 @@ class Writer:
         numbered: dict[int, Passage] = {}
         texts = []
         for part in parts:
-            text = cut_to_tokens(part.text, room, self._count)  # it may be longer than asked
+            text = self._whole_lines(part.text, room)  # it may be longer than asked
             used = check_citations(text, set(range(1, len(part.cited) + 1))).used
             kept = used[: min(most, MAX_SOURCE_NUMBER - len(numbered))]
             new = {old: number for number, old in enumerate(kept, start=len(numbered) + 1)}
@@ -120,6 +120,12 @@ class Writer:
             numbered |= {new[old]: part.cited[old - 1] for old in kept}
         task = combine_summaries(texts, SUMMARY_WORDS, self._key)
         return self._write(task, numbered, is_whole=True)
+
+    def _whole_lines(self, text: str, room: int) -> str:
+        """The statements that fit, each on its line. A torn one can be wrong: "15 …" is not the
+        "153,000 crowns" that it was."""
+        cut = cut_to_tokens(text, room, self._count)
+        return cut if cut == text else cut.rpartition("\n")[0] or cut
 
     def _source(self, number: int, passage: Passage) -> str:
         place = document_place(
