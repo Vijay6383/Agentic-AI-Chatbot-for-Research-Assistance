@@ -13,6 +13,7 @@ from langchain_core.messages import AIMessageChunk, BaseMessage
 from research_assistant.agent.evidence import make_counter
 from research_assistant.agent.llm import ScriptedLLM
 from research_assistant.agent.model_call import Patience
+from research_assistant.agent.prompts import SHORTEN
 from research_assistant.chunking.structural import chunk_structural
 from research_assistant.config import Settings
 from research_assistant.parsing.model import Block, ParsedDocument
@@ -232,6 +233,8 @@ def test_a_document_of_one_part_that_is_copied(passages: int, cut: bool):
     """It is read once more, the beginning, the middle and the end each on its own."""
 
     def reply(prompt: str) -> str | AIMessageChunk:
+        if prompt == SHORTEN:
+            return "- This is only the beginning [1]." if cut else "- It rained [1].\n" * 40
         numbers = re.findall(r"^\[(\d+)\] <source", prompt, re.MULTILINE)
         if not numbers:
             return copied(prompt)
@@ -311,3 +314,21 @@ def test_more_parts_than_there_should_be_still_fit_in_the_window():
     llm = model(copied)
     check(writer(llm).combined(document(400)), 400)
     assert max(map(count, prompts(llm))) < 5000
+
+
+def test_a_document_of_one_part_that_is_summed_up_in_too_many_lines():
+    """The model has its own text before it then, and only has to choose."""
+    long = "It is about rain [1].\n\n" + "\n".join(f"- Rain {n} was heavy [2]." for n in range(25))
+    short = "It is about rain [1].\n\n- It was heavy [2]."
+    llm = model(lambda prompt: short if prompt == SHORTEN else long)
+    summary = writer(llm).whole(document(1, 3)[0].cited)
+    assert summary.text == short and len(llm.calls) == 2
+    assert [str(message.content) for message in llm.calls[1][2:]] == [long, SHORTEN]
+
+
+@pytest.mark.parametrize("second", ["", "It is about rain."])
+def test_a_shorter_text_without_a_source_is_not_taken(second: str):
+    lines = "\n".join(f"- Rain {n} was heavy [2]." for n in range(25))
+    llm = model(lambda prompt: second if prompt == SHORTEN else lines)
+    summary = writer(llm).whole(document(1, 9)[0].cited)
+    assert summary.cited and "It is about" not in summary.text

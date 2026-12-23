@@ -39,6 +39,7 @@ from research_assistant.agent.evidence import Counter, document_place
 from research_assistant.agent.model_call import Patience
 from research_assistant.agent.prompts import (
     CITE_AGAIN,
+    SHORTEN,
     combine_summaries,
     cut_to_tokens,
     say_what_it_is_about,
@@ -203,8 +204,8 @@ class Writer:
         self, passages: list[Passage], part: int, parts: int
     ) -> tuple[_Reply, dict[int, Passage]]:
         """What the model writes about these passages, and the passages by their numbers. A text
-        that cites nothing is asked for once more; the last that is not empty is then taken as it
-        is."""
+        that cites nothing is asked for once more, and so is a whole summary with too many lines;
+        the last that is not empty is then taken as it is."""
         words = SUMMARY_WORDS if parts == 1 else int(tokens_for_part(parts) * _WORDS_FOR_A_TOKEN)
         numbered = dict(enumerate(passages, start=1))
         sources = "\n\n".join(self._source(number, p) for number, p in numbered.items())
@@ -217,6 +218,11 @@ class Writer:
             reply = second if second.checked.text else reply
         if not reply.checked.text:
             raise UserFacingError(EMPTY_ANSWER_MESSAGE, status=502)
+        # One that was cut off is about the beginning of the document only.
+        if parts == 1 and not reply.was_cut_off and self._is_too_long(reply, LONGEST_SUMMARY):
+            again = [AIMessage(reply.checked.text), HumanMessage(SHORTEN)]
+            shorter = self._ask(task, numbered, *again)
+            reply = shorter if shorter.checked.used else reply
         return reply, numbered
 
     def _ask(self, task: str, numbered: dict[int, Passage], *more: BaseMessage) -> _Reply:

@@ -175,6 +175,12 @@ CITE_AGAIN = (
     "number of its source in square brackets, like this: [1]"
 )
 
+SHORTEN = (
+    "That is too long. Write it again with the first sentence and only the 12 statements that "
+    "matter most, from the beginning to the end of the document, each with the number of its "
+    "source."
+)
+
 
 def _as_lines(words: int) -> str:
     """The form of a summary. Measured with qwen3:8b on two documents, each three times: 92 of 93
