@@ -55,6 +55,7 @@ from research_assistant.summaries.statements import (
     first_statements,
     is_in_form,
     numbered_anew,
+    what_it_says,
     whole_statements,
     with_numbers_from,
     without_bullets,
@@ -157,7 +158,8 @@ class Writer:
             read, numbered = self._numbered(to_read, parts)
             reply = self._ask(combine_summaries(read, parts, lines, self._key), numbered)
             reply = _tidied(reply, set(numbered))
-            if not reply.checked.used or self._is_too_long(reply, most):
+            says_nothing = not reply.checked.used or not what_it_says(reply.checked.text)
+            if says_nothing or self._is_too_long(reply, most):
                 continue
             if is_in_form(reply.checked.text, set(numbered)):
                 break

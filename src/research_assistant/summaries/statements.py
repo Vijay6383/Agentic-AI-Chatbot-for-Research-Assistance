@@ -67,18 +67,18 @@ def without_code_marks(text: str) -> str:
 def is_in_form(text: str, numbers: set[int]) -> bool:
     """Whether each line says something and has the number of one of these sources."""
     lines = [line for line in text.splitlines() if line.strip()]
-    return all(check_citations(line, numbers).used and _said(line) for line in lines)
+    return all(check_citations(line, numbers).used and what_it_says(line) for line in lines)
 
 
 def each_once(statements: list[str]) -> list[str]:
     """Without those that say what another one has said already. Empty lines stay."""
     kept: dict[str | int, str] = {}
     for place, statement in enumerate(statements):
-        kept.setdefault(_said(statement) or place, statement)
+        kept.setdefault(what_it_says(statement) or place, statement)
     return list(kept.values())
 
 
-def _said(statement: str) -> str:
+def what_it_says(statement: str) -> str:
     """Its words with their signs, because 1.5 is not 15, but without the bullet, the numbers of
     the sources and the spaces."""
     words = check_citations(without_bullets(statement), set()).text
@@ -126,8 +126,11 @@ def _statements(written: Written) -> list[str]:
     numbers = set(range(1, len(written.cited) + 1))
     with_source = each_once([s for s in found if check_citations(s, numbers).used])
     others = each_once([s for s in found if not check_citations(s, numbers).used])
-    says_more = sum(map(len, map(_said, with_source))) > sum(map(len, map(_said, others)))
-    return with_source if says_more else found
+    return with_source if _length(with_source) > _length(others) else found
+
+
+def _length(statements: list[str]) -> int:
+    return sum(len(what_it_says(statement)) for statement in statements)
 
 
 def _shortened(statement: str, room: int, count: Counter) -> str:

@@ -390,6 +390,7 @@ OTHER_FORMS = [
     "- The repair of the pier after the\n  storm of 1987 [1].\n- It cost 153,000 crowns [2].",
     "- It rained [1].\n- It snowed [2].\n- Nobody came.",
     "- It rained.\n- It snowed.\n[1][2]",
+    "- It rained [1].\n- It snowed [2].\n[1][2]",
     "Costs:\n- They rose [1].\nPrices:\n- They rose [2].",
 ]
 
@@ -409,7 +410,7 @@ def test_a_model_that_never_writes_in_the_form_loses_no_word(written: str, in_co
     assert words_of(summary.text) == "\n".join([expected] * 3)
     assert len(summary.cited) == 6 and len(llm.calls) == 7  # each third is asked for once more
     numbers = [int(number) for number in re.findall(r"\[(\d+)\]", summary.text)]
-    assert numbers == [1, 2, 3, 4, 5, 6]
+    assert list(dict.fromkeys(numbers)) == [1, 2, 3, 4, 5, 6]
 
 
 @pytest.mark.parametrize("written", OTHER_FORMS, ids=lambda written: repr(written)[:40])
@@ -427,8 +428,14 @@ def test_a_reply_in_another_form_is_asked_for_again(written: str):
 
 @pytest.mark.parametrize(
     "first",
-    [cut_off("Rain:\n- It rained [1]."), "Rain:\n" + "- It rained [1].\n" * 9, "Rain:", " "],
-    ids=["cut off", "too long", "without a source", "empty"],
+    [
+        cut_off("Rain:\n- It rained [1]."),
+        "Rain:\n" + "- It rained [1].\n" * 9,
+        "Rain:",
+        " ",
+        "- [1]",
+    ],
+    ids=["cut off", "too long", "without a source", "empty", "only a source"],
 )
 def test_the_second_reply_is_taken_as_it_is_when_the_first_can_not_be(first: str | AIMessageChunk):
     said = iter([first, "Snow:\n- It snowed [2]."] * 3)
@@ -499,9 +506,9 @@ def test_the_first_statements_about_a_part_are_not_only_its_sources(written: str
 
 
 def test_paragraphs_stay_paragraphs():
-    llm = model(lambda prompt: "It rained [1].\n\nIt snowed [2].")
+    llm = model(lambda prompt: "It rained [1].\n\nIt snowed [2].\n\nIt froze [1].")
     text = writer(llm).combined(document(3)).text
-    assert text.startswith("It rained [1].\n\nIt snowed [2].")
+    assert text.startswith("It rained [1].\n\nIt snowed [2].\n\nIt froze [1].")
 
 
 def test_a_statement_with_another_number_is_the_same():
