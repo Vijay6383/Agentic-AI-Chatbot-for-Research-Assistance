@@ -185,6 +185,8 @@ def test_capitals_inside_a_word_make_words_only_in_the_name_of_a_file(part: str,
         ("Paper 1", "Paper 01 - Jones.pdf"),
         ("paper 01", "Paper (1).pdf"),
         ("report number 1", "Report No. 1 final.pdf"),
+        ("report number one", "Report No. 1 final.pdf"),
+        ("report 1", "Report number one, final.pdf"),
         ("chapter 2", "Chapter Two.pdf"),
         ("report 12", "Report 12.md"),
         ("paper 0", "Paper 00.pdf"),
@@ -211,6 +213,12 @@ def test_more_than_three_are_too_many():
 def test_a_whole_name_wins_over_a_part_of_another_also_without_its_dashes():
     documents = ready("library-handbook_old.md", "library-handbook.md")
     for name in ("Library Handbook", "library handbook.md "):
+        assert choose(documents, [name]) == documents[1:]
+
+
+def test_capitals_in_the_ending_and_spaces_after_it_do_not_matter():
+    documents = ready("new-library-handbook.md", "Library-Handbook.MD")
+    for name in ("Library Handbook", "library handbook.md  "):
         assert choose(documents, [name]) == documents[1:]
 
 

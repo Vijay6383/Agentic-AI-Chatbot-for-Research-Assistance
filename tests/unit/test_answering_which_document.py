@@ -150,6 +150,14 @@ def test_a_number_that_can_be_a_place_or_belong_to_a_name_is_asked_about(shown: 
     assert names(answer, ready(first, second, third)) == [first]
 
 
+def test_digits_of_other_scripts():
+    """Some of them, as the Ethiopic one here, are no digits for Python's ``int``."""
+    documents = ready("Paper \u1369.pdf", "Paper \u0661.pdf", "Garden.pdf")
+    assert names("1", documents) == ["Paper \u1369.pdf"]
+    assert names("paper \u1369", documents) == ["Paper \u1369.pdf"]
+    assert names("paper 1", documents) == ["Paper \u0661.pdf", "Paper \u1369.pdf"]
+
+
 def test_a_number_with_a_word_for_a_document_is_a_place_when_no_name_has_it():
     for place, name in enumerate(WITHOUT_NUMBERS, start=1):
         for word in ("document", "file", "paper", "the report number"):
@@ -401,6 +409,12 @@ def test_pieces_of_words_are_not_put_together(answer: str):
         "particles.pdf", "customer.pdf", "fort hero.md", "context.md", "Python topics.md"
     )
     assert names(answer, documents) is None
+
+
+def test_a_word_for_a_document_is_not_the_beginning_of_another_word():
+    for answer in ("text", "the text"):
+        assert names(answer, ready("The textbook.pdf", "notes.md")) is None
+        assert names(answer, ready("textbook.pdf", "A text on birds.md")) == ["A text on birds.md"]
 
 
 def test_a_name_with_accents_as_a_mac_writes_it():
