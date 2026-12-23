@@ -508,9 +508,11 @@ def show_question(question: str) -> ReplyPlace:
 def show_refused(chat: Chat | None) -> None:
     """The last question, if the API has not taken it. It is in no chat, so it would be gone with
     the next run, which may come by itself, before anybody has read the reason."""
-    for refused in st.session_state.get("refused", []):
-        if chat is None or not refused.is_in(chat):
-            show_question(refused.question).fail(refused.reason)
+    kept: list[Refused] = st.session_state.get("refused", [])
+    if chat is not None and any(refused.is_in(chat) for refused in kept):
+        kept.clear()  # the API has it after all
+    for refused in kept:
+        show_question(refused.question).fail(refused.reason)
 
 
 def ask(client: ApiClient, question: str, chat: Chat | None, unfinished: Unfinished) -> None:

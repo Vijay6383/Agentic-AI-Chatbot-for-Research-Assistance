@@ -619,17 +619,23 @@ def test_a_question_that_the_api_has_saved_is_shown_once(api: StubApi, how: str)
     assert last_two(app) == refused("Q?") and len(app.chat_message) == 2
 
 
-def test_a_saved_question_goes_with_its_chat(api: StubApi):
-    """The session keeps only what the API has never saved."""
+@pytest.mark.parametrize("known", ["at once", "from the chat"])
+def test_a_saved_question_goes_with_its_chat(api: StubApi, known: str):
+    """The session keeps only what the API has never saved. With "from the chat" the connection
+    ended too early, and only the next look at the chat tells that the question is in it."""
 
     def handler(request: Any) -> Any:
-        api.save_question(request)
-        api.chats.clear()
-        return stream_reply(iter([event("error", message="This chat was deleted.")]))
+        api.save_question(request).update(status="interrupted")
+        if known == "from the chat":
+            return hang_up(request)
+        return stream_reply(iter([event("error", message=WHY)]))
 
     api.route("POST", MESSAGES, handler)
     app = ask(open_screen(), "Q?")
-    assert last_two(app) == refused("Q?", "This chat was deleted.")
+    if known == "from the chat":
+        app.run()
+    assert len(app.chat_message) == 2
+    api.chats.clear()
     app.run()
     assert "This chat was deleted. Your next question starts a new one." in texts(app)
     assert not app.chat_message
