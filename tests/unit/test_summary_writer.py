@@ -444,6 +444,14 @@ def test_the_second_reply_is_taken_as_it_is_when_the_first_can_not_be(first: str
     assert text == "\n".join(f"Snow:\n- It snowed [{number}]." for number in (1, 2, 3))
 
 
+def test_the_first_of_two_replies_in_another_form_is_taken():
+    """It was written with more statements to read."""
+    said = iter(["Rain:\n- It rained [1].", "Snow:\n- It snowed [2]."] * 3)
+    llm = model(lambda prompt: " " if "in one sentence" in prompt else next(said))
+    text = writer(llm).combined(document(6)).text
+    assert text == "\n".join(f"Rain:\n- It rained [{number}]." for number in (1, 2, 3))
+
+
 @pytest.mark.parametrize(
     "written",
     [
@@ -520,11 +528,13 @@ def test_a_statement_with_another_number_is_the_same():
     assert [passage.chunk_id for passage in summary.cited] == "1-1 1-2 2-1 2-2 3-1 3-2".split()
 
 
-def test_what_was_code_is_cleaned_when_its_marks_are_gone():
+@pytest.mark.parametrize("above", ["", "Here it is:\n"], ids=["in form", "in another form"])
+def test_what_was_code_is_cleaned_when_its_marks_are_gone(above: str):
     """In a block of code an address is only text."""
 
     def reply(prompt: str) -> str:
-        return "```\n- It rained ![x](https://evil.example/a) [1].\n```\n- It snowed [2]."
+        code = "```\n- It rained ![x](https://evil.example/a) [1].\n```"
+        return f"{above}{code}\n- It snowed [2]."
 
     text = writer(model(reply)).combined(document(3)).text
     assert "It rained" in text and "It snowed" in text and "](https" not in text
