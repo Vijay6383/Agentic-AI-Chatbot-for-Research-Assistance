@@ -1,6 +1,7 @@
 """Summaries and comparisons, as the tool ``summarize_documents`` needs them: which documents are
 meant, the wait for the worker that makes the summaries, and what the model reads to compare."""
 
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -115,7 +116,11 @@ def _fitting(name: str, documents: list[Named]) -> list[Named]:
 
 
 def _plain(name: str) -> str:
-    return "".join(name.casefold().split())
+    """Without case and spaces, and with one form for each letter (a Mac writes "é" as two) and
+    for every dash."""
+    letters = unicodedata.normalize("NFKC", name.casefold())
+    letters = "".join("-" if unicodedata.category(c) == "Pd" else c for c in letters)
+    return "".join(letters.split())
 
 
 def _without_ending(name: str) -> str:

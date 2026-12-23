@@ -15,6 +15,8 @@ FILE_FIELD = "file"
 # Room for the form's own boundaries and headers on top of the file.
 _OVERHEAD_BYTES = 64 * 1024
 _MEGABYTE = 1024 * 1024
+# What a form writes in place of a character that would end the name too early.
+_ESCAPED = {"%22": '"', "%0D": "\r", "%0A": "\n"}
 
 
 class _Collector:
@@ -25,7 +27,7 @@ class _Collector:
         self._max_mb = max_mb
         self._field = bytearray()
         self._value = bytearray()
-        self._headers: dict[str, str] = {}
+        self._headers: dict[str, bytes] = {}
         self._in_file = False
         self.filename: str | None = None
         self.data = bytearray()
@@ -45,18 +47,19 @@ class _Collector:
         self._in_file = False
 
     def _header_end(self) -> None:
-        name = self._field.decode("latin-1").lower()
-        self._headers[name] = self._value.decode("utf-8", errors="replace")
+        # The value stays as it came: the library that takes it apart gives bytes back, and only
+        # the name in it is known to be UTF-8.
+        self._headers[self._field.decode("latin-1").lower()] = bytes(self._value)
         self._field.clear()
         self._value.clear()
 
     def _headers_finished(self) -> None:
-        _, options = parse_options_header(self._headers.get("content-disposition", ""))
+        _, options = parse_options_header(self._headers.get("content-disposition"))
         name = options.get(b"name", b"").decode("utf-8", errors="replace")
         filename = options.get(b"filename")
         if name == FILE_FIELD and filename is not None and self.filename is None:
             self._in_file = True
-            self.filename = filename.decode("utf-8", errors="replace")
+            self.filename = _file_name(filename)
 
     def too_big(self) -> UserFacingError:
         """A new exception each time, so none is kept alive with its traceback."""
@@ -67,6 +70,13 @@ class _Collector:
             self.data.extend(data[start:end])
             if len(self.data) > self._max_bytes:
                 raise self.too_big()
+
+
+def _file_name(sent: bytes) -> str:
+    name = sent.decode("utf-8", errors="replace")
+    for escaped, character in _ESCAPED.items():
+        name = name.replace(escaped, character)
+    return name
 
 
 async def read_upload(

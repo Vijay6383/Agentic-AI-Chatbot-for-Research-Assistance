@@ -15,8 +15,9 @@ from service_support import FrozenTime, drain_jobs
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 from test_jobs import NOTE, job_of, make_service, new_document
-from test_thin_path import upload
+from test_thin_path import ask, upload
 
+from research_assistant.agent.llm import ScriptedLLM
 from research_assistant.api import deps
 from research_assistant.config import get_settings
 from research_assistant.db.models import Document, Job, User
@@ -43,6 +44,28 @@ def test_adding_a_file_answers_202_straight_away_for_a_new_file_and_for_one_alre
     again = client.post("/documents", files={"file": ("other-name.txt", NOTE)})
     assert again.status_code == 202 and again.json()["id"] == first.json()["id"]
     assert job_count(db) == 1  # the same file is not queued twice
+
+
+def test_a_file_name_keeps_its_letters_on_its_whole_way(
+    client: TestClient, scripted_llm: ScriptedLLM
+):
+    """Into the list, to the model, and into the source of an answer."""
+    names = [
+        "Résumé.txt",
+        "paper – final.txt",
+        "论文.txt",
+        "отчёт.txt",
+        "🎲 rules.txt",
+        'a "b".txt',
+    ]
+    for number, name in enumerate(names):
+        document = upload(client, name, NOTE + b"%d" % number)
+        assert (document["filename"], document["status"]) == (name, "ready")
+        scripted_llm.calls.clear()
+        answer = ask(client, "What dropout rate was used?", document_ids=[document["id"]])
+        assert [source["filename"] for source in answer["sources"]] == [name]
+        assert name in "".join(str(message.content) for message in scripted_llm.calls[-1])
+    assert [document["filename"] for document in client.get("/documents").json()] == names[::-1]
 
 
 def test_a_document_stays_queued_while_no_worker_runs(client: TestClient):

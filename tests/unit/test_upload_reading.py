@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from typing import Any
 
+import httpx
 import pytest
 
 from research_assistant.api.upload import read_upload
@@ -106,3 +107,27 @@ def test_endless_empty_parts_are_cut_off_at_the_limit(declared: int | None):
         read(body, CONTENT_TYPE, max_mb=1, declared_length=declared)
     assert error.value.status == 413
     assert body.taken <= (1024 * 1024 + 64 * 1024) // PIECE + 3
+
+
+NAMES = [
+    "Résumé.pdf",
+    "paper – final.pdf",
+    "论文.pdf",
+    "отчёт.docx",
+    "🎲 rules.txt",
+    'the "best".pdf',
+]
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_a_name_keeps_all_its_letters(name: str):
+    """As httpx sends it, which is what the screen uses, and as a browser does."""
+    request = httpx.Request("POST", "http://api/documents", files={"file": (name, b"hi")})
+    assert read(Body(request.read()), request.headers["content-type"], max_mb=1) == (name, b"hi")
+    browser = Body(form(name.replace('"', "%22"), b"hi"))
+    assert read(browser, CONTENT_TYPE, max_mb=1) == (name, b"hi")
+
+
+def test_a_name_in_another_encoding_is_still_a_name():
+    sent = form("NAME.txt", b"hi").replace(b"NAME", "Résumé".encode("latin-1"))
+    assert read(Body(sent), CONTENT_TYPE, max_mb=1) == ("R\ufffdsum\ufffd.txt", b"hi")

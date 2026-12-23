@@ -40,6 +40,25 @@ def test_the_very_name_wins_over_names_that_contain_it():
     assert choose(documents, ["notes"]) == f"{WHICH_ONE}\n\n- `notes.txt`\n- `notes.md`"
 
 
+@pytest.mark.parametrize(
+    ("said", "filename"),
+    [
+        ("STRASSE", "straße.md"),
+        ("отчёт", "ОТЧЁТ.docx"),
+        ("论文", "论文 2024.pdf"),
+        (
+            "Résumé",
+            "Re\u0301sume\u0301.pdf",
+        ),  # as a Mac writes it: the accent is a letter of its own
+        ("Re\u0301sume\u0301.pdf", "Résumé.pdf"),
+        ("paper - final", "paper – final.pdf"),  # nobody types the long dash
+    ],
+)
+def test_letters_of_every_kind_are_recognized(said: str, filename: str):
+    documents = ready("other.pdf", filename)
+    assert choose(documents, [said]) == documents[1:]
+
+
 def test_a_name_that_fits_nothing_means_the_only_document():
     [only] = documents = ready("Handbook.md")
     for names in (["thesis"], [], ["", " "]):
