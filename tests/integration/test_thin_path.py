@@ -7,7 +7,7 @@ from uuid import UUID
 import pytest
 from fastapi.testclient import TestClient
 from reading_support import FIXTURES
-from service_support import drain_jobs, events_of
+from service_support import stream, upload
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -15,29 +15,6 @@ from research_assistant.agent.llm import ScriptedLLM
 from research_assistant.agent.prompts import NOT_FOUND
 from research_assistant.config import get_settings
 from research_assistant.db.models import Chunk, Document, Message
-
-
-def upload(
-    client: TestClient, filename: str, data: bytes, expect: int = 202, *, work: bool = True
-) -> dict[str, Any]:
-    """Add a file. The worker then runs inside the test until no job is due (``work=False``
-    leaves the file queued), and the document is read again, so the caller sees its end state."""
-    response = client.post("/documents", files={"file": (filename, data)})
-    assert response.status_code == expect, response.text
-    body: dict[str, Any] = response.json()
-    if expect == 202 and work:
-        drain_jobs(client.app)  # type: ignore[arg-type]
-        body = client.get(f"/documents/{body['id']}").json()
-    return body
-
-
-def stream(
-    client: TestClient, chat_id: str, question: str = "Hi?", **extra: Any
-) -> list[tuple[str, dict[str, Any]]]:
-    """Ask, and give the events of the answer when all are there."""
-    response = client.post(f"/chats/{chat_id}/messages", json={"question": question, **extra})
-    assert response.status_code == 200, response.text
-    return events_of(response.text)
 
 
 def ask(

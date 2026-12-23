@@ -15,6 +15,7 @@ from sqlalchemy import Engine, text
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
+    from fastapi.testclient import TestClient
 
     from research_assistant.jobs.handlers import Services
 
@@ -128,6 +129,23 @@ def waiting_for_a_lock() -> bool:
         )
 
 
+# ---- through the API ------------------------------------------------------------------------
+
+
+def upload(
+    client: "TestClient", filename: str, data: bytes, expect: int = 202, *, work: bool = True
+) -> dict[str, Any]:
+    """Add a file. The worker then runs inside the test until no job is due (``work=False``
+    leaves the file queued), and the document is read again, so the caller sees its end state."""
+    response = client.post("/documents", files={"file": (filename, data)})
+    assert response.status_code == expect, response.text
+    body: dict[str, Any] = response.json()
+    if expect == 202 and work:
+        drain_jobs(client.app)  # type: ignore[arg-type]
+        body = client.get(f"/documents/{body['id']}").json()
+    return body
+
+
 # ---- answers that are streamed ---------------------------------------------------------------
 
 
@@ -140,6 +158,15 @@ def events_of(stream: str) -> list[tuple[str, dict[str, Any]]]:
             assert name.startswith("event: ") and data.startswith("data: ")
             found.append((name.removeprefix("event: "), json.loads(data.removeprefix("data: "))))
     return found
+
+
+def stream(
+    client: "TestClient", chat_id: str, question: str = "Hi?", **extra: Any
+) -> list[tuple[str, dict[str, Any]]]:
+    """Ask, and give the events of the answer when all are there."""
+    response = client.post(f"/chats/{chat_id}/messages", json={"question": question, **extra})
+    assert response.status_code == 200, response.text
+    return events_of(response.text)
 
 
 class Held(list[str]):
