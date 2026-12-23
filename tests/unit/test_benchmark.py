@@ -148,6 +148,13 @@ def test_the_readme_shows_the_table_of_the_committed_tuning():
     assert result["chosen"] == tune_ranking.CHOSEN  # measured with what the app does now
 
 
+def test_the_readme_shows_the_table_of_the_committed_exact_codes():
+    folder = Path(__file__).parents[2] / "benchmarks"
+    result = json.loads((folder / "results" / "exact_codes.json").read_text("utf-8"))
+    assert exact_codes.markdown_table(result) in (folder / "README.md").read_text("utf-8")
+    assert result["chosen"] == tune_ranking.CHOSEN
+
+
 def test_the_hardware_is_described_without_a_computer_or_user_name():
     hardware = run_search.hardware()
 

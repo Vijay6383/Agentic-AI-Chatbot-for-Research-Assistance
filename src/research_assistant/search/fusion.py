@@ -8,8 +8,9 @@ from uuid import UUID
 
 # How the reranking model's order is merged with the two searches' (``vote``). Chosen on practice
 # questions: alone, the model made the order worse on claims; as one vote of three it does not.
-# Counting it twice keeps more exact codes in first place, but scored lower on claims. The numbers
-# are in benchmarks/README.md.
+# Counting it twice keeps more exact codes in first place, but scored lower on claims. With k = 60,
+# the value of the merging above, exact codes drop out of the first 6. The numbers are in
+# benchmarks/README.md.
 VOTE_K = 10
 RERANKER_VOTES = 1
 

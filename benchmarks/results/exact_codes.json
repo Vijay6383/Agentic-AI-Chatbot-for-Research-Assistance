@@ -1,0 +1,44 @@
+{
+  "date": "2026-12-23T01:32Z",
+  "commit": "a44ab41699253b8b48b676a2b27139be7dcf8ec9",
+  "sections": 400,
+  "questions": 200,
+  "seed": 3,
+  "chosen": "vote, k = 10, reranker counts once",
+  "models": {
+    "embedding": "BAAI/bge-small-en-v1.5",
+    "reranking": "Xenova/ms-marco-MiniLM-L-6-v2"
+  },
+  "hardware": {
+    "processor": "Intel(R) Xeon(R) Gold 6254 CPU @ 3.10GHz",
+    "logical_cores": 8,
+    "memory_gb": 32.0,
+    "system": "Windows 2022Server"
+  },
+  "variants": {
+    "hybrid": {
+      "first": 143,
+      "among the first 6": 184
+    },
+    "reranker alone": {
+      "first": 200,
+      "among the first 6": 200
+    },
+    "vote, k = 60, reranker counts once": {
+      "first": 153,
+      "among the first 6": 185
+    },
+    "vote, k = 60, reranker counts 2 times": {
+      "first": 158,
+      "among the first 6": 195
+    },
+    "vote, k = 10, reranker counts once": {
+      "first": 185,
+      "among the first 6": 200
+    },
+    "vote, k = 10, reranker counts 2 times": {
+      "first": 192,
+      "among the first 6": 200
+    }
+  }
+}

@@ -13,6 +13,7 @@ project folder:
 uv sync --all-extras
 uv run python -m benchmarks.run_search --dataset scifact    # or nfcorpus, or small
 uv run python -m benchmarks.tune_ranking                    # practice questions, about 25 minutes
+uv run python -m benchmarks.exact_codes                     # exact codes, no downloads
 ```
 
 The run makes its own database (next to the configured one, so the database user must be allowed to
@@ -115,10 +116,11 @@ with k 10 or 60 and the model counting n = once or twice. nDCG@10 on the practic
 | **vote, k = 10, reranker counts once** | **0.7590** | **0.3475** |
 | vote, k = 10, reranker counts 2 times | 0.7512 | 0.3458 |
 
-Chosen: **k = 10, the model counting once.** The rule was fixed before these numbers were known:
-k = 60 is out, because it lets exact codes drop out of the first 6 the language model reads; with
-k = 10 the model counts twice, unless once is better on either collection with p < 0.05 (paired
-randomization test). Once is better on SciFact (0.7590 against 0.7512, p = 0.001) and the two do not
+Chosen: **k = 10, the model counting once.** The rule was fixed before these numbers were known,
+after an earlier trial with exact codes (the kind of sections described below) that is not in this
+repository: k = 60 is out, because it lets exact codes drop out of the first 6 the language model
+reads; with k = 10 the model counts twice, unless once is better on either collection with p < 0.05
+(paired randomization test). Once is better on SciFact (0.7590 against 0.7512, p = 0.001) and the two do not
 differ on NFCorpus (p = 0.35).
 
 On the practice questions the chosen order against the others:
@@ -132,15 +134,34 @@ So it is clearly better than letting the model decide alone. On SciFact it canno
 hybrid search without the model. The order was chosen on these questions, so they flatter it a
 little; the choice used no test question, though the first test result is what prompted it.
 
-**The price of the vote: exact codes.** In a separate check that is not part of this benchmark and
-not in this repository (codes that stand only in a heading, 102 questions over 400 near-equal
-sections), the model alone put the right section first in all 102 questions, the vote with the model
-counting twice in 94, and counting once in 84. An exact code can so come second or third behind a
-look-alike that both searches rank high.
+### Exact codes
 
-The model is kept although it adds little here, for what these two collections hardly test:
-telling near-equal passages apart, and its score, which the coming agent will use to recognize clear
-misses. Neither is measured here. All of this is about two collections of abstracts, not the
+`exact_codes` makes 400 near-equal sections about spare parts. Each has a code in its title and
+nowhere else (`Part XK-4400-A`, `Part XK-4401-B`, ...), so that neighbouring codes differ by one
+digit and a letter. Every fourth section is asked for twice, in a sentence ("When is XK-4400-A
+replaced?") and by the code alone (`results/exact_codes.json`):
+
+| Order of the 20 | Right section first (of 200) | Among the first 6 |
+|---|---|---|
+| hybrid | 143 | 184 |
+| reranker alone | 200 | 200 |
+| vote, k = 60, reranker counts once | 153 | 185 |
+| vote, k = 60, reranker counts 2 times | 158 | 195 |
+| **vote, k = 10, reranker counts once** | **185** | **200** |
+| vote, k = 10, reranker counts 2 times | 192 | 200 |
+
+- **The model is what tells the codes apart.** Hybrid search without it puts the right section first
+  in 143 of 200 questions and misses the first 6 in 16. The model alone is first in all 200.
+- **The price of the vote:** the chosen order is first in 185, so in 15 questions a look-alike
+  comes before the right section. All 200 are still among the first 6, which the language model
+  reads. Counting the model twice would put 192 first; it scored lower on SciFact's practice
+  questions.
+- This confirms the reason for leaving out k = 60: with it, 5 or 15 questions lose the right section
+  from the first 6. It also scores lower than k = 10 on both sets of practice questions.
+
+So the model is kept for this, although it adds little on SciFact and NFCorpus, and for its score,
+which the coming agent will use to recognize clear misses (not measured here). These sections are
+made up and of one kind. All of this is about them and two collections of abstracts, not the
 documents people upload.
 
 ### Compared with published results
