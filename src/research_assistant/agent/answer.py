@@ -166,9 +166,13 @@ class AnswerStream:
             return False
         self._is_new_bracket = False
         self._read_at = self._length * 5 // 4
-        # With one backtick more, a piece of code that is still open is read as code. The space
-        # keeps it apart from one that has just ended a piece.
-        return bool(check_citations("".join(held) + " `", self._numbers).used)
+        # The source may stand in code that is still open, in the first line of a block or inline.
+        # So it has to count in the words as they are, and also when inline code ends here. As
+        # they are shown, its marks are one or two backticks. The space keeps them apart from
+        # those that have just ended a piece of code.
+        words = "".join(held)
+        shown = (sanitize(words + end, ()) for end in ("", " `", " ``"))
+        return all(check_citations(text, self._numbers).used for text in shown)
 
     def _pass_on(self, words: str) -> None:
         if words:

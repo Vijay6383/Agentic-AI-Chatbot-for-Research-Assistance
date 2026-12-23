@@ -211,6 +211,7 @@ def test_no_source_is_lost_between_pieces_of_code():
         answer = finish(text, BOTH, {PAGE}, only_weak=False)
         assert answer.text == shown, text
         assert {source.marker for source in answer.sources} == cited, text
+        assert cited or streamed(text, after=None) == [], text
 
 
 @pytest.mark.parametrize("name", LONG_RUNS)
@@ -338,8 +339,21 @@ def test_without_a_source_words_wait_until_the_reply_is_long_enough():
     assert "".join(sent) == text and len(sent[0]) >= 299 and len(sent) > 10
     first, *others = streamed("The rate was 0.1 [1], after a short search.", after=300)
     assert first.startswith("The rate was 0.1 [1]") and len(others) > 5
-    for size in range(1, 40):  # also when the words so far end with the last backtick
-        assert streamed("As `x [1]` and `[2]` and [7] say.", after=300, size=size) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "As `x [1]` and `[2]` and [7] say.",
+        "As ``x [1]`` and ``[2]`` and [7] say.",
+        "As ```x [1]``` and ```[2]``` and [7] say.",
+        "```py [1]\nx\n```\nAnd [7] says so.",
+        "~~~py [1]\nx\n~~~\nAnd [7] says so.",
+    ],
+)
+def test_a_source_in_code_passes_no_words_on(text: str):
+    for size in range(1, len(text) + 1):  # the code can be still open, or have just ended
+        assert streamed(text, after=300, size=size) == [], size
 
 
 SORRY = "I'm sorry, but the provided documents do not cover this question."
@@ -354,7 +368,7 @@ def test_a_long_text_that_says_not_found_waits_for_a_source(sentence: str, size:
     assert "".join(streamed(f"{text}[1].", after=300, size=size)) == f"{text}[1]."
 
 
-@pytest.mark.parametrize("words", ["word ", "x[2] ", "[7] ", "  ", "`[2]` "])
+@pytest.mark.parametrize("words", ["word ", "x[2] ", "[7] ", "  ", "`[2]` ", "```[2]``` "])
 @pytest.mark.parametrize("start", ["", SORRY])
 def test_held_words_are_not_read_again_for_each_piece(start: str, words: str):
     def seconds(length: int) -> float:
