@@ -1,6 +1,7 @@
 """What a person says after "Which document do you mean?"."""
 
 import time
+from itertools import combinations
 from uuid import uuid4
 
 import pytest
@@ -56,6 +57,25 @@ def names(
 )
 def test_a_name_a_part_of_it_or_its_place_means_a_document(answer: str, expected: str):
     assert names(answer, THREE) == [expected]
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ("the handbook", "library-handbook.md"),
+        ("library-handbook.md", "library-handbook.md"),
+        ("The buoy report", "buoy-report.md"),
+        ("garden", "garden.md"),
+        ("I mean the library handbook, please.", "library-handbook.md"),
+        ("buoy-report", "buoy-report.md"),
+        ("the last one", None),
+    ],
+)
+def test_the_same_with_two_documents(answer: str, expected: str | None):
+    for pair in combinations(THREE, 2):
+        meant = expected or pair[-1].filename
+        there = meant in [document.filename for document in pair]
+        assert names(answer, list(pair)) == ([meant] if there else None)
 
 
 @pytest.mark.parametrize(

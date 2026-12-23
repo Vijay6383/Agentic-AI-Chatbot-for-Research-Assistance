@@ -172,6 +172,7 @@ def summarized(result: AgentResult) -> UUID:
     return source.hit.document_id
 
 
+@pytest.mark.parametrize("question", ["What is this document about?", "Give me a summary."])
 @pytest.mark.parametrize(
     ("answer", "meant"), [("the handbook", "handbook.md"), ("the second one", "birds 2022.pdf")]
 )
@@ -181,10 +182,10 @@ def test_the_person_can_say_which_document_they_mean(
     scripted_llm: ScriptedLLM,
     alice: UUID,
     three: dict[str, UUID],
+    question: str,
     answer: str,
     meant: str,
 ):
-    question = UNNAMED[0]
     asked = ask(agent, alice, question)[0].text
     says(scripted_llm, "The summary [1].")
     result, events = ask(agent, alice, answer, history=chat(question, asked))
