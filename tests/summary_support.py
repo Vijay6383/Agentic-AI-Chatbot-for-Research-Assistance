@@ -109,7 +109,7 @@ ONLY_DOCUMENTS: dict[str, Any] = {"history": [], "document_ids": None, "web_enab
 
 
 def ask(
-    agent: Agent, user_id: UUID, question: str = "What is it about?", **extra: Any
+    agent: Agent, user_id: UUID, question: str = "What is there about birds?", **extra: Any
 ) -> tuple[AgentResult, list[Event]]:
     """The answer, and everything told before it."""
     *events, last = agent.run(AgentRequest(user_id, question, **ONLY_DOCUMENTS | extra))

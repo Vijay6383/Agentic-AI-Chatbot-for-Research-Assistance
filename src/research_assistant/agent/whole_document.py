@@ -35,29 +35,38 @@ _REQUEST = "|".join(
         rf"what is {_DOCUMENT} (?:all )?about",
         rf"(?:tell me |explain )?what {_DOCUMENT} is (?:all )?about",
         rf"tell me about {_DOCUMENT}",
-        rf"what does {_DOCUMENT} (?:cover|deal with|talk about)",
+        rf"what does {_DOCUMENT} (?:cover|contain|say|deal with|talk about)",
+        rf"what is in {_DOCUMENT}",
+        rf"(?:explain|describe) {_DOCUMENT}(?: to me)?",
         rf"(?:summari[sz]e|sum up)(?: {_IT})?",
         rf"sum {_IT} up",
         rf"(?:{_WANT} )?(?:(?:a|an|the) )?{_SUMMARY}(?: (?:of|for|about) {_IT})?",
         rf"what (?:is|are) the (?:{_SUMMARY}|gist|(?:main|key) (?:points?|ideas?)) of {_DOCUMENT}",
     ]
 )
-_WHOLE_QUESTION = re.compile(
-    rf"(?:{_POLITE} )*(?:{_REQUEST})(?: (?:please|thanks|thank you|for me|briefly|{_LENGTH}))*"
+# Where a chat begins these can only be about a document; later about anything that was spoken of.
+_FIRST_REQUEST = (
+    r"what is (?:this|it) (?:all )?about|(?:tell me |explain )?what (?:this|it) is (?:all )?about"
 )
-# "The report" can be the one document that has "report" in its name; "this report" is any.
-_CALLED = re.compile(r"\b(?:the|my|our) (?:\w+ ){0,2}(paper|pdf|report|article)\b(?! file)")
 
 
-def asks_about_unnamed(question: str) -> list[str] | None:
-    """None when the question is anything else. Otherwise what to look for among the names of the
-    documents: what the person calls the document, or nothing."""
+def _whole(request: str) -> re.Pattern[str]:
+    return re.compile(
+        rf"(?:{_POLITE} )*(?:{request})(?: (?:please|thanks|thank you|for me|briefly|{_LENGTH}))*"
+    )
+
+
+_WHOLE_QUESTION, _FIRST_QUESTION = _whole(_REQUEST), _whole(_FIRST_REQUEST)
+
+
+def asks_about_unnamed(question: str, *, is_first: bool) -> bool:
+    """Whether the question is such a request. ``is_first``: the chat begins with it."""
     if len(question) > LONGEST:
-        return None
+        return False
     words = _words(question)
-    if _WHOLE_QUESTION.fullmatch(words) is None:
-        return None
-    return _CALLED.findall(words)
+    if is_first and _FIRST_QUESTION.fullmatch(words):
+        return True
+    return _WHOLE_QUESTION.fullmatch(words) is not None
 
 
 def _words(question: str) -> str:

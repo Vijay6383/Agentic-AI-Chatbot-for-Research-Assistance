@@ -255,8 +255,9 @@ def _summary_of_unnamed(state: State, turn: Turn) -> WantedCall | None:
     tool finds the only document there is, or asks which one is meant."""
     if state["steps"] or not state["names"]:
         return None
-    names = asks_about_unnamed(turn.request.question)
-    return None if names is None else WantedCall("summarize_documents", {"names": names})
+    if not asks_about_unnamed(turn.request.question, is_first=not turn.request.history):
+        return None
+    return WantedCall("summarize_documents", {"names": []})
 
 
 def _names_one_document(wanted: list[WantedCall]) -> bool:

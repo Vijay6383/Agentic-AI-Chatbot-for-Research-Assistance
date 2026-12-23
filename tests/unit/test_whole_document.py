@@ -33,11 +33,34 @@ from research_assistant.agent.whole_document import asks_about_unnamed
         "tl;dr",
         "TL;DR of this paper?",
         "What are the main points of this document?",
+        "What's in this file?",
+        "What is in the document?",
+        "What does this document contain?",
+        "Explain this document.",
+        "Can you explain this paper to me?",
+        "Summarize the article",
+        "What is our research report about?",
         "Hello there, can you give me an overview of the whole document in 5 bullet points?",
     ],
 )
 def test_nothing_but_a_request_about_a_document_without_its_name(question: str):
-    assert asks_about_unnamed(question) is not None
+    assert asks_about_unnamed(question, is_first=True)
+    assert asks_about_unnamed(question, is_first=False)
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "What is this about?",
+        "What's it about?",
+        "what is it all about",
+        "Hi, can you tell me what this is about?",
+    ],
+)
+def test_this_and_it_mean_a_document_only_where_a_chat_begins(question: str):
+    """Later they can be anything that was spoken of."""
+    assert asks_about_unnamed(question, is_first=True)
+    assert not asks_about_unnamed(question, is_first=False)
 
 
 @pytest.mark.parametrize(
@@ -64,7 +87,12 @@ def test_nothing_but_a_request_about_a_document_without_its_name(question: str):
         "What do these documents have in common?",
         "What is the file size of this document?",
         "What is this?",
-        "What is it about?",  # in a chat this can be anything that was spoken of
+        "What is it?",
+        "What is in this chapter?",
+        "What's in this file about dropout?",
+        "Explain this table.",
+        "Explain this document's method to me.",
+        "Explain the dropout rate in this document.",
         "What is a summary?",
         "What is an overview?",
         "Is this document about birds?",
@@ -83,27 +111,12 @@ def test_nothing_but_a_request_about_a_document_without_its_name(question: str):
     ],
 )
 def test_a_question_with_any_other_word_in_it_is_for_the_model(question: str):
-    assert asks_about_unnamed(question) is None
-
-
-@pytest.mark.parametrize(
-    ("question", "names"),
-    [
-        ("Summarize the report.", ["report"]),  # there may be exactly one with this in its name
-        ("What is my research paper about?", ["paper"]),
-        ("Summarize this report.", []),
-        ("Summarize the document.", []),
-        ("What is the text file about?", []),
-        ("Give me a summary.", []),
-    ],
-)
-def test_what_the_document_is_called_can_be_part_of_its_name(question: str, names: list[str]):
-    assert asks_about_unnamed(question) == names
+    assert not asks_about_unnamed(question, is_first=True)
 
 
 def test_a_long_question_takes_no_time():
     started = time.perf_counter()
     for words in ("please ", "can you ", "the pdf text ", "in 3 words ", "a short "):
-        assert asks_about_unnamed(words * 1000) is None
-        assert asks_about_unnamed("summarize this " + words * 12 + "x") is None
+        assert not asks_about_unnamed(words * 1000, is_first=True)
+        assert not asks_about_unnamed("summarize this " + words * 12 + "x", is_first=True)
     assert time.perf_counter() - started < 1

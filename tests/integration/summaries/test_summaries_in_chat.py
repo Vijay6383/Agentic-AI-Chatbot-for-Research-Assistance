@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Callable
+from itertools import product
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -81,7 +82,7 @@ def test_unclear_document_name_asks_which_one(
 UNNAMED = ["What is this document about?", "Give me a summary, please."]
 
 
-@pytest.mark.parametrize("question", UNNAMED)
+@pytest.mark.parametrize("question", [*UNNAMED, "What is it about?"])
 def test_with_several_documents_the_program_asks_which_one(
     agent: Agent, scripted_llm: ScriptedLLM, add: Callable[..., UUID], alice: UUID, question: str
 ):
@@ -95,8 +96,13 @@ def test_with_several_documents_the_program_asks_which_one(
     assert events[0] == ToolEvent("summarize_documents", "started")
 
 
-@pytest.mark.parametrize("question", UNNAMED)
-@pytest.mark.parametrize("which", ["the only one", "the ticked one", "the only one in a chat"])
+@pytest.mark.parametrize(
+    ("question", "which"),
+    [
+        *product(UNNAMED, ["the only one", "the ticked one", "the only one in a chat"]),
+        ("What is it about?", "the only one"),
+    ],
+)
 def test_with_one_document_the_model_is_not_asked_what_is_meant(
     agent: Agent,
     working: None,
@@ -118,14 +124,16 @@ def test_with_one_document_the_model_is_not_asked_what_is_meant(
     assert result.text == "Sparrows [1]." and len(scripted_llm.calls) == 1  # by the worker
 
 
-def test_the_report_is_the_document_with_this_name(
-    agent: Agent, working: None, scripted_llm: ScriptedLLM, add: Callable[..., UUID], alice: UUID
+@pytest.mark.parametrize("question", ["Summarize the article.", "What is my article about?"])
+def test_a_document_is_not_guessed_from_a_piece_of_its_name(
+    agent: Agent, scripted_llm: ScriptedLLM, add: Callable[..., UUID], alice: UUID, question: str
 ):
-    add(alice, Piece("Sparrows."), filename="Annual report.pdf")
-    add(alice, Piece("Boats."), filename="boats.pdf")
-    says(scripted_llm, "Sparrows [1].")
-    assert ask(agent, alice, "Summarize the report.")[0].text == "Sparrows [1]."
-    assert ask(agent, alice, "Summarize this report.")[0].text.startswith("Which document do you")
+    """A wrong guess costs minutes, and a question costs a word."""
+    for name in ("thesis.pdf", "particles.pdf"):
+        add(alice, Piece("Sparrows."), filename=name)
+    asked = ask(agent, alice, question)[0].text
+    assert asked == "Which document do you mean?\n\n- `particles.pdf`\n- `thesis.pdf`"
+    assert scripted_llm.calls == []
 
 
 @pytest.mark.parametrize(
