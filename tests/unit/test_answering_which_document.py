@@ -1,7 +1,7 @@
 """What a person says after "Which document do you mean?"."""
 
 import time
-from itertools import combinations
+from itertools import combinations, product
 from uuid import uuid4
 
 import pytest
@@ -97,6 +97,119 @@ def test_a_number_in_a_name_is_no_place(
     assert found == ([expected] if expected else [document.filename for document in documents])
 
 
+PAPERS_01 = ("Paper 03 - Lee.pdf", "Paper 02 - Smith.pdf", "Paper 01 - Jones.pdf")
+REPORTS_NO_1 = ("Report No. 3 final.pdf", "Report No. 2 final.pdf", "Report No. 1 final.pdf")
+WITHOUT_NUMBERS = ("Budget.pdf", "Garden.pdf", "Handbook.pdf")
+ONLY_THE_NUMBER = ("1", "number 1", "no. 1", "#1", "number one", "the first one", "the first")
+
+
+@pytest.mark.parametrize("in_order", [False, True], ids=["newest first", "the other way round"])
+@pytest.mark.parametrize(
+    ("shown", "answers", "expected"),
+    [
+        (PAPERS_01, "paper 1|paper number 1|paper 01|Paper 1, please", "Paper 01 - Jones.pdf"),
+        (("Paper 03.pdf", "Paper 02.pdf", "Paper 01.pdf"), "paper 3", "Paper 03.pdf"),
+        (
+            REPORTS_NO_1,
+            "report number 1|report 1|report #1|report number one|report no. 1",
+            "Report No. 1 final.pdf",
+        ),
+        (("Notes.pdf", "Paper (1).pdf"), "paper 1|paper no. 1", "Paper (1).pdf"),
+        (("Paper 3 - Ito.pdf", "Paper Two - Lee.pdf"), "paper 2|paper two", "Paper Two - Lee.pdf"),
+        (("2nd report.pdf", "1st report.pdf"), "the 1st report", "1st report.pdf"),
+    ],
+)
+def test_a_number_can_be_written_in_another_way_than_in_the_name(
+    shown: tuple[str, ...], answers: str, expected: str, in_order: bool
+):
+    documents = ready(*(reversed(shown) if in_order else shown))
+    said = answers.split("|")
+    assert {a: names(a, documents) for a in said} == {a: [expected] for a in said}
+    for answer in ONLY_THE_NUMBER:
+        assert names(answer, documents) == [documents[0].filename]
+
+
+@pytest.mark.parametrize(
+    ("shown", "answer"),
+    [
+        ("03_paper_lee.pdf|02_paper_smith.pdf|01_paper_jones.pdf", "paper 1"),
+        ("03_paper_lee.pdf|02_paper_smith.pdf|01_paper_jones.pdf", "paper 01"),
+        ("Paper v3.pdf|Paper v2.pdf|Paper v1.pdf", "paper 1"),
+        ("Paper Three.pdf|Paper Two.pdf|Paper One.pdf", "paper 1"),
+        ("Paper III.pdf|Paper II.pdf|Paper I.pdf", "paper 1"),
+        ("Paper 3.pdf|Paper 2.pdf|Paper 1.pdf", "the first paper"),
+        ("3.pdf|2.pdf|1.pdf", "1"),  # a whole name, and a place in the list
+        ("03.pdf|02.pdf|01.pdf", "document 1"),
+    ],
+)
+def test_a_number_that_can_be_a_place_or_belong_to_a_name_is_asked_about(shown: str, answer: str):
+    """The one with the number in its name comes first then, so the same answer means it."""
+    third, second, first = shown.split("|")
+    assert names(answer, ready(third, second, first)) == [first, third]
+    assert names(answer, ready(first, third)) == [first]
+    assert names(answer, ready(first, second, third)) == [first]
+
+
+def test_a_number_with_a_word_for_a_document_is_a_place_when_no_name_has_it():
+    for place, name in enumerate(WITHOUT_NUMBERS, start=1):
+        for word in ("document", "file", "paper", "the report number"):
+            assert names(f"{word} {place}", ready(*WITHOUT_NUMBERS)) == [name]
+    assert names("the second document", ready(*WITHOUT_NUMBERS)) == ["Garden.pdf"]
+    for answer in ONLY_THE_NUMBER:
+        assert names(answer, ready(*WITHOUT_NUMBERS)) == ["Budget.pdf"]
+
+
+def test_the_ending_of_a_name_is_no_word_for_a_document_in_it():
+    documents = ready("Budget.pdf", "Garden.pdf", "Chapter 2.pdf")
+    for answer in ("the 2nd pdf", "the second pdf", "pdf 2"):
+        assert names(answer, documents) == ["Chapter 2.pdf", "Garden.pdf"]
+    assert names("the chapter 2 pdf", documents) == ["Chapter 2.pdf"]
+
+
+def test_a_name_that_is_only_a_number_can_be_meant_too():
+    documents = ready("garden.md", "3.pdf", "Paper 3 - Lee.pdf")
+    assert names("paper 3", documents) == ["Paper 3 - Lee.pdf", "3.pdf"]
+    assert names("3.pdf", documents) == names("the file 3.pdf", documents) == ["3.pdf"]
+
+
+def test_only_a_name_that_can_be_meant_makes_a_place_unclear():
+    """Not one that was left out of the list when the person was asked again. But a long list does
+    not show all."""
+    now = ready("Birds 2021.pdf", "Birds 2022.pdf", "1_chapter.pdf")
+    assert names("document 1", now[:2], now) == ["Birds 2021.pdf"]
+    papers = ready(*(f"{number}_paper.pdf" for number in range(14, 0, -1)))
+    assert names("paper 1", papers) == ["1_paper.pdf", "14_paper.pdf"]
+
+
+WAYS_TO_WRITE_A_NUMBER = [
+    *("{word} {n}", "{word} 0{n}", "{word} 00{n}", "{word} No. {n}", "{word} Nr {n}"),
+    *("{word} v{n}", "{word} ({n})", "{word}_{n}_", "{word}-{n}", "{n}_{word}", "0{n}_{word}"),
+]
+
+
+@pytest.mark.parametrize(
+    ("word", "around"),
+    [("Paper", "{}.pdf"), ("paper", "My {} - Lee.docx"), ("Report", "Annual {} final.pdf")],
+)
+def test_the_program_never_takes_a_document_with_another_number(word: str, around: str):
+    """It takes the one that has the number in its name, or the one at this place when no other has
+    the number, or it asks again."""
+    ways = [around.replace("{}", way) for way in WAYS_TO_WRITE_A_NUMBER]
+    with_a_word = [f"{word} {{}}", f"{word} number {{}}", f"{word} no. {{}}", f"{word} #{{}}"]
+    with_a_word += [f"the {word} 0{{}}", f"I mean {word} {{}}, please", "document {}", "file 0{}"]
+    ordinals = {1: "first", 2: "second", 3: "third"}
+    for way, other_way in product(ways, ways):
+        numbered = {(way if n % 2 else other_way).format(word=word, n=n): n for n in ordinals}
+        for order in (list(numbered), list(numbered)[::-1]):
+            documents = ready(*order)
+            for n, name in enumerate(order, start=1):
+                for answer in ("{}", "number {}", "no. {}", "#{}", f"the {ordinals[n]} one"):
+                    assert names(answer.format(n), documents) == [name], (answer, order)
+                for answer in (*with_a_word, f"the {ordinals[n]} {word}"):
+                    found = names(answer.format(n), documents)
+                    assert found and (len(found) > 1 or numbered[found[0]] == n), (answer, order)
+
+
 def test_a_number_in_a_name_is_no_place_either_when_the_name_is_not_shown():
     """Ten are shown, the newest first, so with fourteen the first ones are not."""
     documents = ready(*(f"Paper {number} - Lee.pdf" for number in range(14, 0, -1)))
@@ -132,6 +245,56 @@ def test_the_line_that_says_how_many_more_is_no_place():
     assert names("the last one", documents) == ["j.pdf"]
     assert names("11", documents) is None and names("4 more", documents) is None
     assert names("k", documents) == ["k.pdf"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "shown"),
+    [
+        ("the garden", "The garden party.pdf|garden plan.pdf"),
+        ("The garden.", "garden plan.pdf|The garden party.pdf"),
+        ("the report", "Notes on the report.pdf|Annual report.pdf"),
+        ("my report", "Notes on my report.pdf|Annual report.pdf"),
+        ("the garden", "The garden.pdf|garden.md"),
+        ("\u201cthe garden\u201d", "The garden party.pdf|garden plan.pdf"),
+        ("`the garden`", "The garden.pdf|garden.md"),
+    ],
+)
+def test_an_article_does_not_decide(answer: str, shown: str):
+    documents = ready("budget.md", *shown.split("|"))
+    assert names(answer, documents) == shown.split("|")
+
+
+def test_the_whole_name_with_its_article_does():
+    documents = ready("The garden party.pdf", "garden plan.pdf", "The garden.pdf", "garden.md")
+    for answer in ("The garden party", "the garden party, please", "The garden party.pdf"):
+        assert names(answer, documents) == ["The garden party.pdf"]
+    assert names("The garden.pdf", documents) == ["The garden.pdf"]
+    assert names("the garden plan", documents) == ["garden plan.pdf"]
+
+
+def test_the_first_and_the_last_are_places_and_no_words_of_a_name():
+    documents = ready("garden.md", "The first supper.pdf", "The last supper.pdf", "budget.md")
+    assert names("the first", documents) == names("the first one", documents) == ["garden.md"]
+    assert names("the last", documents) == names("the last document", documents) == ["budget.md"]
+    assert names("the last supper", documents) == ["The last supper.pdf"]
+
+
+def test_a_name_that_a_long_list_does_not_show_can_be_meant_as_well():
+    birds = ready("Birds 2022.pdf", *(f"{letter}.md" for letter in "abcdefghijk"), "Birds 2021.pdf")
+    assert names("the birds", birds) == ["Birds 2022.pdf", "Birds 2021.pdf"]
+    # In a list that shows all, it was left out before, or is a new one.
+    assert names("the birds", birds[:3], birds) == ["Birds 2022.pdf"]
+
+
+@pytest.mark.parametrize("answer", ["one", "One.", "One, please"])
+def test_one_alone_is_a_place(answer: str):
+    assert names(answer, THREE) == ["garden.md"]
+    assert names(answer, ready("garden.md", "One.pdf")) == ["One.pdf", "garden.md"]
+
+
+@pytest.mark.parametrize("answer", ["no one", "one document", "one of them", "one more", "a one"])
+def test_one_beside_another_word_is_none(answer: str):
+    assert names(answer, THREE) is None
 
 
 @pytest.mark.parametrize("answer", ["a new one", "all of them", "neither", "the other", "why?"])
@@ -218,6 +381,19 @@ def test_a_small_word_is_not_taken_for_a_piece_of_a_name(answer: str):
 
 
 @pytest.mark.parametrize(
+    ("answer", "filename"),
+    [
+        ("PostgreSQL", "postgresql-manual-17.pdf"),
+        ("the PostgreSQL manual", "postgresql-manual-17.pdf"),
+        ("the JavaScript file", "javascript_intro_2024.pdf"),
+        ("LibraryHandbook", "library-handbook.pdf"),
+    ],
+)
+def test_capitals_inside_a_word_do_not_hide_a_name(answer: str, filename: str):
+    assert names(answer, ready("other.pdf", filename)) == [filename]
+
+
+@pytest.mark.parametrize(
     "answer", ["the article", "to me", "for the", "my text", "on top", "us", "her"]
 )
 def test_pieces_of_words_are_not_put_together(answer: str):
@@ -268,6 +444,13 @@ def test_a_document_that_has_gone_since():
     for answer in ("the second one", "2", "buoy-report.md", "the buoy report"):
         assert names(answer, THREE, now) == []
     assert names("3", THREE, now) == ["library-handbook.md"]
+
+
+def test_one_of_those_that_can_be_meant_has_gone_since():
+    """The one that is left does not have to be the one they mean."""
+    shown = ready("Birds 2021.pdf", "Birds 2022.pdf", "garden.md")
+    assert names("the birds", shown, shown[1:]) == []
+    assert names("2022", shown, shown[1:]) == ["Birds 2022.pdf"]
 
 
 def test_the_shown_ones_come_first_when_an_answer_fits_others_too():

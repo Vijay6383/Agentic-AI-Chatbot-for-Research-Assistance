@@ -157,6 +157,52 @@ def test_words_of_a_name_are_found_without_spaces_between_them(part: str, filena
     assert choose(documents, [part]) == documents[1:]
 
 
+@pytest.mark.parametrize(
+    ("part", "filename"),
+    [
+        ("PostgreSQL", "postgresql-manual-17.pdf"),
+        ("the PostgreSQL manual", "The postgresql_manual.pdf"),
+        ("JavaScript", "javascript_intro_2024.pdf"),
+        ("ChatGPT", "chatgpt survey 2024.pdf"),
+        ("iPhone", "iphone-manual-v2.pdf"),
+        ("GitHub", "github-guide.md"),
+        ("LaTeX", "LATEX-notes.pdf"),
+        ("postgresql", "PostgreSQL manual.pdf"),
+        ("LibraryHandbook", "library-handbook.pdf"),
+        ("LibraryHandbook", "My LibraryHandbook.pdf"),
+        ("library handbook", "LibraryHandbook.pdf"),
+        ("handbook", "LibraryHandbook.pdf"),
+    ],
+)
+def test_capitals_inside_a_word_make_words_only_in_the_name_of_a_file(part: str, filename: str):
+    documents = ready("other.pdf", filename)
+    assert choose(documents, [part]) == documents[1:]
+
+
+@pytest.mark.parametrize(
+    ("part", "filename"),
+    [
+        ("Paper 1", "Paper 01 - Jones.pdf"),
+        ("paper 01", "Paper (1).pdf"),
+        ("report number 1", "Report No. 1 final.pdf"),
+        ("chapter 2", "Chapter Two.pdf"),
+        ("report 12", "Report 12.md"),
+        ("paper 0", "Paper 00.pdf"),
+        ("9" * 5000, "9" * 180 + ".pdf"),  # a number can be of any length
+    ],
+)
+def test_a_number_is_the_same_however_it_is_written(part: str, filename: str):
+    documents = ready("paper 11.pdf", "Report 2.1 draft 1.2.pdf", "Paper 2024-01-02.pdf", filename)
+    fits = part[:180] == part
+    assert choose(documents, [part]) == (documents[3:] if fits else which_one(documents))
+
+
+def test_an_article_does_not_decide_which_document_a_request_names():
+    documents = ready("The garden party.pdf", "garden plan.pdf", "budget.md")
+    assert choose(documents, ["the garden"]) == which_one(documents[:2])
+    assert choose(documents, ["The garden party"]) == documents[:1]
+
+
 def test_more_than_three_are_too_many():
     assert choose(THREE, ["a", "b", "c", "d"]) == TOO_MANY
     assert choose(ready("a.pdf", "b.pdf", "c.pdf"), ["a", "b", "c", "a"]) != TOO_MANY
@@ -164,7 +210,8 @@ def test_more_than_three_are_too_many():
 
 def test_a_whole_name_wins_over_a_part_of_another_also_without_its_dashes():
     documents = ready("library-handbook_old.md", "library-handbook.md")
-    assert choose(documents, ["Library Handbook"]) == documents[1:]
+    for name in ("Library Handbook", "library handbook.md "):
+        assert choose(documents, [name]) == documents[1:]
 
 
 @pytest.mark.parametrize("names", [[], ["thesis"]])
