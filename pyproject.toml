@@ -39,7 +39,6 @@ worker = [
 ui = [
     "streamlit>=1.40",
     "httpx>=0.27",
-    "httpx-sse>=0.4",
 ]
 bench = [
     "numpy>=2.0",
