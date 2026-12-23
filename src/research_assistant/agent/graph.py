@@ -80,6 +80,7 @@ from research_assistant.agent.tools import (
     timed,
 )
 from research_assistant.agent.web import WebSearch
+from research_assistant.agent.whole_document import asks_about_unnamed
 from research_assistant.config import get_settings
 from research_assistant.documents.service import readiness
 from research_assistant.errors import UserFacingError
@@ -203,13 +204,18 @@ def _decide(state: State, runtime: Runtime[Turn]) -> dict[str, Any]:
     if found_nothing(state) and not tools and not turn.evidence.web_addresses:
         # Whatever the model wrote, it would have no source.
         return {"fixed": Answer(NOT_FOUND, "not_found", [])}
+    unnamed = _summary_of_unnamed(state, turn)
+    if unnamed and (not turn.request.history or len(state["names"]) == 1):
+        return {"wanted": [unnamed]}
     messages, sources = state["prompt"] or _prompt(state, turn, tools)
     try:
         with timed(turn.timings, "model"):
             reply = turn.patience.ask(lambda: _stream(state, runtime, tools, messages, sources))
     except BrokenToolCall:
-        return _broken(state, {"wanted": []})
+        return {"wanted": [unnamed]} if unnamed else _broken(state, {"wanted": []})
     wanted = [WantedCall(call["name"], call["args"]) for call in reply.tool_calls]
+    if unnamed:  # the model may know from the chat which document is meant, and nothing else
+        return {"wanted": wanted if _names_one_document(wanted) else [unnamed]}
     wanted += [WantedCall(call["name"] or "", None) for call in reply.invalid_tool_calls]
     if wanted and (state["calls"] == MAX_TOOL_CALLS or state["prompt"] is not None):
         return _broken(state, {"wanted": []})
@@ -224,6 +230,24 @@ def _decide(state: State, runtime: Runtime[Turn]) -> dict[str, Any]:
     if not wanted:
         update |= {"reply": reply.text, "sources": sources, "cut_off": was_cut_off(reply)}
     return update
+
+
+def _summary_of_unnamed(state: State, turn: Turn) -> WantedCall | None:
+    """What to do when the whole question is a request about one document, without its name: the
+    tool finds the only document there is, or asks which one is meant."""
+    if state["steps"] or not state["names"]:
+        return None
+    names = asks_about_unnamed(turn.request.question)
+    return None if names is None else WantedCall("summarize_documents", {"names": names})
+
+
+def _names_one_document(wanted: list[WantedCall]) -> bool:
+    if [call.name for call in wanted] != ["summarize_documents"]:
+        return False
+    arguments = wanted[0].arguments
+    if arguments is None or not _BY_NAME["summarize_documents"].fits(arguments):
+        return False
+    return len([name for name in arguments["names"] if name.strip()]) == 1
 
 
 def _offered(state: State, turn: Turn) -> list[Tool]:

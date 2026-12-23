@@ -2,9 +2,11 @@
 
 import re
 from collections.abc import Callable
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import AIMessage, HumanMessage
 from markdown_it import MarkdownIt
 from sqlalchemy import select, update
@@ -13,7 +15,13 @@ from summary_support import Piece, ask, prompt, says, summarize_call
 
 from research_assistant.agent import summaries as waiting
 from research_assistant.agent.answer import clean
-from research_assistant.agent.events import ProgressEvent, ResultEvent, Source, ToolEvent
+from research_assistant.agent.events import (
+    ProgressEvent,
+    ResultEvent,
+    Source,
+    TokenEvent,
+    ToolEvent,
+)
 from research_assistant.agent.evidence import Selection, make_counter
 from research_assistant.agent.graph import Agent, AgentRequest
 from research_assistant.agent.llm import OLLAMA_ANSWER_TOKENS, OLLAMA_CONTEXT_TOKENS, ScriptedLLM
@@ -68,6 +76,95 @@ def test_unclear_document_name_asks_which_one(
             "Which document do you mean?\n\n- `handbook.md`\n- `birds 2022.pdf`\n- `birds 2021.pdf`"
         )
     assert db.scalars(select(Job)).all() == []
+
+
+UNNAMED = ["What is this document about?", "Give me a summary, please."]
+
+
+@pytest.mark.parametrize("question", UNNAMED)
+def test_with_several_documents_the_program_asks_which_one(
+    agent: Agent, scripted_llm: ScriptedLLM, add: Callable[..., UUID], alice: UUID, question: str
+):
+    for name in ("birds.pdf", "boats.pdf", "handbook.md"):
+        add(alice, Piece("Sparrows."), filename=name)
+    result, events = ask(agent, alice, question)
+    assert result.text == (
+        "Which document do you mean?\n\n- `handbook.md`\n- `boats.pdf`\n- `birds.pdf`"
+    )
+    assert scripted_llm.calls == [] and result.label == "not_found"
+    assert events[0] == ToolEvent("summarize_documents", "started")
+
+
+@pytest.mark.parametrize("question", UNNAMED)
+@pytest.mark.parametrize("which", ["the only one", "the ticked one", "the only one in a chat"])
+def test_with_one_document_the_model_is_not_asked_what_is_meant(
+    agent: Agent,
+    working: None,
+    scripted_llm: ScriptedLLM,
+    add: Callable[..., UUID],
+    alice: UUID,
+    question: str,
+    which: str,
+):
+    document = add(alice, Piece("Sparrows."), filename="birds.pdf")
+    extra: dict[str, Any] = {}
+    if which == "the ticked one":
+        add(alice, Piece("Boats."), filename="boats.pdf")
+        extra["document_ids"] = [document]
+    if which == "the only one in a chat":
+        extra["history"] = [HumanMessage("Hi"), AIMessage("Hello.")]
+    says(scripted_llm, "Sparrows [1].")
+    result, _ = ask(agent, alice, question, **extra)
+    assert result.text == "Sparrows [1]." and len(scripted_llm.calls) == 1  # by the worker
+
+
+def test_the_report_is_the_document_with_this_name(
+    agent: Agent, working: None, scripted_llm: ScriptedLLM, add: Callable[..., UUID], alice: UUID
+):
+    add(alice, Piece("Sparrows."), filename="Annual report.pdf")
+    add(alice, Piece("Boats."), filename="boats.pdf")
+    says(scripted_llm, "Sparrows [1].")
+    assert ask(agent, alice, "Summarize the report.")[0].text == "Sparrows [1]."
+    assert ask(agent, alice, "Summarize this report.")[0].text.startswith("Which document do you")
+
+
+@pytest.mark.parametrize(
+    ("reply", "is_known"),
+    [
+        (summarize_call("birds"), True),
+        (summarize_call(), False),
+        (summarize_call("birds", "boats"), False),
+        (
+            AIMessage(
+                "", tool_calls=[{"name": "search_documents", "args": {"query": "x"}, "id": "1"}]
+            ),
+            False,
+        ),
+        ("This document is about birds.", False),
+        (OutputParserException("bad"), False),
+    ],
+    ids=["one name", "no name", "two names", "a search", "words", "nothing usable"],
+)
+def test_in_a_chat_the_model_may_know_which_document_is_meant(
+    agent: Agent,
+    working: None,
+    scripted_llm: ScriptedLLM,
+    add: Callable[..., UUID],
+    alice: UUID,
+    reply: Any,
+    is_known: bool,
+):
+    add(alice, Piece("Sparrows."), filename="birds.pdf")
+    add(alice, Piece("Boats."), filename="boats.pdf")
+    says(scripted_llm, reply, "Sparrows [1].")
+    history = [HumanMessage("Which document is about birds?"), AIMessage("birds.pdf")]
+    result, events = ask(agent, alice, "Give me a summary.", history=history)
+    if is_known:
+        assert result.text == "Sparrows [1]."
+    else:
+        assert result.text.startswith("Which document do you mean?")
+        assert len(scripted_llm.calls) == 1
+    assert not any(isinstance(event, TokenEvent) for event in events)
 
 
 def test_only_ticked_documents_can_be_meant(

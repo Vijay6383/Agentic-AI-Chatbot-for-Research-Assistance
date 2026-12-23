@@ -105,13 +105,13 @@ def summarize_call(*names: str) -> AIMessage:
     return AIMessage("", tool_calls=[call])
 
 
-ONLY_DOCUMENTS: dict[str, Any] = {"document_ids": None, "web_enabled": False}
+ONLY_DOCUMENTS: dict[str, Any] = {"history": [], "document_ids": None, "web_enabled": False}
 
 
 def ask(
     agent: Agent, user_id: UUID, question: str = "What is it about?", **extra: Any
 ) -> tuple[AgentResult, list[Event]]:
     """The answer, and everything told before it."""
-    *events, last = agent.run(AgentRequest(user_id, question, [], **ONLY_DOCUMENTS | extra))
+    *events, last = agent.run(AgentRequest(user_id, question, **ONLY_DOCUMENTS | extra))
     assert isinstance(last, ResultEvent)
     return last.result, events
