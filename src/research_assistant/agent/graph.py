@@ -112,18 +112,24 @@ class Agent:
         self._search, self._llm, self._web = search, llm, web
         self._threshold = evidence_threshold
 
-    def run(self, request: AgentRequest) -> Iterator[Event]:
+    def run(self, request: AgentRequest, stopped: threading.Event | None = None) -> Iterator[Event]:
         """Work on a question and tell what happens; the last event is the ``ResultEvent``.
 
         Closing the iterator stops the work: nothing new is begun, and no more is read from the
-        model. Raises ``UserFacingError`` when there can be no answer.
+        model. A generator can't be closed while another thread runs it, so that other threads
+        set ``stopped`` instead, and ``Stopped`` is raised here: at once in a wait for the
+        model's limit, and at the next piece while the model writes. While the model still reads
+        the prompt nothing comes from it, so that ends only when it begins to write; it could
+        only be ended sooner by tearing its connection down from the other thread.
+
+        Raises ``UserFacingError`` when there can be no answer.
         """
         if len(request.question) > MAX_QUESTION_CHARS:
             message = f"A question can have at most {MAX_QUESTION_CHARS:,} characters."
             raise UserFacingError(message, status=422)
         if self._llm is None:
             raise UserFacingError(no_model_message(get_settings()), status=503)
-        stopped = threading.Event()
+        stopped = stopped or threading.Event()
         turn = self._turn(request, self._llm, stopped)
         events = _GRAPH.stream(
             _first_state(request), {"recursion_limit": 50}, context=turn, stream_mode="custom"

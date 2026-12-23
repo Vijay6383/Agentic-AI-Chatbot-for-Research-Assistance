@@ -58,11 +58,14 @@ class Patience:
         self._left = LONGEST_WAIT_PER_QUESTION_SECONDS
 
     def ask[T](self, call: Callable[[], T]) -> T:
-        """The result of ``call``, which is repeated after a short rate limit.
+        """The result of ``call``, which is repeated after a short rate limit. Nothing is asked
+        any more once ``stopped`` is set.
 
         Groq refuses a call before it sends a word of the answer, so nothing comes twice.
         """
         while True:
+            if self._stopped.is_set():
+                raise Stopped
             try:
                 return call()
             except (UserFacingError, Stopped):

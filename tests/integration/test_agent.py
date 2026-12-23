@@ -7,6 +7,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID, uuid4
@@ -16,11 +17,17 @@ from fake_groq import FakeGroq, error, text_events
 from fake_tavily import FakeTavily, result
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    AIMessageChunk,
+    BaseMessage,
+    HumanMessage,
+    ToolMessage,
+)
 from sqlalchemy import update
 from sqlalchemy.orm import Session
 
-from research_assistant.agent import model_call
+from research_assistant.agent import graph, model_call
 from research_assistant.agent.events import (
     AgentResult,
     Event,
@@ -31,6 +38,7 @@ from research_assistant.agent.events import (
 )
 from research_assistant.agent.graph import Agent, AgentRequest
 from research_assistant.agent.llm import ScriptedLLM
+from research_assistant.agent.model_call import Stopped
 from research_assistant.agent.prompts import NOT_FOUND, SEARCH_FIRST, STILL_PROCESSING
 from research_assistant.agent.tools import TOOLS
 from research_assistant.api import deps
@@ -1017,8 +1025,6 @@ def test_closing_early_stops_the_work(agent: Agent, scripted_llm: ScriptedLLM, a
 
     class Endless(ScriptedLLM):
         def _pieces(self, messages: Any, tools: Any) -> Any:
-            from langchain_core.messages import AIMessageChunk
-
             return (AIMessageChunk(content=text) for text in pieces())
 
     before = set(threading.enumerate())
@@ -1035,6 +1041,93 @@ def test_closing_early_stops_the_work(agent: Agent, scripted_llm: ScriptedLLM, a
     time.sleep(0.2)
     assert len(read_so_far) == seen
     assert not [thread.name for thread in working if thread.is_alive()]
+
+
+@pytest.fixture
+def thread() -> Iterator[ThreadPoolExecutor]:
+    with ThreadPoolExecutor(1) as pool:
+        yield pool
+
+
+def test_a_wait_ends_at_once_when_another_thread_says_stop(
+    index: ChunkIndex, alice: UUID, thread: ThreadPoolExecutor
+):
+    groq, stopped = FakeGroq(), threading.Event()
+    try:
+        groq.replies = [(429, {"retry-after": "29"}, error("Rate limit reached"))]
+        agent = Agent(SearchService(index, Scorer()), groq.model(), None, -9.0)
+        events = agent.run(AgentRequest(alice, "Hi", [], None, False), stopped)
+        assert next(events) == WaitingEvent(29)
+        goes_on = thread.submit(next, events)
+        started = time.monotonic()
+        stopped.set()
+        with pytest.raises(Stopped):
+            goes_on.result(10)
+        assert time.monotonic() - started < 5 and len(groq.requests) == 1
+    finally:
+        groq.stop()
+
+
+def test_a_model_that_writes_stops_at_its_next_piece_when_another_thread_says_stop(
+    agent: Agent, alice: UUID, thread: ThreadPoolExecutor
+):
+    writes, may_go_on, stopped = threading.Event(), threading.Event(), threading.Event()
+    was_closed: list[bool] = []
+
+    class Endless(ScriptedLLM):
+        def _pieces(self, messages: Any, tools: Any) -> Any:
+            try:
+                yield AIMessageChunk("word ")
+                writes.set()
+                assert may_go_on.wait(10)
+                for _ in range(1000):
+                    yield AIMessageChunk("word ")
+            finally:
+                was_closed.append(True)
+
+    before = set(threading.enumerate())
+    asked = AgentRequest(alice, "Hi", [], None, False)
+    work = Agent(agent._search, Endless(["x"]), None, -9.0).run(asked, stopped)
+    told: list[Event] = []
+
+    def listen() -> None:
+        for event in work:
+            told.append(event)
+
+    listening = thread.submit(listen)
+    assert writes.wait(10)
+    working = set(threading.enumerate()) - before
+    stopped.set()
+    may_go_on.set()
+    with pytest.raises(Stopped):
+        listening.result(10)
+    assert told == [TokenEvent("word ")] and was_closed == [True]
+    assert not [t.name for t in working if t.is_alive() and not t.name.startswith("ThreadPool")]
+
+
+def test_nothing_is_asked_of_the_model_once_it_is_stopped(
+    agent: Agent, scripted_llm: ScriptedLLM, alice: UUID
+):
+    stopped = threading.Event()
+    stopped.set()
+    with pytest.raises(Stopped):
+        list(agent.run(AgentRequest(alice, "Hi", [], None, False), stopped))
+    assert scripted_llm.calls == []
+
+
+def test_an_answer_that_is_complete_is_given_although_nobody_waits(
+    agent: Agent, scripted_llm: ScriptedLLM, alice: UUID, monkeypatch: pytest.MonkeyPatch
+):
+    stopped, check_the_answer = threading.Event(), graph.finish
+
+    def finish(*args: Any, **options: Any) -> Any:
+        stopped.set()  # the model has written its last word
+        return check_the_answer(*args, **options)
+
+    monkeypatch.setattr(graph, "finish", finish)
+    scripted_llm.responses[:] = ["Hello."]
+    asked = AgentRequest(alice, "Hi", [], None, False)
+    assert Told(list(agent.run(asked, stopped))).result.text == "Hello."
 
 
 def test_nothing_of_a_question_goes_into_the_log(
