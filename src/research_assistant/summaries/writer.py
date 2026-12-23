@@ -51,12 +51,14 @@ from research_assistant.errors import UserFacingError
 from research_assistant.summaries.statements import (
     Passage,
     Written,
+    each_once,
     first_statements,
+    is_in_form,
     numbered_anew,
-    only_statements,
     whole_statements,
     with_numbers_from,
     without_bullets,
+    without_code_marks,
 )
 
 SUMMARY_WORDS = 300
@@ -145,18 +147,27 @@ class Writer:
 
     def _about_third(self, texts: dict[int, Written], parts: int, thirds: int) -> Written:
         """What matters most in the texts about these parts. A copy of them is not taken: the
-        model is asked once more, with so few statements that a copy is short enough too. When
-        that fails as well, the first statements about each part have to do."""
+        model is asked once more, with so few statements that a copy is short enough too. It is
+        asked again as well when a line has no source, because without this line another one can
+        say something else. When that fails too, the reply is taken as it is, or the first
+        statements about each part have to do."""
         lines, most = SUMMARY_LINES // thirds, LONGEST_SUMMARY // thirds
+        in_another_form = []
         for to_read in (texts, self._first(texts, most)):
             read, numbered = self._numbered(to_read, parts)
             reply = self._ask(combine_summaries(read, parts, lines, self._key), numbered)
-            reply = _only_statements(reply, set(numbered))
-            if reply.checked.used and not self._is_too_long(reply, most):
+            reply = _tidied(reply, set(numbered))
+            if not reply.checked.used or self._is_too_long(reply, most):
+                continue
+            if is_in_form(reply.checked.text, set(numbered)):
                 break
+            in_another_form.append((reply, numbered))
         else:
-            read, numbered = self._numbered(self._first(texts, lines), parts)
-            reply = _Reply(clean("\n".join(read.values()), set(numbered), set()), False)
+            if in_another_form:
+                reply, numbered = in_another_form[0]
+            else:
+                read, numbered = self._numbered(self._first(texts, lines), parts)
+                reply = _Reply(clean("\n".join(read.values()), set(numbered), set()), False)
         # Together the thirds have no number that is too high for a source.
         return numbered_anew(reply.checked, numbered, MAX_SOURCE_NUMBER // thirds)
 
@@ -185,12 +196,12 @@ class Writer:
         """The first sentence of the summary, without a source. Empty when the model gives none."""
         without_numbers = check_citations(statements, set()).text
         reply = self._ask(say_what_it_is_about(without_numbers, self._key), {})
-        first_line = without_bullets(reply.checked.text).partition("\n")[0].strip()
-        is_copied = first_line in without_bullets(without_numbers)
-        is_too_long = reply.was_cut_off or self._count(first_line) > 2 * _TOKENS_OF_A_LINE
-        # "Here is the sentence:", or the beginning of a block of code
-        is_none = first_line.rstrip("*_ ").endswith((":", "\uff1a")) or first_line.startswith("```")
-        return "" if is_copied or is_too_long or is_none else first_line
+        sentence = without_bullets(reply.checked.text).strip()
+        is_copied = sentence in without_bullets(without_numbers)
+        is_too_long = reply.was_cut_off or self._count(sentence) > 2 * _TOKENS_OF_A_LINE
+        has_more = "\n" in sentence or sentence != without_code_marks(sentence)  # such as "Sure!"
+        is_heading = sentence.rstrip("*_ ").endswith((":", "\uff1a"))  # "Here is the sentence:"
+        return "" if is_copied or is_too_long or has_more or is_heading else sentence
 
     def _is_too_long(self, reply: _Reply, most: int) -> bool:
         """Whether it has more than ``most`` lines, or as many tokens, or never came to its end."""
@@ -248,11 +259,14 @@ class Writer:
         return whole
 
 
-def _only_statements(reply: _Reply, numbers: set[int]) -> _Reply:
-    """What a model writes around the statements goes, and is not counted. The text is cleaned
-    again, because without its marks a block of code is none any more."""
-    text = only_statements(reply.checked.text, numbers)
-    return replace(reply, checked=clean(text, numbers, set()))
+def _tidied(reply: _Reply, numbers: set[int]) -> _Reply:
+    """The reply without the marks of a block of code and, when each line is a statement, without
+    double ones. No other words go. The text is cleaned again, because without its marks a block
+    of code is none any more."""
+    checked = clean(without_code_marks(reply.checked.text), numbers, set())
+    if is_in_form(checked.text, numbers):
+        checked = clean("\n".join(each_once(checked.text.splitlines())), numbers, set())
+    return replace(reply, checked=checked)
 
 
 def _in_thirds[T](items: list[T]) -> list[list[T]]:

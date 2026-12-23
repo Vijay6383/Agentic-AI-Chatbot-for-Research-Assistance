@@ -359,7 +359,11 @@ def test_statements_without_a_space_between_them():
         cut_off("The document is about rain. It says"),
         "Here is the sentence:\n\nThe document is about rain.",
         "**Here is the sentence:**",
+        "Sure!\nThe document is about rain.",
+        "# Summary\n\nThe document is about rain.",
+        "The document is about rain.\nIt says how much there was.",
         "```\nThe document is about rain.\n```",
+        "```The document is about rain.",
         "\u8fd9\u662f\u4e00\u53e5\u8bdd\uff1a",  # a colon as in Chinese
     ],
     ids=lambda said: repr(said if isinstance(said, str) else f"{said.text}, cut off")[:40],
@@ -371,50 +375,131 @@ def test_a_first_sentence_that_is_none_is_left_out(said: str | AIMessageChunk):
     check(summary, 11)
 
 
-# ---- lines that are no statement -----------------------------------------------------------------
+# ---- what the model wrote stays as it is ---------------------------------------------------------
+
+IN_FORM = "- It rained [1].\n- It snowed [2]."
+# Replies that a model can give for a third, but not in the form that was asked for: there is a line
+# without the number of a source, or one that says nothing.
+OTHER_FORMS = [
+    "Here is what matters most in this part:\n\n- It rained [1].\n- It snowed [2].",
+    "The town did not agree to:\n- build a harbour [1]\n- buy a ship [2]",
+    "- The harbour was built in 1912.\n- It cost 153,000 crowns.\nSources: [1][2]",
+    "- The harbour was built in 1912.\nSource: [1]\n- It cost 153,000 crowns.\nSource: [2]",
+    "**The harbour [1][2]**\n- It was built in 1912.\n- It cost 153,000 crowns.",
+    "# The harbour\n- It was built in 1912 [1].\n- It cost 153,000 crowns [2].",
+    "- The repair of the pier after the\n  storm of 1987 [1].\n- It cost 153,000 crowns [2].",
+    "- It rained [1].\n- It snowed [2].\n- Nobody came.",
+    "- It rained.\n- It snowed.\n[1][2]",
+    "Costs:\n- They rose [1].\nPrices:\n- They rose [2].",
+]
+
+
+def words_of(text: str) -> str:
+    """Without the numbers of the sources, and without the empty lines."""
+    lines = re.sub(r" ?\[\d+\]", "", text).splitlines()
+    return "\n".join(line for line in lines if line.strip())
+
+
+@pytest.mark.parametrize("in_code", [False, True], ids=["", "in a block of code"])
+@pytest.mark.parametrize("written", OTHER_FORMS, ids=lambda written: repr(written)[:40])
+def test_a_model_that_never_writes_in_the_form_loses_no_word(written: str, in_code: bool):
+    llm = model(lambda prompt: f"```markdown\n{written}\n```" if in_code else written)
+    summary = writer(llm).combined(document(6))
+    expected = words_of(written)
+    assert words_of(summary.text) == "\n".join([expected] * 3)
+    assert len(summary.cited) == 6 and len(llm.calls) == 7  # each third is asked for once more
+    numbers = [int(number) for number in re.findall(r"\[(\d+)\]", summary.text)]
+    assert numbers == [1, 2, 3, 4, 5, 6]
+
+
+@pytest.mark.parametrize("written", OTHER_FORMS, ids=lambda written: repr(written)[:40])
+def test_a_reply_in_another_form_is_asked_for_again(written: str):
+    said = iter([written, IN_FORM] * 3)
+    llm = model(lambda prompt: "It is about rain." if "in one sentence" in prompt else next(said))
+    summary = writer(llm).combined(document(6))
+    assert summary.text == (
+        "It is about rain.\n\n- It rained [1].\n- It snowed [2].\n- It rained [3].\n"
+        "- It snowed [4].\n- It rained [5].\n- It snowed [6]."
+    )
+    read = [len(re.findall(r"^- In", prompt, re.MULTILINE)) for prompt in prompts(llm)]
+    assert read == [18, 6, 18, 6, 18, 6, 0]
+
+
+@pytest.mark.parametrize(
+    "first",
+    [cut_off("Rain:\n- It rained [1]."), "Rain:\n" + "- It rained [1].\n" * 9, "Rain:", " "],
+    ids=["cut off", "too long", "without a source", "empty"],
+)
+def test_the_second_reply_is_taken_as_it_is_when_the_first_can_not_be(first: str | AIMessageChunk):
+    said = iter([first, "Snow:\n- It snowed [2]."] * 3)
+    llm = model(lambda prompt: " " if "in one sentence" in prompt else next(said))
+    text = writer(llm).combined(document(6)).text
+    assert text == "\n".join(f"Snow:\n- It snowed [{number}]." for number in (1, 2, 3))
 
 
 @pytest.mark.parametrize(
     "written",
     [
-        "Here is what matters most in this part:\n\n{0}\n{1}",
-        "Part 1:\n{0}\n\nPart 2:\n{1}",
-        "{0}\n{1}\n```",
-        "```\n{0}\n{1}\n```",
-        "```markdown\n{0}\n```\n{1}",
-        "{0}\n{1}\n\n[1][2]\n- [1].",
-        "{0}\n" * 5 + "{1}\n{0}",
-        "{0}\n1. " + "{1}",
-        "- Note.\n" * 40 + "{0}\n{1}",
+        f"```\n{IN_FORM}\n```",
+        f"```markdown\n{IN_FORM}\n```",
+        f"~~~\n{IN_FORM}\n~~~",
+        f"{IN_FORM}\n```",
+        f"```{IN_FORM}",
+        "- It rained [1].\n```\n- It snowed [2].",
+        f"{IN_FORM}\n{IN_FORM}",
+        "- It rained [1].\n" * 40 + "* It  rained [2].\n3. it rained [1][2].\n- It snowed [2].",
     ],
-    ids=lambda written: repr(written)[:40],
+    ids=lambda written: repr(written)[-40:],
 )
-def test_only_statements_with_a_source_get_into_a_summary(written: str):
-    """Whatever a model writes around them. What is left counts, so it is not asked again."""
-
-    def reply(prompt: str) -> str:
-        if "in one sentence" in prompt:
-            return "It is about statements."
-        lines = copied(prompt).splitlines()
-        return written.format(lines[0], lines[-1])
-
-    llm = model(reply)
+def test_the_marks_of_code_and_double_lines_go(written: str):
+    """That is no reason to ask again."""
+    llm = model(lambda prompt: written)
     summary = writer(llm).combined(document(6))
-    statements = [line.removeprefix("1. ") for line in summary.text.splitlines() if line]
-    assert statements == [
-        "It is about statements.",
-        "- In 1 the statement 1 was made [1].",
-        "- In 2 the statement 9 was made [2].",
-        "- In 3 the statement 1 was made [3].",
-        "- In 4 the statement 9 was made [4].",
-        "- In 5 the statement 1 was made [5].",
-        "- In 6 the statement 9 was made [6].",
-    ]
-    assert len(llm.calls) == 4
+    assert words_of(summary.text) == "\n".join(["- It rained.\n- It snowed."] * 3)
+    assert len(summary.cited) == 6 and len(llm.calls) == 4
+
+
+@pytest.mark.parametrize(
+    ("one", "other"),
+    [
+        ("Prices rose by 1.5 percent", "Prices rose by 15 percent"),
+        ("+5 degrees at noon", "-5 degrees at noon"),
+        ("- +5 degrees at noon", "- -5 degrees at noon"),
+        ("It cost < 5 crowns", "It cost > 5 crowns"),
+        ("1912. The harbour burned", "1913. The harbour burned"),
+        ("Is it safe?", "It is safe."),
+    ],
+)
+def test_two_statements_that_differ_in_a_sign_are_two(one: str, other: str):
+    said = f"{one} [1].\n{other} [2]."
+    summary = writer(model(lambda prompt: said)).combined(document(3))
+    assert words_of(summary.text) == "\n".join([words_of(said)] * 3)
+    # Also in the text about a part, when the model fails.
+    [part] = document(1, 2)
+    summary = writer(model(lambda prompt: " ")).combined([replace(part, text=said)] * 3)
+    bare = [re.sub(r"^- ", "", words_of(line)) for line in said.splitlines()]
+    assert words_of(summary.text).splitlines() == [f"- {line}" for line in bare * 3]
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "- The harbour was built in 1912.\n- It cost 153,000 crowns.\nSources: [1][2]",
+        "**The harbour [1][2]**\n- It was built in 1912.\n- It cost 153,000 crowns.",
+        "- The harbour was built in 1912.\nSource: [1]\n- It cost 153,000 crowns.\nSource: [2]",
+    ],
+    ids=["below", "above", "below each"],
+)
+def test_the_first_statements_about_a_part_are_not_only_its_sources(written: str):
+    [part] = document(1, 2)
+    summary = writer(model(lambda prompt: " ")).combined([replace(part, text=written)] * 3)
+    lines = [line.removeprefix("- ") for line in words_of(written).splitlines()]
+    assert words_of(summary.text).splitlines() == [f"- {line}" for line in lines * 3]
+    assert len(summary.cited) == 6
 
 
 def test_paragraphs_stay_paragraphs():
-    llm = model(lambda prompt: "Here it is:\n\nIt rained [1].\n\nIt snowed [2].")
+    llm = model(lambda prompt: "It rained [1].\n\nIt snowed [2].")
     text = writer(llm).combined(document(3)).text
     assert text.startswith("It rained [1].\n\nIt snowed [2].")
 

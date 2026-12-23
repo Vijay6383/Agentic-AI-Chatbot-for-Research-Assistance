@@ -12,7 +12,9 @@ from research_assistant.agent.citations import (
 from research_assistant.agent.evidence import Counter
 from research_assistant.agent.prompts import cut_to_tokens
 
-_BULLET = re.compile(r"^[ \t]*(?:[-*•]|\d+[.)])[ \t]+", re.MULTILINE)
+_BULLET = re.compile(r"^[ \t]*(?:[-*•]|\d{1,2}[.)])[ \t]+", re.MULTILINE)  # "1912." is a year
+# With the word behind it, as in "```markdown", when there is nothing else in the line.
+_CODE_MARK = re.compile(r"^[ \t]*(?:`{3,}|~{3,})(?:[\w+-]*[ \t]*(?:\n|\Z))?", re.MULTILINE)
 _BETWEEN_STATEMENTS = re.compile(r"(?<=\][.!?])\s+|(?<=\]。)\s*")
 _SOURCES = re.compile(r"(?:\[\d{1,2}\])+")
 _ENDS_WITH_SOURCES = re.compile(rf"{_SOURCES.pattern}\Z")
@@ -58,20 +60,29 @@ def without_bullets(text: str) -> str:
     return _BULLET.sub("", text)
 
 
-def only_statements(text: str, numbers: set[int]) -> str:
-    """The text without lines that have none of these sources, such as "Part 1:" or "```", and
-    without a statement that it has already. A text without any source stays as it is."""
-    kept = []
-    said = {""}
-    for line in text.splitlines():
-        words = check_citations(without_bullets(line), set()).text.casefold()
-        letters = "".join(filter(str.isalnum, words))
-        if not line.strip():
-            kept.append(line)
-        elif letters not in said and check_citations(line, numbers).used:
-            kept.append(line)
-            said.add(letters)
-    return "\n".join(kept) if len(said) > 1 else text
+def without_code_marks(text: str) -> str:
+    return _CODE_MARK.sub("", text)
+
+
+def is_in_form(text: str, numbers: set[int]) -> bool:
+    """Whether each line says something and has the number of one of these sources."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    return all(check_citations(line, numbers).used and _said(line) for line in lines)
+
+
+def each_once(statements: list[str]) -> list[str]:
+    """Without those that say what another one has said already. Empty lines stay."""
+    kept: dict[str | int, str] = {}
+    for place, statement in enumerate(statements):
+        kept.setdefault(_said(statement) or place, statement)
+    return list(kept.values())
+
+
+def _said(statement: str) -> str:
+    """Its words with their signs, because 1.5 is not 15, but without the bullet, the numbers of
+    the sources and the spaces."""
+    words = check_citations(without_bullets(statement), set()).text
+    return "".join(words.casefold().split())
 
 
 def whole_statements(text: str, room: int, count: Counter) -> str:
@@ -108,11 +119,15 @@ def first_statements(
 
 
 def _statements(written: Written) -> list[str]:
-    """Those that have a source, or all when none has one."""
+    """Those that have a source, when they say more than the others. Else all of them: a line with
+    a source can be only "Sources: [1][2]", below what was said."""
     lines = without_bullets(written.text).splitlines()
     found = [s for line in lines for s in _BETWEEN_STATEMENTS.split(line.strip()) if s]
     numbers = set(range(1, len(written.cited) + 1))
-    return only_statements("\n".join(found), numbers).splitlines()
+    with_source = each_once([s for s in found if check_citations(s, numbers).used])
+    others = each_once([s for s in found if not check_citations(s, numbers).used])
+    says_more = sum(map(len, map(_said, with_source))) > sum(map(len, map(_said, others)))
+    return with_source if says_more else found
 
 
 def _shortened(statement: str, room: int, count: Counter) -> str:
