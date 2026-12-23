@@ -316,6 +316,7 @@ def test_the_screen_says_what_is_going_on_until_the_first_words(
         yield event("tool", name="search_documents", state="finished")
         yield event("tool", name="web_search", state="started")
         yield event("tool", name="something_new", state="started")
+        yield event("tool", name="summarize_documents", state="started")
         yield event("waiting", seconds=12)
         yield event("waiting", seconds=1)
         yield event("progress", percent=40, note="Reading *section* 2")
@@ -331,6 +332,7 @@ def test_the_screen_says_what_is_going_on_until_the_first_words(
         "Reading what was found…",
         "Searching the web…",
         "Working on it…",
+        "Looking for the summary…",
         "The language model's limit is reached. Going on in 12 seconds.",
         "The language model's limit is reached. Going on in 1 second.",
         "Reading *section* 2 (40%)",

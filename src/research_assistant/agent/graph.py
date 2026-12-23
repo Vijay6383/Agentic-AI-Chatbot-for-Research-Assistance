@@ -14,6 +14,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import closing
+from functools import partial
 from typing import Any
 
 from langchain_core.language_models import BaseChatModel
@@ -49,6 +50,7 @@ from research_assistant.agent.events import (
 )
 from research_assistant.agent.evidence import Evidence, make_counter
 from research_assistant.agent.llm import (
+    FORMAT_TOKENS,
     OLLAMA_ANSWER_TOKENS,
     OLLAMA_CONTEXT_TOKENS,
     no_model_message,
@@ -64,6 +66,7 @@ from research_assistant.agent.prompts import (
     system_prompt,
     without_roles,
 )
+from research_assistant.agent.summaries import documents_to_choose, names_to_tell
 from research_assistant.agent.tools import (
     MAX_QUERY_CHARS,
     MAX_SEARCHES,
@@ -81,6 +84,7 @@ from research_assistant.config import get_settings
 from research_assistant.documents.service import readiness
 from research_assistant.errors import UserFacingError
 from research_assistant.search.service import SearchService
+from research_assistant.summaries.service import SummaryService
 
 __all__ = ["Agent", "AgentRequest"]
 
@@ -88,8 +92,6 @@ MAX_QUESTION_CHARS = 4000
 MAX_TOOL_CALLS = 6
 HISTORY_TOKENS = 1500
 EVIDENCE_TOKENS = 3000
-# What a model's own format adds around the messages and the tools, and the last instruction.
-_FORMAT_TOKENS = 350
 # What a model writes before it asks for a tool is short. A longer text is taken for its answer.
 SHORT_REPLY_CHARS = 300
 
@@ -111,9 +113,10 @@ class Agent:
         llm: BaseChatModel | None,
         web: WebSearch | None,
         evidence_threshold: float,
+        summaries: SummaryService,
     ) -> None:
         """``web`` is None when no key for the web search is set, ``llm`` when no model is."""
-        self._search, self._llm, self._web = search, llm, web
+        self._search, self._llm, self._web, self._summaries = search, llm, web, summaries
         self._threshold = evidence_threshold
 
     def run(self, request: AgentRequest, stopped: threading.Event | None = None) -> Iterator[Event]:
@@ -155,6 +158,7 @@ class Agent:
             llm=llm,
             search=self._search,
             web=self._web,
+            summaries=self._summaries,
             threshold=self._threshold,
             key=key,
             count=count,
@@ -167,8 +171,13 @@ class Agent:
 
 
 def _first_state(request: AgentRequest) -> State:
+    documents = readiness(request.user_id, request.document_ids)
+    names = []
+    if documents == "ready":
+        names = names_to_tell(documents_to_choose(request.user_id, request.document_ids))
     return State(
-        documents=readiness(request.user_id, request.document_ids),
+        documents=documents,
+        names=names,
         steps=[],
         calls=0,
         searches=[],
@@ -179,6 +188,7 @@ def _first_state(request: AgentRequest) -> State:
         sources={},
         reply=None,
         cut_off=False,
+        prompt=None,
         fixed=None,
     )
 
@@ -189,12 +199,11 @@ def _first_state(request: AgentRequest) -> State:
 def _decide(state: State, runtime: Runtime[Turn]) -> dict[str, Any]:
     """Ask the model: it wants tools, or writes the answer."""
     turn = runtime.context
-    tools = [
-        tool for tool in TOOLS if state["calls"] < MAX_TOOL_CALLS and tool.is_offered(state, turn)
-    ]
+    tools = _offered(state, turn)
     if found_nothing(state) and not tools and not turn.evidence.web_addresses:
-        return {"fixed": NOT_FOUND}  # whatever the model wrote, it would have no source
-    messages, sources = _prompt(state, turn, tools)
+        # Whatever the model wrote, it would have no source.
+        return {"fixed": Answer(NOT_FOUND, "not_found", [])}
+    messages, sources = state["prompt"] or _prompt(state, turn, tools)
     try:
         with timed(turn.timings, "model"):
             reply = turn.patience.ask(lambda: _stream(state, runtime, tools, messages, sources))
@@ -202,7 +211,7 @@ def _decide(state: State, runtime: Runtime[Turn]) -> dict[str, Any]:
         return _broken(state, {"wanted": []})
     wanted = [WantedCall(call["name"], call["args"]) for call in reply.tool_calls]
     wanted += [WantedCall(call["name"] or "", None) for call in reply.invalid_tool_calls]
-    if wanted and state["calls"] == MAX_TOOL_CALLS:
+    if wanted and (state["calls"] == MAX_TOOL_CALLS or state["prompt"] is not None):
         return _broken(state, {"wanted": []})
     if any(call.arguments is None or call.name not in _BY_NAME for call in wanted):
         return _broken(state, {"wanted": wanted})
@@ -215,6 +224,12 @@ def _decide(state: State, runtime: Runtime[Turn]) -> dict[str, Any]:
     if not wanted:
         update |= {"reply": reply.text, "sources": sources, "cut_off": was_cut_off(reply)}
     return update
+
+
+def _offered(state: State, turn: Turn) -> list[Tool]:
+    if state["calls"] == MAX_TOOL_CALLS or state["prompt"] is not None:
+        return []
+    return [tool for tool in TOOLS if tool.is_offered(state, turn)]
 
 
 def _broken(state: State, update: dict[str, Any]) -> dict[str, Any]:
@@ -240,27 +255,28 @@ def _prompt(
     answer, fits the window of a local model: Ollama would cut a longer prompt without a word."""
     request, count = turn.request, turn.count
     web = request.web_enabled and turn.web is not None
-    system = SystemMessage(system_prompt(state["documents"], web=web, key=turn.key))
-    asked = question_text(request.question, state["documents"])
+    names = state["names"]
+    system = SystemMessage(system_prompt(state["documents"], web=web, key=turn.key, names=names))
+    ask = partial(question_text, request.question, state["documents"], can_summarize=bool(names))
     steps = state["steps"]
 
-    room = OLLAMA_CONTEXT_TOKENS - OLLAMA_ANSWER_TOKENS - _FORMAT_TOKENS - count(asked)
+    room = OLLAMA_CONTEXT_TOKENS - OLLAMA_ANSWER_TOKENS - FORMAT_TOKENS - count(ask())
     room -= sum(_tokens(message, turn) for message in (system, *steps))
     room -= count(json.dumps([tool.spec for tool in tools]))
     history_room = max(0, min(HISTORY_TOKENS, room - EVIDENCE_TOKENS))
     if earlier := fit_history(request.history, history_room, count, turn.key):
         room -= count(earlier + QUESTION_NOW)
-    question = HumanMessage(question_text(request.question, state["documents"], earlier))
+    question = HumanMessage(ask(earlier=earlier))
     if not steps:
         return [system, question], {}
     # All sources stand once, in the newest result, so that no call reads any of them twice.
     selection = turn.evidence.select(min(EVIDENCE_TOKENS, room))
-    names = [tool.name for tool in tools]
+    offered = [tool.name for tool in tools]
     step = next_step(
         sources=bool(selection.sources),
         searched=bool(state["searches"]),
-        searches_left=MAX_SEARCHES - len(state["searches"]) if "search_documents" in names else 0,
-        web="web_search" in names,
+        searches_left=MAX_SEARCHES - len(state["searches"]) if "search_documents" in offered else 0,
+        web="web_search" in offered,
     )
     *before, last = steps
     text = "\n\n".join(part for part in (last.text, selection.text, step) if part)
@@ -337,7 +353,7 @@ def _run_tools(state: State, runtime: Runtime[Turn]) -> dict[str, Any]:
     for wanted in state["wanted"]:
         if turn.stopped.is_set():
             raise Stopped
-        if after["calls"] == MAX_TOOL_CALLS or after["fixed"] is not None:
+        if after["calls"] == MAX_TOOL_CALLS or after["fixed"] or after["prompt"]:
             break
         note, changes = _run(after, runtime, wanted)
         after["steps"] = [*after["steps"], *_step(after["calls"], wanted, note)]
@@ -385,7 +401,7 @@ def _finish(state: State, runtime: Runtime[Turn]) -> dict[str, Any]:
     turn = runtime.context
     turn.timings["total"] = round(1000 * (time.perf_counter() - turn.started))
     if state["fixed"] is not None:
-        answer = Answer(state["fixed"], "not_found", [])
+        answer = state["fixed"]
     else:
         answer = finish(
             state["reply"] or "",

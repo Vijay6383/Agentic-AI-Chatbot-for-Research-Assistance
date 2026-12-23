@@ -28,6 +28,7 @@ from research_assistant.search.index import ChunkIndex
 from research_assistant.search.qdrant import make_qdrant_client
 from research_assistant.search.reranker import Reranker
 from research_assistant.search.service import SearchService
+from research_assistant.summaries.service import SummaryService
 
 logger = logging.getLogger(__name__)
 
@@ -193,8 +194,10 @@ def get_agent(
     search: Annotated[SearchService, Depends(get_search_service)],
     llm: Annotated[BaseChatModel | None, Depends(get_llm)],
     web: Annotated[WebSearch | None, Depends(get_web_search)],
+    index: Annotated[ChunkIndex, Depends(get_index)],
 ) -> Agent:
-    return Agent(search, llm, web, get_settings().evidence_threshold)
+    settings = get_settings()
+    return Agent(search, llm, web, settings.evidence_threshold, SummaryService(index, settings))
 
 
 def get_document_service(store: Annotated[FileStore, Depends(get_file_store)]) -> DocumentService:

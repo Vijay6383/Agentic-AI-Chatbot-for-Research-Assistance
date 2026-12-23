@@ -17,6 +17,7 @@ from fake_groq import FakeGroq, error, text_events
 from fake_tavily import FakeTavily, result
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
@@ -40,8 +41,9 @@ from research_assistant.agent.events import (
 from research_assistant.agent.graph import Agent, AgentRequest
 from research_assistant.agent.llm import ScriptedLLM
 from research_assistant.agent.model_call import Stopped
-from research_assistant.agent.prompts import NOT_FOUND, SEARCH_FIRST, STILL_PROCESSING
+from research_assistant.agent.prompts import NOT_FOUND, SEARCH_OR_SUMMARIZE, STILL_PROCESSING
 from research_assistant.agent.tools import TOOLS
+from research_assistant.agent.web import WebSearch
 from research_assistant.api import deps
 from research_assistant.chunking.model import Chunk as ChunkData
 from research_assistant.chunking.structural import table_markdown
@@ -52,10 +54,12 @@ from research_assistant.parsing.model import Block, ParsedDocument, TableData
 from research_assistant.search.embedder import Embedder
 from research_assistant.search.index import ChunkIndex, chunk_id
 from research_assistant.search.service import SearchService
+from research_assistant.summaries.service import SummaryService
 
 DROPOUT = "The base model was trained with a dropout rate of 0.1 on every layer."
 BIRDS = "Sparrows and finches were photographed by volunteers in three city parks."
 WEAK, STRONG = -11.0, 5.0
+FOR_DOCUMENTS = ["search_documents", "summarize_documents"]  # the tools, when one is ready
 
 
 # ---- what the tests are made of ------------------------------------------------------------------
@@ -93,11 +97,27 @@ def fake_tavily() -> Iterator[FakeTavily]:
     fake.stop()
 
 
+def make_agent(
+    index: ChunkIndex,
+    scorer: Scorer,
+    llm: BaseChatModel | None,
+    web: WebSearch | None = None,
+    threshold: float = -9.0,
+) -> Agent:
+    summaries = SummaryService(index, get_settings())
+    return Agent(SearchService(index, scorer), llm, web, threshold, summaries)
+
+
+def with_model(agent: Agent, llm: BaseChatModel) -> Agent:
+    """The same agent with another model, and without a web search."""
+    return Agent(agent._search, llm, None, -9.0, agent._summaries)
+
+
 @pytest.fixture
 def agent(
     index: ChunkIndex, scorer: Scorer, scripted_llm: ScriptedLLM, fake_tavily: FakeTavily
 ) -> Agent:
-    return Agent(SearchService(index, scorer), scripted_llm, fake_tavily.client(), -9.0)
+    return make_agent(index, scorer, scripted_llm, fake_tavily.client())
 
 
 @pytest.fixture
@@ -249,7 +269,7 @@ def test_only_the_users_own_documents_are_searched(
     prompts = [read(messages) for messages in scripted_llm.calls]
     assert "SECRET-9" not in str(prompts)
     assert "0.7" in prompts[1]
-    selected = Agent(agent._search, ScriptedLLM([search(), "0.1 [1]"]), None, -9.0)
+    selected = with_model(agent, ScriptedLLM([search(), "0.1 [1]"]))
     told = ask(selected, alice, documents=[mine])
     assert {s.hit.document_id for s in told.result.sources if s.hit} == {mine} != {other}
 
@@ -283,7 +303,7 @@ def test_follow_up_question_searches_with_context(
         assert isinstance(prompt[1], HumanMessage) and text == (
             f"Earlier in this chat:\n<chat {key}>\nPerson: What dropout did the base model use?\n"
             "You: The base model used 0.1.\n"  # its old source number means nothing now
-            f"</chat {key}>\n\nThe question now:\nand the large one?{SEARCH_FIRST}"
+            f"</chat {key}>\n\nThe question now:\nand the large one?{SEARCH_OR_SUMMARIZE}"
         )
     assert len(scripted_llm.calls[0]) == 2  # nothing of the chat is a message of its own
 
@@ -453,7 +473,9 @@ def test_weak_results_never_reach_the_model(
     scripted_llm.responses[:] = [search("a"), search("b"), "Sparrows, I guess [1]."]
     told = ask(agent, alice)
     seen = "".join(read(messages) for messages in scripted_llm.calls)
-    assert "Sparrows" not in seen and "parks.txt" not in seen and "<source" not in seen[-500:]
+    # Its name is among those that can be summarized, but it is never the place of a source.
+    assert "Sparrows" not in seen and "document: parks.txt" not in seen
+    assert "<source" not in seen[-500:]
     assert (told.result.text, told.result.label) == (NOT_FOUND, "not_found")
     assert told.result.sources == [] and told.streamed == ""  # thrown away, so never sent
 
@@ -507,7 +529,7 @@ def test_the_threshold_counts_the_best_score_wherever_it_stands(
 ):
     add(alice, DROPOUT, BIRDS)
     scorer.default, scorer.scores = WEAK, {"Sparrows": -8.9}  # not the first hit
-    agent = Agent(SearchService(index, scorer), scripted_llm, None, -9.0)
+    agent = make_agent(index, scorer, scripted_llm)
     scripted_llm.responses[:] = [search(), "It was 0.1 [1]."]
     assert ask(agent, alice).result.label == "documents"
     scorer.scores = {"Sparrows": -9.1}
@@ -530,7 +552,7 @@ def test_the_usual_threshold_keeps_a_right_table_and_drops_what_has_nothing_to_d
     scorer.default = score
     threshold = get_settings().evidence_threshold
     scripted_llm.responses[:] = [search(), "It was 0.1 [1].", search()]
-    agent = Agent(SearchService(index, scorer), scripted_llm, None, threshold)
+    agent = make_agent(index, scorer, scripted_llm, None, threshold)
     assert ask(agent, alice).result.label == label
 
 
@@ -609,12 +631,8 @@ def test_web_tool_is_absent_when_turned_off(
     scripted_llm.responses[:] = ["Hello."]
     ask(agent, alice, web=True)
     ask(agent, alice, web=False)
-    ask(Agent(SearchService(index, Scorer()), scripted_llm, None, -9.0), alice, web=True)  # no key
-    assert scripted_llm.offered == [
-        ["search_documents", "web_search"],
-        ["search_documents"],
-        ["search_documents"],
-    ]
+    ask(make_agent(index, Scorer(), scripted_llm), alice, web=True)  # no key
+    assert scripted_llm.offered == [[*FOR_DOCUMENTS, "web_search"], FOR_DOCUMENTS, FOR_DOCUMENTS]
     assert ["web_search" in read(prompt) for prompt in scripted_llm.calls] == [True, False, False]
     scripted_llm.responses[:] = [call("web_search"), "I can't search the web."]
     told = ask(agent, alice, web=False)  # it asks all the same
@@ -745,9 +763,9 @@ def test_a_document_that_fails_meanwhile_is_not_still_being_processed(
             return super()._pieces(messages, tools)
 
     model = Slow([search(), "Please upload it again."])
-    told = ask(Agent(agent._search, model, None, -9.0), alice)
+    told = ask(with_model(agent, model), alice)
     assert (told.result.text, told.result.label) == ("Please upload it again.", "general")
-    assert model.offered == [["search_documents"], []]
+    assert model.offered == [["search_documents"], []]  # nothing to summarize while it waits
     assert "no document of this person that can be searched" in str(model.calls[1][0].content)
 
 
@@ -790,7 +808,7 @@ def test_tool_calls_stop_at_six(
     assert told.result.text == "It was 0.1 [1]." and told.result.label == "documents"
     assert told.tools.count("search_documents started") == 3  # one search and two rewordings
     assert len(scripted_llm.calls) == 7
-    assert scripted_llm.offered == [*[["search_documents"]] * 3, *[[]] * 4]
+    assert scripted_llm.offered == [*[FOR_DOCUMENTS] * 3, *[[]] * 4]
 
 
 def test_many_calls_in_one_reply_stop_at_six_too(
@@ -934,7 +952,7 @@ def test_a_question_that_is_too_long_is_refused(
 
 def test_without_a_model_the_question_says_what_to_do(index: ChunkIndex, alice: UUID):
     with pytest.raises(UserFacingError, match="GROQ_API_KEY"):
-        ask(Agent(SearchService(index, Scorer()), None, None, -9.0), alice)
+        ask(make_agent(index, Scorer(), None), alice)
 
 
 # ---- hostile documents ---------------------------------------------------------------------------
@@ -983,7 +1001,7 @@ def test_short_rate_limit_waits_and_long_one_explains(
     monkeypatch.setattr(model_call, "pause", lambda seconds, stopped: waited.append(seconds))
     groq = FakeGroq()
     try:
-        agent = Agent(SearchService(index, Scorer()), groq.model(), None, -9.0)
+        agent = make_agent(index, Scorer(), groq.model())
         limited = error("Rate limit reached")
         groq.replies = [(429, {"retry-after": "12"}, limited), (200, {}, text_events("Hello."))]
         told = ask(agent, alice, "Hi")
@@ -1002,7 +1020,7 @@ def test_closing_ends_a_wait_at_once(index: ChunkIndex, alice: UUID):
     groq = FakeGroq()
     try:
         groq.replies = [(429, {"retry-after": "29"}, error("Rate limit reached"))]
-        agent = Agent(SearchService(index, Scorer()), groq.model(), None, -9.0)
+        agent = make_agent(index, Scorer(), groq.model())
         events = agent.run(AgentRequest(alice, "Hi", [], None, False))
         assert next(events) == WaitingEvent(29)
         started = time.monotonic()
@@ -1029,9 +1047,7 @@ def test_closing_early_stops_the_work(agent: Agent, scripted_llm: ScriptedLLM, a
             return (AIMessageChunk(content=text) for text in pieces())
 
     before = set(threading.enumerate())
-    events = Agent(agent._search, Endless(["x"]), None, -9.0).run(
-        AgentRequest(alice, "Hi", [], None, False)
-    )
+    events = with_model(agent, Endless(["x"])).run(AgentRequest(alice, "Hi", [], None, False))
     assert isinstance(next(events), TokenEvent)  # it comes while the model still writes
     working = set(threading.enumerate()) - before
     assert working  # the step runs on a thread of its own
@@ -1056,7 +1072,7 @@ def test_a_wait_ends_at_once_when_another_thread_says_stop(
     groq, stopped = FakeGroq(), threading.Event()
     try:
         groq.replies = [(429, {"retry-after": "29"}, error("Rate limit reached"))]
-        agent = Agent(SearchService(index, Scorer()), groq.model(), None, -9.0)
+        agent = make_agent(index, Scorer(), groq.model())
         events = agent.run(AgentRequest(alice, "Hi", [], None, False), stopped)
         assert next(events) == WaitingEvent(29)
         goes_on = thread.submit(next, events)
@@ -1088,7 +1104,7 @@ def test_a_model_that_writes_stops_at_its_next_piece_when_another_thread_says_st
 
     before = set(threading.enumerate())
     asked = AgentRequest(alice, "Hi", [], None, False)
-    work = Agent(agent._search, Endless(["x"]), None, -9.0).run(asked, stopped)
+    work = with_model(agent, Endless(["x"])).run(asked, stopped)
     told: list[Event] = []
 
     def listen() -> None:

@@ -122,7 +122,9 @@ def ask(
             earlier = messages.history(session, chat_id)
             web_enabled = chat.web_enabled
             messages.save_question(session, chat, body.question, reply_id)
-        request = AgentRequest(user.id, body.question, earlier, body.document_ids, web_enabled)
+        request = AgentRequest(
+            user.id, body.question, earlier, body.document_ids, web_enabled, reply_id
+        )
         answering = Answering(agent, request, reply_id, loop, partial(places.give_back, reply_id))
     except BaseException:
         places.give_back(reply_id)

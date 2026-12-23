@@ -1,0 +1,73 @@
+from uuid import uuid4
+
+import pytest
+
+from research_assistant.agent.prompts import STILL_PROCESSING
+from research_assistant.agent.summaries import TOO_MANY, WHICH_ONE, Named, choose, shown_name
+from research_assistant.summaries.replies import DOCUMENT_DELETED
+
+
+def ready(*names: str) -> list[Named]:
+    return [Named(uuid4(), name, True) for name in names]
+
+
+THREE = ready("Birds 2021.pdf", "Birds 2022.PDF", "Handbook.md")
+
+
+@pytest.mark.parametrize(
+    ("names", "expected"),
+    [
+        (["Birds 2021.pdf"], ["Birds 2021.pdf"]),
+        (["  birds2021.PDF "], ["Birds 2021.pdf"]),  # without regard to case and spaces
+        (["birds 2022"], ["Birds 2022.PDF"]),  # nor to the ending
+        (["handbook.docx"], ["Handbook.md"]),
+        (["2021"], ["Birds 2021.pdf"]),  # contained in exactly one
+        (["HAND"], ["Handbook.md"]),
+        (["2022", "hand"], ["Birds 2022.PDF", "Handbook.md"]),
+        (["2021", "birds 2021", "hand"], ["Birds 2021.pdf", "Handbook.md"]),  # one is named twice
+    ],
+)
+def test_a_name_that_fits_one_document_means_it(names: list[str], expected: list[str]):
+    chosen = choose(THREE, names)
+    assert not isinstance(chosen, str) and [d.filename for d in chosen] == expected
+
+
+def test_the_very_name_wins_over_names_that_contain_it():
+    documents = ready("notes.txt", "notes.md", "my notes.md")
+    for name in ("notes.txt", "notes.md"):
+        chosen = choose(documents, [name])
+        assert not isinstance(chosen, str) and [d.filename for d in chosen] == [name]
+    assert choose(documents, ["notes"]) == f"{WHICH_ONE}\n\n- `notes.txt`\n- `notes.md`"
+
+
+def test_a_name_that_fits_nothing_means_the_only_document():
+    [only] = documents = ready("Handbook.md")
+    for names in (["thesis"], [], ["", " "]):
+        assert choose(documents, names) == [only]
+    # Of two that are named one is not there, so a comparison is not what the person wants.
+    assert choose(documents, ["handbook", "thesis"]) == f"{WHICH_ONE}\n\n- `Handbook.md`"
+
+
+def test_at_most_ten_names_are_listed():
+    said = choose(ready(*(f"{n}.pdf" for n in range(12))), [])
+    assert isinstance(said, str) and said.count("\n- ") == 10
+
+
+def test_more_than_three_are_too_many():
+    assert choose(THREE, ["a", "b", "c", "d"]) == TOO_MANY
+    assert choose(ready("a.pdf", "b.pdf", "c.pdf"), ["a", "b", "c", "a"]) != TOO_MANY
+
+
+def test_a_document_that_is_still_processed_is_not_mistaken_for_another():
+    documents = [*ready("old.pdf"), Named(uuid4(), "new.pdf", False)]
+    assert choose(documents, ["new"]) == STILL_PROCESSING
+    assert choose(documents, ["thesis"]) == documents[:1]
+    assert choose(documents[1:], ["thesis"]) == STILL_PROCESSING
+
+
+def test_documents_that_went_away_meanwhile():
+    assert choose([], ["paper"]) == DOCUMENT_DELETED
+
+
+def test_a_name_is_shown_as_code():
+    assert shown_name("a `b`\n**c**.pdf") == "`a 'b' **c**.pdf`"

@@ -65,6 +65,7 @@ WAIT_MESSAGE = (
 
 TOOLS = {
     "search_documents": "Searching your documents…",
+    "summarize_documents": "Looking for the summary…",
     "web_search": "Searching the web…",
 }
 TOOL_FINISHED = "Reading what was found…"

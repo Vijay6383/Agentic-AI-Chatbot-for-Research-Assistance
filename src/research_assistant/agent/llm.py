@@ -28,7 +28,7 @@ from langchain_groq import ChatGroq
 from langchain_ollama import ChatOllama
 from pydantic import ConfigDict, Field, PrivateAttr
 
-from research_assistant.agent.prompts import QUESTION_NOW, SEARCH_FIRST
+from research_assistant.agent.prompts import QUESTION_NOW, SEARCH_FIRST, SEARCH_OR_SUMMARIZE
 from research_assistant.config import Settings, get_settings, redact_url
 
 logger = logging.getLogger(__name__)
@@ -40,6 +40,8 @@ GROQ_TIMEOUT_SECONDS = 60
 OLLAMA_CHECK_SECONDS = 2
 # Ollama's own default window can silently cut a long prompt; this one holds six sources.
 OLLAMA_CONTEXT_TOKENS = 8192
+# What a model's own format adds around the messages and the tools, and the last instruction.
+FORMAT_TOKENS = 350
 OLLAMA_KEEP_ALIVE = "24h"
 # The longest answer. Part of Ollama's window is kept free for it. What a Groq model thinks before
 # it answers counts too, so it gets more.
@@ -160,7 +162,8 @@ class ScriptedLLM(BaseChatModel):
         if not self.search_first or any(isinstance(m, ToolMessage) for m in messages):
             return None
         last = [m for m in messages if isinstance(m, HumanMessage)][-1]
-        question = str(last.content).split(QUESTION_NOW)[-1].removesuffix(SEARCH_FIRST)
+        question = str(last.content).split(QUESTION_NOW)[-1]
+        question = question.removesuffix(SEARCH_FIRST).removesuffix(SEARCH_OR_SUMMARIZE)
         search = {"name": "search_documents", "args": {"query": question}, "id": "search-1"}
         return AIMessage("", tool_calls=[search])
 

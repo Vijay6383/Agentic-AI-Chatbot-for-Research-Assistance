@@ -6,6 +6,7 @@ from research_assistant.parsing.word_zip import looks_like_word_file
 
 ACCEPTED_TYPES = "PDF, Word (.docx), Markdown (.md) or plain text (UTF-8)"
 _MARKDOWN_SUFFIXES = (".md", ".markdown")
+KNOWN_ENDINGS = (".pdf", ".docx", *_MARKDOWN_SUFFIXES, ".txt")  # of file names, in lower case
 
 
 def detect_type(data: bytes, filename: str) -> str:
