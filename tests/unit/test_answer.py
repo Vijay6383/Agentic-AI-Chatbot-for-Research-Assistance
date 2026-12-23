@@ -347,6 +347,7 @@ def test_without_a_source_words_wait_until_the_reply_is_long_enough():
         "As `x [1]` and `[2]` and [7] say.",
         "As ``x [1]`` and ``[2]`` and [7] say.",
         "As ```x [1]``` and ```[2]``` and [7] say.",
+        "As `x [1]`` y` and [7] say.",  # a run of two marks inside the code
         "```py [1]\nx\n```\nAnd [7] says so.",
         "~~~py [1]\nx\n~~~\nAnd [7] says so.",
     ],
