@@ -2208,6 +2208,7 @@ ui = [
 worker = [
     { name = "docling" },
     { name = "fastembed" },
+    { name = "httpx" },
     { name = "langchain-groq" },
     { name = "langchain-ollama" },
     { name = "torch", version = "2.16.0", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform == 'darwin'" },
@@ -2237,6 +2238,7 @@ requires-dist = [
     { name = "fastembed", marker = "extra == 'worker'", specifier = ">=0.5" },
     { name = "httpx", marker = "extra == 'api'", specifier = ">=0.27" },
     { name = "httpx", marker = "extra == 'ui'", specifier = ">=0.27" },
+    { name = "httpx", marker = "extra == 'worker'", specifier = ">=0.27" },
     { name = "langchain-groq", marker = "extra == 'api'", specifier = ">=0.2" },
     { name = "langchain-groq", marker = "extra == 'worker'", specifier = ">=0.2" },
     { name = "langchain-ollama", marker = "extra == 'api'", specifier = ">=0.2" },

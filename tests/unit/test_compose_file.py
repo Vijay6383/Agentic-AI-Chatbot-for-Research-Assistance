@@ -126,7 +126,10 @@ def test_inside_docker_the_services_find_each_other_by_name(services: dict[str, 
     assert environment(services["migrate"])["DATABASE_URL"] == env["DATABASE_URL"]
     assert environment(services["ui"])["API_URL"] == "http://api:8000"
     assert env["OLLAMA_BASE_URL"] == "${DOCKER_OLLAMA_URL:-http://host.docker.internal:11434}"
-    assert services["api"]["extra_hosts"] == ["host.docker.internal:host-gateway"]
+    for name in ("api", "worker"):  # the worker asks the model for summaries
+        assert environment(services[name])["OLLAMA_BASE_URL"] == env["OLLAMA_BASE_URL"]
+        assert "LLM_PROVIDER" in environment(services[name])
+        assert services[name]["extra_hosts"] == ["host.docker.internal:host-gateway"]
 
 
 def test_app_env_and_the_model_can_be_set_from_the_shell_and_default_to_the_normal_ones(

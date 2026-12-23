@@ -102,7 +102,8 @@ services:
       retries: 30
       start_period: 30s
 
-  # Processes uploaded files (reading with Docling, embedding, indexing) and removes deleted ones.
+  # Processes uploaded files (reading with Docling, embedding, indexing), removes deleted ones, and
+  # writes the summaries of whole documents, for which it asks the same model as the API.
   # It has an image of its own (Docling and PyTorch, which the API does not need), with the models
   # inside. It publishes no port, and writes to the same files volume, as the same user.
   worker:
@@ -114,6 +115,8 @@ services:
     command: ["python", "-m", "research_assistant.jobs.worker"]
     volumes:
       - files:/data/files
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     # It gives its job back on SIGTERM at once, and a reading that is under way is ended with it,
     # so the default 10 s are enough.
     stop_grace_period: 10s
