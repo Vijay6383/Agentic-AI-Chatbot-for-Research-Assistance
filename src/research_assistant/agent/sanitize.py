@@ -212,6 +212,7 @@ class StreamSanitizer:
         pattern = _BREAK if self._mark is None else _BREAK_IN_CODE
         written = len(self._before)
 
+        # What is out already is only looked at: a space can no longer go into it.
         def broken(match: re.Match[str]) -> str:
             return f"{match.group()} " if match.end() >= written else match.group()
 

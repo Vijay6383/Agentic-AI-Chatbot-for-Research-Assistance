@@ -121,6 +121,12 @@ def test_the_final_text_of_random_mixtures_is_safe_and_settled():
         assert_final(text, only_weak=dice.random() < 0.3)
 
 
+@pytest.mark.parametrize("around", ["\n  ", "\u00a0", "![x](https://evil.test/) "])
+def test_spaces_around_an_answer_are_taken_off(around: str):
+    answer = finish(f"{around}It was 0.1 [1].{around}", BOTH, {PAGE}, only_weak=False)
+    assert answer.text == "It was 0.1 [1]."
+
+
 def test_a_text_that_does_not_settle_loses_its_brackets():
     layers = "(ref. 1)"
     for _ in range(12):
