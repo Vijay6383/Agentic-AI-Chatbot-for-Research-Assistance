@@ -76,8 +76,9 @@ Limits of this version:
   short answer can come all at once.
 - At most 8 questions are answered at once, and 3 of one person. One more gets a message that asks to
   wait.
-- When the API is stopped in the middle of an answer, that answer is lost. The chat says that it was
-  stopped.
+- When you stop the API, it finishes the answers that it is writing first. An answer is lost when the
+  API crashes or is killed; Docker does that when the API has not ended after 10 seconds. The chat then
+  says that the answer was stopped.
 - With the web search on but no document uploaded, a local model often answers from its memory
   instead of searching the web. Such an answer has the label "general".
 - Documents and questions should be in English. The search models know only English: a question in
