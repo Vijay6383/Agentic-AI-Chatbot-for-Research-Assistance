@@ -490,8 +490,9 @@ def test_of_one_long_line_whole_statements_are_taken(
             "- \u6e2f\u53e3\u82b1\u8d39153,000",
         ),
         ("Rain" * 800, "- RainRain"),
+        ("Rain153,000" * 300, "- Rain153,000Rain"),
     ],
-    ids=["English", "Chinese", "Chinese without a comma", "one word"],
+    ids=["English", "Chinese", "Chinese without a comma", "one word", "one with numbers"],
 )
 def test_a_single_statement_that_is_too_long_keeps_its_own_sources(long: str, beginning: str):
     for parts in range(30, 70, 3):  # each time there is another room for the text

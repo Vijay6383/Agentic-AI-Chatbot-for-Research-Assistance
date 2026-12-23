@@ -123,7 +123,7 @@ def _shortened(statement: str, room: int, count: Counter) -> str:
     cut = cut_to_tokens(statement, room - count("[99][99][99]"), count).removesuffix(" …")
     beginning = _LAST_WORD.sub("", cut).rstrip()
     if not any(map(str.isalnum, beginning)):  # it is all one word
-        beginning = cut
+        beginning = cut.rstrip("0123456789.,")
     if _ENDS_WITH_SOURCES.search(beginning):
         return beginning
     numbers = "".join(f"[{number}]" for number in _next_sources(statement[len(beginning) :])[:3])
