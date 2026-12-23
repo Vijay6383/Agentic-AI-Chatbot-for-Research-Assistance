@@ -184,8 +184,9 @@ def test_nothing_is_an_answer_when_that_was_not_asked(last_answer: str):
 
 
 def test_a_long_answer_takes_no_time():
+    """Every beginning and end of it can be the name, so there is a longest one."""
+    documents = ready(*[f"The report about the harbour and its buoys {n}.pdf" for n in range(200)])
     started = time.perf_counter()
     for word in ("the ", "I mean ", "garden ", "- ", "2 "):
-        assert names(word * 1000, THREE) is None
-        names(word * 25, THREE)
-    assert time.perf_counter() - started < 1
+        assert names(word * (8000 // len(word)), documents) is None
+    assert time.perf_counter() - started < 10

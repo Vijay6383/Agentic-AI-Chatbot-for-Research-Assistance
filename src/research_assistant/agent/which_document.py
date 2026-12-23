@@ -151,7 +151,7 @@ _AROUND = frozenset(
     "document doc file one called named number".split()
 )
 _KINDS = frozenset(KINDS)  # "the garden report", when it is called garden.md
-_MOST_AROUND = 8  # on each side
+_MOST_AROUND = 8  # on each side; each one more is a beginning or an end more to look at
 # Words of other answers. A name can hold them, but such an answer does not mean it.
 _OTHER_ANSWERS = _AROUND | frozenset(
     "all any both each either every everything neither none nothing other another same new newest "

@@ -116,6 +116,11 @@ def test_more_than_three_are_too_many():
     assert choose(ready("a.pdf", "b.pdf", "c.pdf"), ["a", "b", "c", "a"]) != TOO_MANY
 
 
+def test_a_whole_name_wins_over_a_part_of_another_also_without_its_dashes():
+    documents = ready("library-handbook_old.md", "library-handbook.md")
+    assert choose(documents, ["Library Handbook"]) == documents[1:]
+
+
 @pytest.mark.parametrize("names", [[], ["thesis"]])
 def test_the_only_ready_document_is_not_taken_for_one_that_is_still_processed(names: list[str]):
     """Whoever has just added a document most likely means that one."""
