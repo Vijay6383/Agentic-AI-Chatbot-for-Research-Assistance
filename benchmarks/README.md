@@ -104,10 +104,10 @@ about 0.2.
 At first the reranking model had the last word: it alone ordered the 20. On the test questions that
 made SciFact worse (0.727 to 0.702 at commit `29f7aa8`; NFCorpus 0.363 to 0.364), probably because
 it was trained on web search queries and SciFact's questions are claims (not tested). So the order
-was chosen again, on practice questions only. Compared on all of them: the model alone, and votes, in which a result
-scores `1/(k + place in meaning) + 1/(k + place in keyword) + n/(k + place given by the model)`,
-with k 10 or 60 and the model counting n = once or twice. nDCG@10 on the practice questions
-(`results/tuning.json`):
+was chosen again, on practice questions only. Compared on all of them: the model alone, and votes,
+in which a result scores `1/(k + place in meaning) + 1/(k + place in keyword) + n/(k + place given
+by the model)`, with k 10 or 60 and the model counting n = once or twice. nDCG@10 on the practice
+questions (`results/tuning.json`):
 
 | Order of the 20 | SciFact | NFCorpus |
 |---|---|---|
@@ -119,11 +119,13 @@ with k 10 or 60 and the model counting n = once or twice. nDCG@10 on the practic
 | vote, k = 10, reranker counts 2 times | 0.7512 | 0.3458 |
 
 Chosen: **k = 10, the model counting once.** First came two trials on samples of 300 practice
-questions per collection (not in this repository; one also tried weight 0.5 and mixing the model's
-order with the merged list). Both found a vote better than the model alone, k = 10 at least as good
-as k = 60 at the same weight, and once already ahead of twice at k = 10 on both collections; they
-disagreed on whether a vote beats hybrid on SciFact. Then the rule was fixed and all questions were
-run once: k = 60 is out, because in an earlier trial it let exact codes drop out of the first 6 the
+questions per collection (not in this repository). Both found a vote better than the model alone,
+k = 10 better than k = 60 at the same weight except for one near-tie, and once already ahead of
+twice at k = 10 on both collections; they disagreed on whether a vote beats hybrid on SciFact. One
+also mixed the model's order with the merged list and tried weight 0.5, which scored slightly above
+weight 1 on SciFact (0.7757 against 0.7728) and slightly below on NFCorpus (0.3458 against 0.3478)
+and was not taken further. Then the rule was fixed and all questions were run once: k = 60 is
+out, because in an earlier trial it let exact codes drop out of the first 6 the
 language model reads; with k = 10 the model counts twice, unless once is better on either collection
 with p < 0.05 (paired randomization test). Once is better on SciFact (0.7590 against 0.7512,
 p = 0.001) and the two do not differ on NFCorpus (p = 0.35).
@@ -167,7 +169,7 @@ counts move by a few between runs.
   practice questions.
 - This confirms the reason for leaving out k = 60: with it, about 5 or 15 questions lose the right
   section from the first 6. At the same weight it also scores lower than k = 10 on both sets of
-  practice questions. All of this held in each of five runs.
+  practice questions. The counts led to the same conclusions in each of five runs.
 
 So the model is kept for this, although it adds little on SciFact and NFCorpus, and for its score,
 which the coming agent will use to recognize clear misses (not measured here). These sections are
