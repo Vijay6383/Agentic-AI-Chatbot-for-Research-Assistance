@@ -14,7 +14,7 @@ transaction stays open while a job does slow work.
 """
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -32,6 +32,7 @@ RETRY_PAUSES = (30, 120)  # seconds to wait after the first and after the second
 DELETE_LATER_PAUSE = 900
 LEASE_SECONDS = 300
 HEARTBEAT_SECONDS = 60
+EVERY_KIND = tuple(JobKind)
 
 
 def now() -> datetime:
@@ -68,9 +69,12 @@ def _out_of_attempts() -> Any:
     return and_(Job.kind != JobKind.DELETE, Job.attempts - Job.gave_back >= MAX_ATTEMPTS)
 
 
-def claim(session: Session, lease_seconds: int = LEASE_SECONDS) -> Job | None:
-    """Take the next job that is due: a queued one, or a running one whose lease has run out
-    (its worker died). ``FOR UPDATE SKIP LOCKED``: of two workers, each gets a different job.
+def claim(
+    session: Session, kinds: Collection[JobKind] = EVERY_KIND, lease_seconds: int = LEASE_SECONDS
+) -> Job | None:
+    """Take the next job of these kinds that is due: a queued one, or a running one whose lease
+    has run out (its worker died). ``FOR UPDATE SKIP LOCKED``: of two workers, each gets a
+    different job.
 
     A job whose lease ran out after its last attempt is not claimed here; ``claim_exhausted``
     takes those, so that a file that kills its worker is not tried for ever.
@@ -81,9 +85,12 @@ def claim(session: Session, lease_seconds: int = LEASE_SECONDS) -> Job | None:
         and_(Job.status == JobStatus.RUNNING, Job.lease_until < moment, ~_out_of_attempts()),
     )
     job = session.scalars(
-        select(Job).where(due).order_by(Job.run_after, Job.created_at, Job.id).limit(1)
+        select(Job)
+        .where(Job.kind.in_(kinds), due)
+        .order_by(Job.run_after, Job.created_at, Job.id)
+        .limit(1)
         .with_for_update(skip_locked=True)
-    ).first()  # fmt: skip
+    ).first()
     if job is None:
         session.rollback()
         return None
@@ -94,16 +101,23 @@ def claim(session: Session, lease_seconds: int = LEASE_SECONDS) -> Job | None:
     return job
 
 
-def claim_exhausted(session: Session, lease_seconds: int = LEASE_SECONDS) -> Job | None:
-    """Take a running job whose lease ran out after its last attempt. The caller settles it (the
-    document is gone or ready: done; otherwise ``fail``).
+def claim_exhausted(
+    session: Session, kinds: Collection[JobKind] = EVERY_KIND, lease_seconds: int = LEASE_SECONDS
+) -> Job | None:
+    """Take a running job of these kinds whose lease ran out after its last attempt. The caller
+    settles it (the document is gone or ready: done; otherwise ``fail``).
 
     The attempts used stay the same, but the ownership number moves on (``attempts`` and
     ``gave_back`` both go up by one): a third run that is still alive has lost the job."""
     moment = now()
     job = session.scalars(
         select(Job)
-        .where(Job.status == JobStatus.RUNNING, Job.lease_until < moment, _out_of_attempts())
+        .where(
+            Job.kind.in_(kinds),
+            Job.status == JobStatus.RUNNING,
+            Job.lease_until < moment,
+            _out_of_attempts(),
+        )
         .order_by(Job.run_after, Job.created_at, Job.id)
         .limit(1)
         .with_for_update(skip_locked=True)

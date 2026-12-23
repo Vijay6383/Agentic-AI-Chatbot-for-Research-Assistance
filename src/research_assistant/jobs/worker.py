@@ -1,6 +1,10 @@
-"""The worker: takes jobs from the queue one at a time and runs their handlers.
+"""The worker: takes jobs from the queue and runs their handlers.
 
     uv run python -m research_assistant.jobs.worker
+
+It works in two lanes side by side, each with one job at a time: one processes and deletes
+documents, the other makes summaries. A summary takes minutes, and with a local model much longer;
+an upload must not wait for it.
 
 This file is the only place that decides what a job does with its status: a handler that returns
 means "done", ``PermanentError`` means "failed, do not try again", any other error means "try again
@@ -16,7 +20,7 @@ import logging
 import signal
 import threading
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
@@ -25,7 +29,7 @@ from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedR
 from sqlalchemy.exc import OperationalError
 
 from research_assistant.config import Settings, get_settings, settings_or_exit
-from research_assistant.db.models import Job
+from research_assistant.db.models import Job, JobKind
 from research_assistant.db.session import get_engine, session_scope
 from research_assistant.db.setup import (
     DatabaseSetup,
@@ -48,6 +52,9 @@ from research_assistant.search.index import ChunkIndex, ReindexNeeded
 from research_assistant.search.qdrant import make_qdrant_client
 
 logger = logging.getLogger(__name__)
+
+DOCUMENT_JOBS = (JobKind.PROCESS, JobKind.DELETE)
+SUMMARY_JOBS = (JobKind.SUMMARIZE,)
 
 IDLE_PAUSE = 1.0  # between two looks at an empty queue
 FIRST_PAUSE = 1.0  # waiting for Postgres or Qdrant: the first pause, doubled each time ...
@@ -206,12 +213,13 @@ def run_next(
     services: Services,
     stop: threading.Event | None = None,
     *,
+    kinds: Collection[JobKind] = queue.EVERY_KIND,
     heartbeat_seconds: float = queue.HEARTBEAT_SECONDS,
 ) -> bool:
-    """Do one job if one is due. Returns whether there was one."""
+    """Do one job of these kinds if one is due. Returns whether there was one."""
     stop = stop or threading.Event()
     with session_scope() as session:
-        exhausted = queue.claim_exhausted(session)
+        exhausted = queue.claim_exhausted(session, kinds)
     if exhausted is not None:
         try:
             settle_exhausted(exhausted, services)
@@ -221,7 +229,7 @@ def run_next(
             logger.warning("Could not settle job %s: %s", exhausted.id, safe_reason(error))
         return True
     with session_scope() as session:
-        job = queue.claim(session)
+        job = queue.claim(session, kinds)
     if job is None:
         return False
     execute(job, services, stop, heartbeat_seconds=heartbeat_seconds)
@@ -229,7 +237,8 @@ def run_next(
 
 
 def work_until_idle(services: Services, stop: threading.Event | None = None) -> int:
-    """Run jobs until none is due. For tests, which run the worker inside their own process."""
+    """Run jobs of every kind, one after the other, until none is due. For tests, which run the
+    worker inside their own process."""
     count = 0
     while run_next(services, stop):
         count += 1
@@ -342,18 +351,37 @@ def run_worker(
         if services is None:
             return
         logger.info("The worker is ready.")
+    summaries = threading.Thread(
+        target=_work,
+        args=(services, SUMMARY_JOBS, _Pauses(stop, first_pause, longest_pause), idle_pause),
+        name="summaries",
+    )
+    summaries.start()
+    try:
+        _work(services, DOCUMENT_JOBS, pauses, idle_pause)
+    finally:
+        stop.set()  # it may have ended by itself
+        summaries.join()
+
+
+def _work(
+    services: Services, kinds: Collection[JobKind], pauses: _Pauses, idle_pause: float
+) -> None:
+    """One lane of the worker. What only one of them has to notice is left to the documents'."""
+    stop, is_first = pauses.stop, kinds == DOCUMENT_JOBS
     while not stop.is_set():
-        _end_if_the_index_needs_reindex(services)
+        if is_first:
+            _end_if_the_index_needs_reindex(services)
         try:
-            worked = run_next(services, stop)
+            worked = run_next(services, stop, kinds=kinds)
+        except OperationalError as error:
+            pauses.problem("Postgres", error, say=is_first)
         except Exception as error:
-            pauses.problem(
-                "Postgres" if isinstance(error, OperationalError) else "The queue", error
-            )
-            continue
-        pauses.fine()
-        if not worked:
-            stop.wait(idle_pause)  # an empty queue is not logged
+            pauses.problem("The queue", error)
+        else:
+            pauses.fine()
+            if not worked:
+                stop.wait(idle_pause)  # an empty queue is not logged
 
 
 def stop_on_signals(stop: threading.Event) -> None:

@@ -7,7 +7,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -429,14 +430,17 @@ def test_a_process_job_for_a_deleting_document_removes_what_may_have_been_writte
 
 class RecordingStop(threading.Event):
     """A stop request that never really waits: it notes how long it was asked to, and sets itself
-    after ``limit`` waits."""
+    after ``limit`` waits. The lane of the summaries, a thread of its own, waits as always."""
 
     def __init__(self, limit: int) -> None:
         super().__init__()
         self.waits: list[float | None] = []
         self._limit = limit
+        self._noted = threading.current_thread()
 
     def wait(self, timeout: float | None = None) -> bool:
+        if threading.current_thread() is not self._noted:
+            return super().wait(timeout)
         self.waits.append(timeout)
         if len(self.waits) >= self._limit:
             self.set()
@@ -480,8 +484,15 @@ def test_the_worker_does_not_end_when_postgres_goes_away_and_says_so_once(
 ):
     caplog.set_level("INFO")
     outcomes: list[Any] = [connection_refused(), connection_refused(), False, False]
+    summaries_too = threading.Event()
 
-    def next_job(*args: Any, **kwargs: Any) -> bool:
+    def next_job(*args: Any, kinds: Any, **kwargs: Any) -> bool:
+        if kinds == worker.SUMMARY_JOBS:  # the other lane notices it too, and does not repeat it
+            if not summaries_too.is_set():
+                summaries_too.set()
+                raise connection_refused()
+            return False
+        assert summaries_too.wait(WAIT)
         outcome = outcomes.pop(0) if outcomes else False
         if isinstance(outcome, Exception):
             raise outcome
@@ -515,7 +526,8 @@ def test_the_worker_works_off_jobs_and_ends_when_it_is_told_to(
 
     def run_then_stop(*args: Any, **kwargs: Any) -> bool:
         worked = real(*args, **kwargs)
-        stop.set()
+        if worked:
+            stop.set()
         return worked
 
     original = worker.run_next
@@ -525,6 +537,120 @@ def test_the_worker_works_off_jobs_and_ends_when_it_is_told_to(
     finally:
         worker.run_next = original  # type: ignore[assignment]
     assert reload(db, document).status == "ready"
+
+
+# ---- two lanes: summaries beside uploads and deletions ------------------------------------------
+
+
+class SlowSummary:
+    """A summary that goes on until the test ends it, as a call of a slow model does: nothing in
+    it looks at a stop."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.begun, self.go_on = threading.Event(), threading.Event()
+        add_handler(monkeypatch, self._run)
+
+    def _run(self, job: Job, run: Run) -> None:
+        self.begun.set()
+        assert self.go_on.wait(WAIT)
+        run.check()
+
+
+@contextmanager
+def working(services: Services) -> Iterator[Callable[[], None]]:
+    """The whole worker, in a thread. Gives the function that stops it and waits for its end."""
+    stop = threading.Event()
+    thread = threading.Thread(target=worker.run_worker, args=(stop, services))
+    thread.start()
+
+    def end() -> None:
+        stop.set()
+        thread.join(WAIT)
+        assert not thread.is_alive()
+
+    try:
+        yield end
+    finally:
+        end()
+
+
+def test_uploads_and_deletions_do_not_wait_for_a_summary(
+    db: Session, make_user: Callable[..., User], services: Services, monkeypatch: pytest.MonkeyPatch
+):
+    user = make_user()
+    first = new_document(user)
+    summary = SlowSummary(monkeypatch)
+    enqueue_summary(db, first)
+    with working(services):
+        assert summary.begun.wait(WAIT)
+        second = new_document(user, b"Another text altogether.", "other.txt")
+        wait_for(lambda: reload(db, second).status == "ready", "the second document")
+        wait_for(lambda: reload(db, first).status == "ready", "the first document")
+        make_service().delete(user.id, first.id)
+        wait_for(lambda: job_of(db, first, "delete").status == "done", "the deletion")
+        assert job_of(db, first, "summarize").status == "running"
+        summary.go_on.set()
+        wait_for(lambda: job_of(db, first, "summarize").status == "done", "the summary")
+
+
+def test_a_stop_ends_both_lanes_at_once_and_gives_both_jobs_back(
+    db: Session, make_user: Callable[..., User], services: Services, monkeypatch: pytest.MonkeyPatch
+):
+    document = new_document(make_user())
+    summary, block = SlowSummary(monkeypatch), Block(monkeypatch)
+    enqueue_summary(db, document)
+    with working(services) as end:
+        assert summary.begun.wait(WAIT) and block.inside.wait(WAIT)
+        end()  # neither of the two has gone on
+    for kind in ("process", "summarize"):
+        job = job_of(db, document, kind)
+        assert (job.status, job.attempts, job.gave_back) == ("queued", 1, 1)
+    summary.go_on.set()
+    block.go.set()
+    join_job_threads()
+    assert job_of(db, document, "summarize").status == "queued"  # the old run changed nothing
+
+
+def test_a_worker_that_ends_by_itself_ends_the_other_lane_too(
+    db: Session, make_user: Callable[..., User], services: Services, monkeypatch: pytest.MonkeyPatch
+):
+    """The search index was made with another embedding model: the worker says so and ends."""
+    document = new_document(make_user())
+    summary = SlowSummary(monkeypatch)
+    enqueue_summary(db, document)
+
+    def ends(services: Services) -> None:
+        assert summary.begun.wait(WAIT)
+        raise SystemExit("Run reindex.")
+
+    monkeypatch.setattr(worker, "_end_if_the_index_needs_reindex", ends)
+    with pytest.raises(SystemExit, match="Run reindex"):
+        worker.run_worker(threading.Event(), services)
+    assert job_of(db, document, "summarize").status == "queued"
+    summary.go_on.set()
+    join_job_threads()
+
+
+@pytest.mark.parametrize("dead", [False, True])
+def test_only_jobs_of_the_wanted_kinds_are_taken(
+    db: Session, make_user: Callable[..., User], services: Services, dead: bool
+):
+    """Also when their worker died in the last attempt: then they are settled, not run."""
+    document = new_document(make_user())
+    if dead:
+        ran_out = queue.now() - timedelta(seconds=1)
+        db.execute(
+            update(Job).values(status="running", attempts=queue.MAX_ATTEMPTS, lease_until=ran_out)
+        )
+        db.commit()
+    assert run_next(services, kinds=worker.SUMMARY_JOBS) is False
+    assert job_of(db, document).attempts == (queue.MAX_ATTEMPTS if dead else 0)
+    assert run_next(services, kinds=worker.DOCUMENT_JOBS) is True
+    assert job_of(db, document).status == ("failed" if dead else "done")
+
+
+def test_every_kind_of_job_has_a_lane():
+    assert sorted((*worker.DOCUMENT_JOBS, *worker.SUMMARY_JOBS)) == sorted(JobKind)
 
 
 def test_the_limits_are_named_constants_in_one_place():
