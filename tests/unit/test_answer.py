@@ -171,6 +171,12 @@ def test_what_follows_the_sentence_does_not_become_code_when_it_is_cut_off():
     assert (words.text, words.label) == (f"{NOT_FOUND}\n\n`` `\nx [2]", "web")
 
 
+def test_what_follows_the_sentence_is_checked_again_when_it_is_cut_off():
+    """``_[1]`` is an index and no source; without the ``_`` it would be one that is not there."""
+    answer = finish(f"{NOT_FOUND} _[1] It is a method [2].", {2: WEB}, {PAGE}, only_weak=True)
+    assert answer.text == f"{NOT_FOUND}\n\nIt is a method [2]."
+
+
 @pytest.mark.parametrize("name", LONG_RUNS)
 def test_long_runs_of_backticks_cost_little_time(name: str):
     text = f"{LONG_RUNS[name]} [1]"
