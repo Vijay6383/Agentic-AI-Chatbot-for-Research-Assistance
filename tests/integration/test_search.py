@@ -242,7 +242,7 @@ def test_a_code_that_stands_only_in_the_heading_is_found(
         sections_found = [hit.section for hit in hits]
         assert f"Part {code}" in sections_found, code
         places[code] = sections_found.index(f"Part {code}") + 1
-    # Not all come first: the two searches have a vote each beside the reranking model's two.
+    # Found is what matters; that all of them also come first is measured here, not promised.
     assert list(places.values()).count(1) == CODES_PUT_FIRST, places
 
 
