@@ -18,6 +18,7 @@ from research_assistant.db.models import (
     Document,
     DocumentStatus,
     Message,
+    Summary,
     User,
 )
 from research_assistant.db.session import get_engine, session_scope
@@ -178,13 +179,27 @@ def test_tests_run_against_a_test_database():
     assert get_settings().database_url.rsplit("/", 1)[1].endswith("_test")
 
 
-def test_the_document_ids_of_jobs_and_citations_are_indexed(db):
+def test_the_document_ids_of_jobs_and_citations_and_the_summaries_of_messages_are_indexed(db):
     names = {
         table: {i["name"] for i in inspect(get_engine()).get_indexes(table)}
-        for table in ("jobs", "citations")
+        for table in ("jobs", "citations", "messages")
     }
     assert "ix_jobs_document_id" in names["jobs"]
     assert "ix_citations_document_id" in names["citations"]
+    assert "ix_messages_summary_id" in names["messages"]
+
+
+def test_a_summary_without_finished_sections_has_none_in_the_database_either(db, make_user):
+    document = _document(make_user())
+    db.add(document)
+    db.flush()
+    summary = Summary(document_id=document.id, model="m", parts=[{"text": "One."}])
+    db.add(summary)
+    db.commit()
+    summary.parts = None
+    db.commit()
+    assert db.scalar(text("SELECT count(*) FROM summaries WHERE parts IS NULL")) == 1
+    assert summary.seconds_left is None
 
 
 def test_upgrading_queues_a_job_for_every_unfinished_document_without_one(db):

@@ -234,6 +234,10 @@ class Summary(Base):
         Text, default=SummaryStatus.QUEUED, server_default=SummaryStatus.QUEUED.value
     )
     progress: Mapped[int] = mapped_column(Integer, default=0, server_default=sql_text("0"))
+    seconds_left: Mapped[int | None] = mapped_column(Integer)
+    # The finished sections, until the summary is ready. Not in the job: a job outlives the
+    # document, and this text has to go with it.
+    parts: Mapped[list[Any] | None] = mapped_column(JSONB(none_as_null=True))
     text: Mapped[str | None] = mapped_column(Text)
     citations: Mapped[list[Any] | None] = mapped_column(JSONB)
     error: Mapped[str | None] = mapped_column(Text)
@@ -272,7 +276,7 @@ class Message(Base):
     label: Mapped[str | None] = mapped_column(Text)
     timings: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     summary_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("summaries.id", ondelete="SET NULL")
+        ForeignKey("summaries.id", ondelete="SET NULL"), index=True
     )
 
 
