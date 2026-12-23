@@ -56,7 +56,8 @@ TOO_LONG_FOR_THE_MODEL = "The parts of this document are too long for the langua
 
 
 class TooLongToSummarize(UserFacingError):
-    def __init__(self, pages: int | None, tokens: int) -> None:
+    def __init__(self, document_id: UUID, pages: int | None, tokens: int) -> None:
+        self.document_id = document_id
         length = f"{pages} pages" if pages else f"about {round(tokens / TOKENS_FOR_A_PAGE)} pages"
         super().__init__(
             f"This document is too long to summarize in one go ({length}). "
@@ -102,6 +103,15 @@ def estimate_seconds(tokens: int, provider: str) -> int | None:
     return round(tokens / GROQ_TOKENS_FOR_A_MINUTE * 60) if provider == "groq" else None
 
 
+def _tokens(session: Session, document_id: UUID, chunker: str, *, after: int = -1) -> int:
+    """How long the document is, behind the chunk with the number ``after``."""
+    return session.scalars(
+        select(func.coalesce(func.sum(Chunk.token_count), 0)).where(
+            Chunk.document_id == document_id, Chunk.chunker == chunker, Chunk.ordinal > after
+        )
+    ).one()
+
+
 @dataclass(frozen=True)
 class _Work:
     """What a run has to do."""
@@ -126,44 +136,55 @@ class SummaryService:
 
     def request(self, user_id: UUID, document_id: UUID) -> Summary:
         """The summary of the document: the saved one, or one that the worker is told to make."""
-        model = model_name(self._settings)
+        [summary] = self.request_all(user_id, [document_id])
+        return summary
+
+    def request_all(self, user_id: UUID, document_ids: list[UUID]) -> list[Summary]:
+        """The summaries of these documents, in this order. When one of them can't be made, the
+        worker is not told to make any: nobody would wait for the others."""
         chunker = self._index.active().chunker
         with session_scope() as session:
-            # Locked, so that two who ask at once do not both add it.
-            document = session.execute(
-                select(Document.page_count)
+            # Locked, so that two who ask at once do not both add a summary.
+            found = session.execute(
+                select(Document.id, Document.page_count)
                 .where(
-                    Document.id == document_id,
+                    Document.id.in_(document_ids),
                     Document.user_id == user_id,
                     Document.status == DocumentStatus.READY,
                 )
+                .order_by(Document.id)
                 .with_for_update(key_share=True)
-            ).first()
-            if document is None:
-                raise UserFacingError("Document not found.", status=404)
-            summary = session.scalars(
-                select(Summary)
-                .where(Summary.document_id == document_id, Summary.model == model)
-                .with_for_update()
-            ).first()
-            if summary is not None and summary.status != SummaryStatus.FAILED:
-                return summary
-            tokens = session.scalar(
-                select(func.coalesce(func.sum(Chunk.token_count), 0)).where(
-                    Chunk.document_id == document_id, Chunk.chunker == chunker
-                )
             )
-            assert tokens is not None
-            if tokens > self._settings.max_summary_tokens:
-                raise TooLongToSummarize(document.page_count, tokens)
-            if summary is None:
-                summary = Summary(document_id=document_id, model=model)
-                session.add(summary)
-            summary.status, summary.error = SummaryStatus.QUEUED, None  # its parts are kept
-            summary.seconds_left = estimate_seconds(tokens, self._settings.resolved_provider())
-            session.flush()
-            queue.enqueue(session, JobKind.SUMMARIZE, document_id, {"summary_id": str(summary.id)})
+            pages = {row.id: row.page_count for row in found}
+            if not pages.keys() >= set(document_ids):
+                raise UserFacingError("Document not found.", status=404)
+            return [self._saved_or_queued(session, i, pages[i], chunker) for i in document_ids]
+
+    def _saved_or_queued(
+        self, session: Session, document_id: UUID, pages: int | None, chunker: str
+    ) -> Summary:
+        model = model_name(self._settings)
+        summary = session.scalars(
+            select(Summary)
+            .where(Summary.document_id == document_id, Summary.model == model)
+            .with_for_update()
+        ).first()
+        if summary is not None and summary.status != SummaryStatus.FAILED:
             return summary
+        tokens = _tokens(session, document_id, chunker)
+        if tokens > self._settings.max_summary_tokens:
+            raise TooLongToSummarize(document_id, pages, tokens)
+        if summary is None:
+            summary = Summary(document_id=document_id, model=model)
+            session.add(summary)
+        summary.status, summary.error = SummaryStatus.QUEUED, None  # its parts are kept
+        # The parts are in order, and each says which chunks it is about.
+        finished = [part["of"][2] for part in summary.parts or [] if part["of"][0] == chunker]
+        left = _tokens(session, document_id, chunker, after=max(finished, default=-1))
+        summary.seconds_left = estimate_seconds(left, self._settings.resolved_provider())
+        session.flush()
+        queue.enqueue(session, JobKind.SUMMARIZE, document_id, {"summary_id": str(summary.id)})
+        return summary
 
     # ---- made, in the worker ----
 

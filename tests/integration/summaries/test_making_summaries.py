@@ -562,6 +562,30 @@ def test_an_estimate_with_groq_and_with_a_local_model(
                 assert estimate == pytest.approx(left * about_part + combining, abs=2)
 
 
+def test_the_first_estimate_leaves_out_what_is_finished(
+    db: Session,
+    scripted_llm: ScriptedLLM,
+    index: ChunkIndex,
+    worker: Services,
+    add: Callable[..., UUID],
+    alice: UUID,
+):
+    settings = get_settings().model_copy(
+        update={"llm_provider": "groq", "groq_api_key": SecretStr("k")}
+    )
+    service, document = SummaryService(index, settings), add(alice, *THREE_SECTIONS, tokens=8000)
+    assert service.request(alice, document).seconds_left == 180
+    scripted_llm.responses[:] = ["One [1].", UserFacingError("No more today.", status=429)]
+    work_until_idle(replace(worker, settings=settings))
+    assert service.request(alice, document).seconds_left == 120
+    # Parts about chunks of another kind are made again.
+    summary = db.scalars(select(Summary)).one()
+    summary.status = "failed"
+    summary.parts = [{**part, "of": ["fixed-v1", 0, 1]} for part in summary.parts or []]
+    db.commit()
+    assert service.request(alice, document).seconds_left == 180
+
+
 # ---- what is asked for ---------------------------------------------------------------------------
 
 

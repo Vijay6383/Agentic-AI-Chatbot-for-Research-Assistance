@@ -214,15 +214,15 @@ def _summarize_documents(
     chosen = choose(documents_to_choose(request.user_id, request.document_ids), arguments["names"])
     if isinstance(chosen, str):
         return "It is not clear what to summarize.", {"fixed": Answer(chosen, "not_found", [])}
-    wanted = []
-    for document in chosen:
-        try:
-            summary = turn.summaries.request(request.user_id, document.id)
-        except TooLongToSummarize as error:
-            which = f"{shown_name(document.filename)}: " if len(chosen) > 1 else ""
-            fixed = Answer(which + error.message, "not_found", [])
-            return "The document is too long.", {"fixed": fixed}
-        wanted.append((document, summary.id))
+    try:
+        asked = turn.summaries.request_all(request.user_id, [document.id for document in chosen])
+    except TooLongToSummarize as error:
+        which = ""
+        if len(chosen) > 1:
+            which = next(shown_name(d.filename) for d in chosen if d.id == error.document_id) + ": "
+        fixed = Answer(which + error.message, "not_found", [])
+        return "The document is too long.", {"fixed": fixed}
+    wanted = [(document, summary.id) for document, summary in zip(chosen, asked, strict=True)]
     if len(wanted) == 1 and request.reply_id is not None:
         link(request.reply_id, wanted[0][1])  # from here on the worker finishes the reply
     with timed(turn.timings, "summary"):

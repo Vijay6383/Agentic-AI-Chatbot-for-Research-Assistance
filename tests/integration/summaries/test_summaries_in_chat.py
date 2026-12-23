@@ -101,6 +101,8 @@ def test_over_limit_suggests_asking_about_a_section(
     )
     assert ask(agent, alice)[0].text == sentence
     assert ask(agent, alice)[0].text == f"`paper.pdf`: {sentence}"
+    # The worker does not make a summary of the other one, for which nobody waits.
+    assert db.scalars(select(Job)).all() == [] and db.scalars(select(Summary)).all() == []
 
 
 def test_estimate_is_shown_when_over_a_minute(
